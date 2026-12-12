@@ -13,7 +13,10 @@ type Item =
   | { type: "done"; durationMs?: number; costUsd?: number; isError?: boolean }
   | { type: "error"; text: string };
 
-const HARNESSES = [{ id: "claude", label: "Claude Code" }];
+const HARNESSES = [
+  { id: "claude", label: "Claude Code" },
+  { id: "codex", label: "OpenAI Codex" },
+];
 
 /** Folds a harness event into the transcript. */
 function reduce(items: Item[], e: HarnessEvent): Item[] {
@@ -27,6 +30,7 @@ function reduce(items: Item[], e: HarnessEvent): Item[] {
     case "text":
       return [...items, { type: "text", text: e.text ?? "" }];
     case "thinking":
+      if (last?.type === "thinking") return [...items.slice(0, -1), { type: "thinking", text: last.text + (e.text ?? "") }];
       return [...items, { type: "thinking", text: e.text ?? "" }];
     case "tool_call":
       return [...items, { type: "tool", id: e.toolId, name: e.tool, input: e.input }];

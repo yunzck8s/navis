@@ -30,6 +30,7 @@ func registerMockTools(s *sdk.Server) {
 	sdk.AddTool(s, &sdk.Tool{
 		Name:        "mock_list_pods",
 		Description: "List pods in a namespace of the currently selected cluster (Phase 0 mock data).",
+		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
 	}, func(_ context.Context, _ *sdk.CallToolRequest, in listPodsInput) (*sdk.CallToolResult, listPodsOutput, error) {
 		ns := in.Namespace
 		if ns == "" {
