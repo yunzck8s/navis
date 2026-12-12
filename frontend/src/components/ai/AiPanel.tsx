@@ -1,8 +1,10 @@
-import { useRef, useState } from "react";
-import { ChevronRight, CircleStop, Send, Wrench } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ChevronRight, CircleStop, KeyRound, Send, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { runTurn, type HarnessEvent } from "@/lib/ai-client";
 import { cn } from "@/lib/utils";
+import { ModelService } from "../../../bindings/github.com/yunzck8s/navis/internal/desktop/bindings";
+import type { ProfileSummary } from "../../../bindings/github.com/yunzck8s/navis/internal/llmproxy";
 
 type Item =
   | { type: "user"; text: string }
@@ -65,10 +67,32 @@ function ToolCard({ item }: { item: Extract<Item, { type: "tool" }> }) {
 /** Phase 0 AI panel: one harness turn at a time, streamed from the local data plane. */
 export function AiPanel() {
   const [harness, setHarness] = useState("claude");
+  const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
+  const [profileId, setProfileId] = useState("");
+  const [apiKeyInput, setApiKeyInput] = useState("");
   const [prompt, setPrompt] = useState("调用 mock_list_pods 查看 prod 命名空间，告诉我哪个 Pod 异常。");
   const [items, setItems] = useState<Item[]>([]);
   const [running, setRunning] = useState(false);
   const cancel = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    ModelService.ListProfiles().then((list) => setProfiles(list ?? [])).catch(() => {});
+  }, []);
+
+  const selectedProfile = profiles.find((p) => p.id === profileId);
+
+  const onHarnessChange = (next: string) => {
+    setHarness(next);
+    if (next === "codex") setProfileId("");
+  };
+
+  const saveKey = async () => {
+    const key = apiKeyInput.trim();
+    if (!selectedProfile || !key) return;
+    const updated = await ModelService.ConfigureProfile(selectedProfile.id, "", key, "");
+    setProfiles(updated ?? []);
+    setApiKeyInput("");
+  };
 
   const send = async () => {
     if (!prompt.trim() || running) return;
@@ -76,6 +100,7 @@ export function AiPanel() {
     setItems((prev) => [...prev, { type: "user", text: prompt }]);
     cancel.current = await runTurn(
       harness,
+      profileId,
       prompt,
       (e) => setItems((prev) => reduce(prev, e)),
       () => {
@@ -134,19 +159,53 @@ export function AiPanel() {
           }
         })}
       </div>
+      {harness === "claude" && selectedProfile && !selectedProfile.hasApiKey && (
+        <div className="flex shrink-0 items-center gap-2 border-t bg-muted/20 px-3 py-2 text-xs">
+          <KeyRound className="size-3.5 text-muted-foreground" />
+          <span className="text-muted-foreground">{selectedProfile.name} API Key（仅存内存，路由至 {selectedProfile.baseUrl}）：</span>
+          <input
+            type="password"
+            value={apiKeyInput}
+            onChange={(e) => setApiKeyInput(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && saveKey()}
+            placeholder="sk-..."
+            className="h-7 flex-1 rounded border bg-background px-2 text-xs outline-none select-text focus:ring-1 focus:ring-ring"
+          />
+          <Button size="sm" variant="secondary" className="h-7 px-2.5 text-xs" onClick={saveKey} disabled={!apiKeyInput.trim()}>
+            保存 Key
+          </Button>
+        </div>
+      )}
       <div className="flex shrink-0 items-end gap-2 border-t p-3">
-        <select
-          value={harness}
-          onChange={(e) => setHarness(e.target.value)}
-          className="h-8 rounded-md border bg-background px-2 text-xs"
-          disabled={running}
-        >
-          {HARNESSES.map((h) => (
-            <option key={h.id} value={h.id}>
-              {h.label}
-            </option>
-          ))}
-        </select>
+        <div className="flex flex-col gap-1.5">
+          <select
+            value={harness}
+            onChange={(e) => onHarnessChange(e.target.value)}
+            className="h-8 rounded-md border bg-background px-2 text-xs"
+            disabled={running}
+          >
+            {HARNESSES.map((h) => (
+              <option key={h.id} value={h.id}>
+                {h.label}
+              </option>
+            ))}
+          </select>
+          <select
+            value={profileId}
+            onChange={(e) => setProfileId(e.target.value)}
+            className="h-8 rounded-md border bg-background px-2 text-xs"
+            disabled={running || harness === "codex"}
+            title={harness === "codex" ? "Phase 0 暂仅支持 Claude Code 走 llmproxy 路由" : "选择模型 Profile"}
+          >
+            <option value="">默认（本机环境）</option>
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+                {p.hasApiKey ? "" : "（未配置 Key）"}
+              </option>
+            ))}
+          </select>
+        </div>
         <textarea
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}

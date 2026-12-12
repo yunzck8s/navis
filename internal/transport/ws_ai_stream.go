@@ -10,8 +10,9 @@ import (
 
 // AIRequest is the first (and only) client frame on /ws/ai.
 type AIRequest struct {
-	Harness string `json:"harness"`
-	Prompt  string `json:"prompt"`
+	Harness   string `json:"harness"`
+	ProfileID string `json:"profileId,omitempty"`
+	Prompt    string `json:"prompt"`
 }
 
 // AIRunner runs one harness turn, emitting JSON-serialisable events.

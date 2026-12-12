@@ -7,6 +7,8 @@
 ## 已完成
 
 ### 2026-12
+- [x] #7 llmproxy 透传原型：国产模型驱动 Claude Code
+  - 计划详情：[2026-12-12-issue-7-llmproxy.md](plan/2026-12-12-issue-7-llmproxy.md)
 - [x] #6 OpenAI Codex 闭环（codex app-server）
   - 计划详情：[2026-12-12-issue-6-codex-app-server.md](plan/2026-12-12-issue-6-codex-app-server.md)
 - [x] #5 最小本地 MCP Server + Claude Code 闭环

@@ -12,6 +12,7 @@ import (
 	"github.com/yunzck8s/navis/internal/core"
 	"github.com/yunzck8s/navis/internal/desktop/bindings"
 	"github.com/yunzck8s/navis/internal/harness"
+	"github.com/yunzck8s/navis/internal/llmproxy"
 	"github.com/yunzck8s/navis/internal/mcp"
 	"github.com/yunzck8s/navis/internal/transport"
 )
@@ -32,17 +33,20 @@ func Run(assets fs.FS) error {
 	if err != nil {
 		return err
 	}
-	runner := &harness.Runner{}
+	gateway := llmproxy.New(llmproxy.DefaultPresets()...)
+	runner := &harness.Runner{Proxy: gateway}
 	plane.Handle("/ws/demo/logs", transport.DemoLogs)
 	plane.Mount("/mcp", tools.Handler())
+	plane.Mount("/proxy/", gateway.Handler())
 	plane.Handle("/ws/ai", transport.AIStream(func(ctx context.Context, req transport.AIRequest, emit func(any)) error {
-		return runner.Run(ctx, req.Harness, req.Prompt, func(e harness.Event) { emit(e) })
+		return runner.Run(ctx, req.Harness, req.ProfileID, req.Prompt, func(e harness.Event) { emit(e) })
 	}))
 	if err := plane.Start(); err != nil {
 		return err
 	}
 	defer plane.Shutdown(context.Background())
 	runner.MCP = harness.MCPEndpoint{URL: "http://" + plane.Addr() + "/mcp", Token: tools.Token()}
+	runner.ProxyBaseAddr = plane.Addr()
 
 	app := application.New(application.Options{
 		Name:        "Navis",
@@ -53,6 +57,7 @@ func Run(assets fs.FS) error {
 				BaseURL: "ws://" + plane.Addr(),
 				Token:   plane.Token(),
 			}}),
+			application.NewService(&bindings.ModelService{Gateway: gateway}),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),

@@ -18,9 +18,15 @@ export interface HarnessEvent {
 }
 
 /** Runs one harness turn over /ws/ai. Returns a cancel function (closes the socket → backend kills the CLI). */
-export async function runTurn(harness: string, prompt: string, onEvent: (e: HarnessEvent) => void, onEnd: () => void) {
+export async function runTurn(
+  harness: string,
+  profileId: string,
+  prompt: string,
+  onEvent: (e: HarnessEvent) => void,
+  onEnd: () => void,
+) {
   const ws = await openStream("/ws/ai");
-  ws.onopen = () => ws.send(JSON.stringify({ harness, prompt }));
+  ws.onopen = () => ws.send(JSON.stringify({ harness, profileId, prompt }));
   ws.onmessage = (e) => onEvent(JSON.parse(e.data as string));
   ws.onclose = () => onEnd();
   return () => ws.close(1000, "cancelled");
