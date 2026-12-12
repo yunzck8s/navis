@@ -3,22 +3,43 @@
 package desktop
 
 import (
+	"context"
 	"io/fs"
 	"runtime"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"github.com/yunzck8s/navis/internal/desktop/bindings"
+	"github.com/yunzck8s/navis/internal/transport"
 )
+
+// webviewOrigins are the Origin hosts the Wails webview uses for app content
+// (http://wails.localhost on Windows, wails://wails.localhost on macOS, and
+// wails.localhost:<vite-port> under `wails3 dev`).
+var webviewOrigins = []string{"wails.localhost", "wails.localhost:*"}
 
 // Run creates the Wails application with the main window serving the
 // embedded frontend assets, and blocks until the application exits.
 func Run(assets fs.FS) error {
+	plane, err := transport.New(webviewOrigins)
+	if err != nil {
+		return err
+	}
+	plane.Handle("/ws/demo/logs", transport.DemoLogs)
+	if err := plane.Start(); err != nil {
+		return err
+	}
+	defer plane.Shutdown(context.Background())
+
 	app := application.New(application.Options{
 		Name:        "Navis",
 		Description: "Cloud-native and AI ops workbench",
 		Services: []application.Service{
 			application.NewService(&bindings.AppService{}),
+			application.NewService(&bindings.TransportService{Plane: bindings.DataPlane{
+				BaseURL: "ws://" + plane.Addr(),
+				Token:   plane.Token(),
+			}}),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
