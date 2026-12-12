@@ -74,6 +74,12 @@ func (s *Server) Handle(path string, fn StreamFunc) {
 	})
 }
 
+// Mount registers a plain HTTP handler (e.g. the MCP endpoint) that performs
+// its own authentication.
+func (s *Server) Mount(path string, h http.Handler) {
+	s.mux.Handle(path, h)
+}
+
 // Start listens on a random loopback port and serves in the background.
 func (s *Server) Start() error {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

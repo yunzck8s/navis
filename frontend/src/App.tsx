@@ -4,6 +4,7 @@ import { Bot, Boxes, Minus, Server, Square, X } from "lucide-react";
 import { AppService } from "../bindings/github.com/yunzck8s/navis/internal/desktop/bindings";
 import { TerminalWorkbench } from "@/components/terminal/TerminalWorkbench";
 import { YamlEditorPane } from "@/components/editor/YamlEditorPane";
+import { AiPanel } from "@/components/ai/AiPanel";
 import { cn } from "@/lib/utils";
 
 const drag = { "--wails-draggable": "drag" } as React.CSSProperties;
@@ -49,35 +50,46 @@ function TitleBar() {
   );
 }
 
-const nav = [
-  { icon: Boxes, label: "Kubernetes" },
-  { icon: Server, label: "主机" },
-  { icon: Bot, label: "AI" },
+type View = "workbench" | "hosts" | "ai";
+
+const nav: { view: View; icon: typeof Boxes; label: string }[] = [
+  { view: "workbench", icon: Boxes, label: "Kubernetes" },
+  { view: "hosts", icon: Server, label: "主机" },
+  { view: "ai", icon: Bot, label: "AI" },
 ];
 
 // Sidebar stays transparent so the native Mica / Vibrancy material shows through.
-function Sidebar() {
+function Sidebar({ view, onSelect }: { view: View; onSelect: (v: View) => void }) {
   return (
     <nav className="flex w-52 shrink-0 flex-col gap-0.5 px-2 py-1 text-sm">
-      {nav.map(({ icon: Icon, label }) => (
-        <div key={label} className="flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-foreground/80 hover:bg-white/8">
+      {nav.map(({ view: v, icon: Icon, label }) => (
+        <button
+          key={v}
+          onClick={() => onSelect(v)}
+          className={cn(
+            "flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-foreground/80 hover:bg-white/8",
+            v === view && "bg-white/10 text-foreground",
+          )}
+        >
           <Icon className="size-4" />
           {label}
-        </div>
+        </button>
       ))}
     </nav>
   );
 }
 
 export default function App() {
+  const [view, setView] = useState<View>("workbench");
   return (
     <div className="flex h-full flex-col">
       <TitleBar />
       <div className="flex min-h-0 flex-1">
-        <Sidebar />
+        <Sidebar view={view} onSelect={setView} />
         {/* Opaque work area: no backdrop-filter here (performance red line). */}
         <main className="min-w-0 flex-1 overflow-hidden rounded-tl-lg border-t border-l bg-background">
-          <div className="flex h-full">
+          {/* Views stay mounted so terminals keep their sessions when switching. */}
+          <div className={cn("flex h-full", view !== "workbench" && "hidden")}>
             <div className="min-w-0 flex-[3]">
               <TerminalWorkbench />
             </div>
@@ -85,6 +97,10 @@ export default function App() {
               <YamlEditorPane />
             </div>
           </div>
+          <div className={cn("h-full", view !== "ai" && "hidden")}>
+            <AiPanel />
+          </div>
+          {view === "hosts" && <div className="grid h-full place-items-center text-sm text-muted-foreground">主机管理在 Phase 1 接入</div>}
         </main>
       </div>
     </div>
