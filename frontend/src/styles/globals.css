@@ -67,7 +67,8 @@
     @apply h-full;
   }
   body {
-    @apply bg-background text-foreground antialiased select-none;
+    /* Transparent so the native window material (Mica / Vibrancy) shows through. */
+    @apply bg-transparent text-foreground antialiased select-none;
     font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
   }
 }
