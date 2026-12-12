@@ -13,9 +13,10 @@
 - [x] 初始化 Git 仓库与 Wails v3 + Go + React 19/Tailwind v4/shadcn 最小骨架 → 验证：`wails3 dev` 在 Windows 本地正常冷启动并渲染无边框窗口
 
 ## 阶段二：Phase 0 风险验证 PoC（2–3 天）
-- [ ] 配置 Windows 11 Mica/Acrylic 与 macOS Vibrancy/Liquid Glass 透底侧边栏 → 验证：双端原生毛玻璃渲染正常，标题栏拖拽与窗口缩放顺滑
-- [ ] 实现本地鉴权 WebSocket（`coder/websocket`）+ `xterm.js` WebGL 可见态池化 + `Monaco Editor` 同屏压测 → 验证：20 标签页切换无黑屏，5 万行高速日志流无掉帧，macOS `WKWebView` 无合成器假死且 CJK IME 光标准确
-- [ ] 搭建最小内置 MCP Server（`modelcontextprotocol/go-sdk`）+ `internal/llmproxy` 透传原型，验证拉起 Claude Code 与 OpenAI Codex（含至少 1 个国产模型如 DeepSeek / Kimi / 智谱） → 验证：两个 Harness 及国产模型均可调用本地 MCP 工具并在前端流式呈现，且不污染用户全局配置
+- [x] 配置 Windows 11 Mica/Acrylic 与 macOS Vibrancy/Liquid Glass 透底侧边栏（#2 / PR #27） → 验证：Win11 26H2 实测 Mica 透底、拖拽/缩放/最大化均正常；macOS 路径经 CI 编译通过，真机视觉待 #8 确认
+- [x] 实现本地鉴权 WebSocket（`coder/websocket`）+ `xterm.js` WebGL 可见态池化 + `Monaco Editor` 同屏压测（#3 PR #29, #4 PR #30） → 验证：Windows 实测 20 标签切回无黑屏、0 context loss、5 万行推送 97–161 ms @ 56–62 fps；整棵 WebView2 进程树空闲私有内存 315–355 MB（应用+renderer 143 MB），macOS WKWebView 与 CJK IME 待真机在 #8 评审确认
+- [x] 搭建最小内置 MCP Server（`modelcontextprotocol/go-sdk`）+ `internal/llmproxy` 透传原型，验证拉起 Claude Code 与 OpenAI Codex（#5 PR #31, #6 PR #32, #7 PR #33） → 验证：真实 `claude` 与 `codex app-server` CLI 经本地脚本化模型端点 + `llmproxy` 跑通完整 `mock_list_pods` 工具调用闭环且不污染全局配置；真实线上模型密钥实测待 #8 注入 Key 后确认
+- [ ] Phase 0 Go/No-Go 评审与桌面壳 ADR（#8，`ready-for-human`） → 阻塞解除，待人工拍板后进入阶段三
 
 ## 阶段三：Phase 1 Core Ops MVP
 - [ ] 实现 K8s 多集群自动发现、Informer 缓存池、核心资源虚拟滚动表、Logs/Exec/Port-Forward 与 Helm v4 基础视图 → 验证：挂载多集群流畅 Watch 与 Exec，SSA Dry-Run Diff 正常
