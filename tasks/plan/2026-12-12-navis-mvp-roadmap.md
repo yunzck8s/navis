@@ -10,7 +10,7 @@
 ## 阶段一：架构蓝图与项目初始化（当前阶段）
 - [x] 输出完整目录结构、模块解耦边界与技术契约（`docs/architecture.md`） → 验证：文档覆盖 Go 核心、前端工作台、MCP/Harness 联动与 Win/Mac 毛玻璃红线
 - [x] 输出 Phase 0–3 分阶段 MVP 路线图与验收门禁（`docs/mvp-roadmap.md`） → 验证：明确 Non-Goals、PoC 门禁与降级预案
-- [ ] 初始化 Git 仓库与 Wails v3 + Go + React 19/Tailwind v4/shadcn 最小骨架 → 验证：`wails3 dev` 在 Windows 本地正常冷启动并渲染无边框窗口
+- [x] 初始化 Git 仓库与 Wails v3 + Go + React 19/Tailwind v4/shadcn 最小骨架 → 验证：`wails3 dev` 在 Windows 本地正常冷启动并渲染无边框窗口
 
 ## 阶段二：Phase 0 风险验证 PoC（2–3 天）
 - [ ] 配置 Windows 11 Mica/Acrylic 与 macOS Vibrancy/Liquid Glass 透底侧边栏 → 验证：双端原生毛玻璃渲染正常，标题栏拖拽与窗口缩放顺滑
