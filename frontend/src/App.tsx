@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { System, Window } from "@wailsio/runtime";
 import { Bot, Boxes, Minus, Server, Square, X } from "lucide-react";
 import { AppService } from "../bindings/github.com/yunzck8s/navis/internal/desktop/bindings";
-import { LogStreamPane } from "@/components/terminal/LogStreamPane";
+import { TerminalWorkbench } from "@/components/terminal/TerminalWorkbench";
+import { YamlEditorPane } from "@/components/editor/YamlEditorPane";
 import { cn } from "@/lib/utils";
 
 const drag = { "--wails-draggable": "drag" } as React.CSSProperties;
@@ -76,7 +77,14 @@ export default function App() {
         <Sidebar />
         {/* Opaque work area: no backdrop-filter here (performance red line). */}
         <main className="min-w-0 flex-1 overflow-hidden rounded-tl-lg border-t border-l bg-background">
-          <LogStreamPane />
+          <div className="flex h-full">
+            <div className="min-w-0 flex-[3]">
+              <TerminalWorkbench />
+            </div>
+            <div className="min-w-0 flex-[2] border-l">
+              <YamlEditorPane />
+            </div>
+          </div>
         </main>
       </div>
     </div>
