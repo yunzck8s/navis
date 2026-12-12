@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<MsixPackagingToolTemplate
+    xmlns="http://schemas.microsoft.com/msix/packaging/msixpackagingtool/template/2022">
+    <Settings
+        AllowTelemetry="false"
+        ApplyACLsToPackageFiles="true"
+        GenerateCommandLineFile="true"
+        AllowPromptForPassword="false">
+    </Settings>
+    <Installer
+        Path="navis.exe"
+        Arguments=""
+        InstallLocation="C:\Program Files\yunzck8s\Navis">
+    </Installer>
+    <PackageInformation
+        PackageName="Navis"
+        PackageDisplayName="Navis"
+        PublisherName="CN=yunzck8s"
+        PublisherDisplayName="yunzck8s"
+        Version="0.1.0.0"
+        PackageDescription="Cloud-native and AI ops workbench">
+        <Capabilities>
+            <Capability Name="runFullTrust" />
+            
+        </Capabilities>
+        <Applications>
+            <Application
+                Id="com.yunzck8s.navis"
+                Description="Cloud-native and AI ops workbench"
+                DisplayName="Navis"
+                ExecutableName="navis.exe"
+                EntryPoint="Windows.FullTrustApplication">
+                
+            </Application>
+        </Applications>
+        <Resources>
+            <Resource Language="en-us" />
+        </Resources>
+        <Dependencies>
+            <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.19041.0" />
+        </Dependencies>
+        <Properties>
+            <Framework>false</Framework>
+            <DisplayName>Navis</DisplayName>
+            <PublisherDisplayName>yunzck8s</PublisherDisplayName>
+            <Description>Cloud-native and AI ops workbench</Description>
+            <Logo>Assets\AppIcon.png</Logo>
+        </Properties>
+    </PackageInformation>
+    <SaveLocation PackagePath="navis.msix" />
+    <PackageIntegrity>
+        <CertificatePath></CertificatePath>
+    </PackageIntegrity>
+</MsixPackagingToolTemplate>

@@ -34,9 +34,9 @@ navis/
 ├── Taskfile.yml                       # Wails v3 官方任务编排（dev / build / bindings / test）
 ├── go.mod / go.sum                    # Go 模块依赖（建议 module github.com/<you>/navis）
 │
+├── main.go                            # 桌面端主入口（仅 go:embed frontend/dist 并调用 internal/desktop；embed 无法跨父目录，故置于根目录）
+│
 ├── cmd/
-│   ├── navis/                         # 桌面端主入口（仅组装 Desktop Shell + Core Engine）
-│   │   └── main.go
 │   └── nsh/                           # [Phase 3] 远端 Linux 伴生探针 CLI（静态编译 linux/amd64,arm64）
 │       └── main.go
 │
