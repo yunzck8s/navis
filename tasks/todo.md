@@ -1,6 +1,8 @@
 # Navis 任务索引
 
 ## 进行中
+- #3 本地鉴权 WebSocket 数据面 + xterm.js 终端流
+  - 计划详情：[2026-12-12-issue-3-data-plane.md](plan/2026-12-12-issue-3-data-plane.md)
 - #2 双端原生毛玻璃与自定义标题栏
   - 计划详情：[2026-12-12-issue-2-native-materials.md](plan/2026-12-12-issue-2-native-materials.md)
 - Navis 项目架构蓝图落地与 Phase 0–2 MVP 推进
