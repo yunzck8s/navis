@@ -19,6 +19,18 @@
 | 本地伴生 CLI（可选） | `navis` | 从系统终端唤起工作台或复用同一套配置/MCP 网关 |
 | 远端 Linux 探针（Phase 3） | `nsh` | Go 交叉编译的 ~2 MB 静态单文件，按需投递至 Linux 宿主机辅助监控与文件联动 |
 
+## 本地开发
+
+**前置依赖**：Go 1.26+、Node.js 24+、Wails v3 CLI（`go install github.com/wailsapp/wails/v3/cmd/wails3@latest`）。
+
+```bash
+wails3 dev        # 热重载开发模式（自动生成 bindings、启动 Vite 与桌面窗口）
+wails3 build      # 生产构建，产物位于 bin/
+go test ./...     # 运行 Go 测试（含“核心包禁止导入 Wails”的架构守卫；需先构建 frontend/dist）
+```
+
+Go 侧改动服务签名后运行 `wails3 generate bindings -clean=true -ts -i` 重新生成 `frontend/bindings/`（自动生成，禁止手改）。
+
 ## 核心文档索引
 
 - 📐 **[系统架构、目录结构与模块边界](docs/architecture.md)**：完整项目目录树、壳层解耦边界、K8s/SSH/MCP/Harness 协议设计与 Win/Mac 毛玻璃性能红线。
