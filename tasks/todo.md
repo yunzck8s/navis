@@ -7,6 +7,8 @@
 ## 已完成
 
 ### 2026-12
+- [x] #5 最小本地 MCP Server + Claude Code 闭环
+  - 计划详情：[2026-12-12-issue-5-mcp-claude.md](plan/2026-12-12-issue-5-mcp-claude.md)
 - [x] #4 终端池化 + Monaco 同屏压测（macOS / 中文输入法手测并入 #8 评审）
   - 计划详情：[2026-12-12-issue-4-terminal-stress.md](plan/2026-12-12-issue-4-terminal-stress.md)
 - [x] #3 本地鉴权 WebSocket 数据面 + xterm.js 终端流

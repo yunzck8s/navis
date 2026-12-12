@@ -9,7 +9,10 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
+	"github.com/yunzck8s/navis/internal/core"
 	"github.com/yunzck8s/navis/internal/desktop/bindings"
+	"github.com/yunzck8s/navis/internal/harness"
+	"github.com/yunzck8s/navis/internal/mcp"
 	"github.com/yunzck8s/navis/internal/transport"
 )
 
@@ -25,11 +28,21 @@ func Run(assets fs.FS) error {
 	if err != nil {
 		return err
 	}
+	tools, err := mcp.New(core.Version)
+	if err != nil {
+		return err
+	}
+	runner := &harness.Runner{}
 	plane.Handle("/ws/demo/logs", transport.DemoLogs)
+	plane.Mount("/mcp", tools.Handler())
+	plane.Handle("/ws/ai", transport.AIStream(func(ctx context.Context, req transport.AIRequest, emit func(any)) error {
+		return runner.Run(ctx, req.Harness, req.Prompt, func(e harness.Event) { emit(e) })
+	}))
 	if err := plane.Start(); err != nil {
 		return err
 	}
 	defer plane.Shutdown(context.Background())
+	runner.MCP = harness.MCPEndpoint{URL: "http://" + plane.Addr() + "/mcp", Token: tools.Token()}
 
 	app := application.New(application.Options{
 		Name:        "Navis",
