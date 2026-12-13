@@ -190,6 +190,66 @@ function mapRiskLevel(raw: unknown): PendingApproval["riskLevel"] {
   return "high";
 }
 
+function localizeRemoteTestMessage(
+  ok: boolean,
+  statusCode: number | undefined,
+  latencyMs: number,
+  rawMessage?: string,
+): string {
+  const msg = rawMessage?.trim() ?? "";
+
+  if (/^Native CLI subscription profile/i.test(msg)) {
+    return "官方 CLI 订阅直接使用本机 CLI 登录态，无需单独配置 API 密钥。";
+  }
+  if (/^API key is not configured$/i.test(msg)) {
+    return "尚未配置 API 密钥，请先填写并保存密钥后再测试。";
+  }
+  if (statusCode === 401 || statusCode === 403) {
+    return `接口可达，但鉴权失败（HTTP ${statusCode}），请检查 API 密钥是否正确。`;
+  }
+
+  const reach404 = msg.match(
+    /^Endpoint reachable \((.+?) returned 404 on \/models probe\)$/i,
+  );
+  if (reach404) {
+    return `接口连通成功（${reach404[1]} 可达，${latencyMs}ms）。`;
+  }
+
+  const httpFrom = msg.match(/^HTTP\s+(\d+)\s+from\s+(.+)$/i);
+  if (httpFrom) {
+    const code = Number.parseInt(httpFrom[1], 10);
+    const host = httpFrom[2];
+    if (code === 401 || code === 403) {
+      return `接口可达，但鉴权失败（HTTP ${code}），请检查 API 密钥是否正确。`;
+    }
+    if (ok) {
+      return `连通成功（${host}，HTTP ${code}，${latencyMs}ms）。`;
+    }
+    return `接口返回异常状态（${host}，HTTP ${code}，${latencyMs}ms）。`;
+  }
+
+  if (/invalid baseUrl|missing scheme|baseUrl is empty/i.test(msg)) {
+    return `接口地址（Base URL）格式无效：${msg}`;
+  }
+  if (/context deadline exceeded|timeout/i.test(msg)) {
+    return `连接超时（${latencyMs}ms），请检查网络或代理设置。`;
+  }
+  if (/connection refused|actively refused/i.test(msg)) {
+    return "连接被拒绝，请确认目标服务或本地网关已启动。";
+  }
+  if (/no such host/i.test(msg)) {
+    return "无法解析接口域名，请检查 Base URL 或网络连接。";
+  }
+
+  if (!msg) {
+    return ok ? `连通性测试成功（${latencyMs}ms）。` : "连通性探测失败。";
+  }
+  if (/[\u4e00-\u9fff]/.test(msg)) {
+    return msg;
+  }
+  return ok ? `连通成功（${latencyMs}ms）：${msg}` : `连通性测试失败：${msg}`;
+}
+
 /**
  * Connects to the Go `navis-ops-daemon` sidecar (multi-protocol LLM gateway +
  * built-in MCP server + SQLite audit + Cron scheduler) when its binary is
@@ -660,14 +720,21 @@ export class OpsDaemonClient {
           message?: string;
         }>("POST", `/api/profiles/${encodeURIComponent(id)}/test`);
         if (res && typeof res.ok === "boolean") {
+          const latencyMs =
+            typeof res.latencyMs === "number"
+              ? res.latencyMs
+              : Date.now() - start;
+          const statusCode = res.statusCode ?? res.status;
           return {
             ok: res.ok,
-            latencyMs:
-              typeof res.latencyMs === "number"
-                ? res.latencyMs
-                : Date.now() - start,
-            statusCode: res.statusCode ?? res.status,
-            message: res.message ?? (res.ok ? "连通性测试成功。" : "连通性探测失败。"),
+            latencyMs,
+            statusCode,
+            message: localizeRemoteTestMessage(
+              res.ok,
+              statusCode,
+              latencyMs,
+              res.message,
+            ),
           };
         }
       } catch {
@@ -745,10 +812,12 @@ export class OpsDaemonClient {
         message: `网关已响应（HTTP ${response.status}，${latencyMs}ms）。`,
       };
     } catch (err) {
+      const latencyMs = Date.now() - start;
+      const rawMsg = err instanceof Error ? err.message : String(err);
       return {
         ok: false,
-        latencyMs: Date.now() - start,
-        message: err instanceof Error ? err.message : String(err),
+        latencyMs,
+        message: localizeRemoteTestMessage(false, undefined, latencyMs, rawMsg),
       };
     }
   }
