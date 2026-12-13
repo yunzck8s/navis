@@ -1,0 +1,3 @@
+*.sh text eol=lf
+init/navis-init text eol=lf
+Dockerfile.rootfs text eol=lf

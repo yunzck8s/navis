@@ -1,0 +1,5 @@
+dist/
+*.img
+*.vhdx
+*.zst
+*.sha256

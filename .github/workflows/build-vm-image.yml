@@ -1,0 +1,320 @@
+name: Build VM Image Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "VM bundle semver version (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+        type: string
+      full_office:
+        description: "Include LibreOffice + poppler-utils (FULL_OFFICE=1)"
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: "Publish artifacts to GitHub Release"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "vm-image-v*"
+  pull_request:
+    paths:
+      - "build/vm-image/**"
+      - "skills/**"
+      - "services/guestd/**"
+      - "services/fsguard/**"
+      - ".github/workflows/build-vm-image.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate scripts, manifest & skills
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check bash syntax on VM image scripts
+        run: |
+          bash -n build/vm-image/init/navis-init
+          bash -n build/vm-image/cli-wrapper/cli-wrapper.sh
+          bash -n build/vm-image/scripts/build-rootfs.sh
+          bash -n build/vm-image/scripts/build-navis-bin.sh
+          bash -n build/vm-image/scripts/create-session-disk.sh
+
+      - name: Run build-manifest self-test
+        run: node build/vm-image/scripts/build-manifest.mjs --self-test
+
+      - name: Validate built-in Cowork skills
+        run: node skills/validate-skills.mjs
+
+  build-bundle:
+    name: Build VM Bundle (${{ matrix.arch }})
+    needs: validate
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-vm-image')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            goarch: amd64
+            deb_arch: amd64
+            docker_platform: linux/amd64
+            disk_format: vhdx
+            target_os: win32
+          - arch: arm64
+            goarch: arm64
+            deb_arch: arm64
+            docker_platform: linux/arm64
+            disk_format: raw
+            target_os: darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve bundle version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/vm-image-v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/vm-image-v}"
+          else
+            VERSION="${{ inputs.version || '0.1.0' }}"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "full_office=$( [[ '${{ inputs.full_office }}' == 'true' ]] && echo 1 || echo 0 )" >> "${GITHUB_OUTPUT}"
+          echo "base_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/vm-image-v${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: amd64,arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Install host disk & compression utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            e2fsprogs \
+            qemu-utils \
+            zstd \
+            cpio \
+            gzip \
+            binutils
+
+      - name: Extract upstream Debian cloud kernel (vmlinux) and build initrd-micro
+        env:
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          DOCKER_PLATFORM: ${{ matrix.docker_platform }}
+        run: |
+          mkdir -p "build/vm-image/dist/${ARCH}"
+          docker run --rm --platform "${DOCKER_PLATFORM}" \
+            -e ARCH \
+            -e DEB_ARCH \
+            -v "${PWD}/build/vm-image/dist/${ARCH}:/out" \
+            debian:bookworm-slim bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                "linux-image-cloud-${DEB_ARCH}" \
+                busybox-static \
+                cpio \
+                file \
+                gzip \
+                kmod \
+                xz-utils \
+                zstd
+              KIMG="$(ls -1 /boot/vmlinuz-* | sort -V | tail -n 1)"
+              KVER="$(basename "${KIMG}" | sed "s/^vmlinuz-//")"
+              if [ "${ARCH}" = "arm64" ] && file -L "${KIMG}" | grep -qi gzip; then
+                gzip -dc "${KIMG}" > "/out/vmlinux.${ARCH}"
+              else
+                cp -L "${KIMG}" "/out/vmlinux.${ARCH}"
+              fi
+
+              INITRD_DIR="$(mktemp -d)"
+              mkdir -p "${INITRD_DIR}"/{bin,dev,etc,mnt/root,proc,sbin,sys,lib/modules}
+              cp -a "/lib/modules/${KVER}" "${INITRD_DIR}/lib/modules/"
+              depmod -b "${INITRD_DIR}" "${KVER}" 2>/dev/null || true
+              cp /bin/busybox "${INITRD_DIR}/bin/busybox"
+              for cmd in sh mount umount switch_root mkdir sleep blkid insmod modprobe grep cut head; do
+                ln -s busybox "${INITRD_DIR}/bin/${cmd}"
+              done
+              cat > "${INITRD_DIR}/init" << "INITEOF"
+          #!/bin/busybox sh
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev
+          for mod in hv_vmbus hv_storvsc hv_netvsc hv_sock virtio_pci virtio_blk virtio_scsi scsi_mod sd_mod ext4 overlay 9pnet_virtio 9p virtiofs vsock vmw_vsock_virtio_transport; do
+            /bin/busybox modprobe "${mod}" 2>/dev/null || true
+          done
+          ROOTDEV="$(/bin/busybox blkid | /bin/busybox grep "navis-rootfs" | /bin/busybox cut -d: -f1 | /bin/busybox head -n 1)"
+          if [ -z "${ROOTDEV}" ]; then
+            for d in /dev/vda /dev/sda; do
+              [ -b "${d}" ] && ROOTDEV="${d}" && break
+            done
+          fi
+          mount -t ext4 -o ro "${ROOTDEV}" /mnt/root
+          exec switch_root /mnt/root /sbin/navis-init
+          INITEOF
+              chmod 0755 "${INITRD_DIR}/init"
+              (cd "${INITRD_DIR}" && find . | cpio -o -H newc --quiet | gzip -9 > "/out/initrd-micro.${ARCH}.img")
+              echo "Kernel=${KVER}"
+            '
+          for f in "vmlinux.${ARCH}" "initrd-micro.${ARCH}.img"; do
+            target="build/vm-image/dist/${ARCH}/${f}"
+            printf "%s  %s\n" "$(sha256sum "${target}" | awk '{print $1}')" "${f}" > "${target}.sha256"
+            zstd -T0 -19 --force --quiet "${target}" -o "${target}.zst"
+            printf "%s  %s\n" "$(sha256sum "${target}.zst" | awk '{print $1}')" "${f}.zst" > "${target}.zst.sha256"
+          done
+
+      - name: Build rootfs disk (${{ matrix.disk_format }})
+        run: |
+          SIZE_MB=4096
+          if [ "${{ steps.meta.outputs.full_office }}" = "1" ]; then
+            SIZE_MB=6144
+          fi
+          bash build/vm-image/scripts/build-rootfs.sh \
+            --arch "${{ matrix.arch }}" \
+            --full-office "${{ steps.meta.outputs.full_office }}" \
+            --size-mb "${SIZE_MB}" \
+            --format "${{ matrix.disk_format }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --output-dir "build/vm-image/dist/${{ matrix.arch }}"
+
+      - name: Build navis-bin overlay disk (${{ matrix.disk_format }})
+        run: |
+          bash build/vm-image/scripts/build-navis-bin.sh \
+            --arch "${{ matrix.arch }}" \
+            --format "${{ matrix.disk_format }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --output-dir "build/vm-image/dist/${{ matrix.arch }}"
+
+      - name: Smoke-test disk images & compression integrity
+        env:
+          ARCH: ${{ matrix.arch }}
+          DISK_FORMAT: ${{ matrix.disk_format }}
+        run: |
+          DIST_DIR="build/vm-image/dist/${ARCH}"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+
+          bash build/vm-image/scripts/create-session-disk.sh \
+            --size-mb 256 \
+            --format "${DISK_FORMAT}" \
+            --output-dir "${SMOKE_DIR}"
+
+          # Verify zstd archives decompress cleanly
+          for zst in "${DIST_DIR}"/*.zst; do
+            zstd -t "${zst}"
+          done
+
+          # Inspect ext4 or VHDX payloads
+          if [ "${DISK_FORMAT}" = "vhdx" ]; then
+            qemu-img check "${DIST_DIR}/rootfs.${ARCH}.vhdx"
+            qemu-img check "${DIST_DIR}/navis-bin.${ARCH}.vhdx"
+            qemu-img check "${SMOKE_DIR}/sessiondata.vhdx"
+            qemu-img convert -f vhdx -O raw "${DIST_DIR}/navis-bin.${ARCH}.vhdx" "${SMOKE_DIR}/navis-bin.raw"
+            qemu-img convert -f vhdx -O raw "${DIST_DIR}/rootfs.${ARCH}.vhdx" "${SMOKE_DIR}/rootfs.raw"
+            qemu-img convert -f vhdx -O raw "${SMOKE_DIR}/sessiondata.vhdx" "${SMOKE_DIR}/sessiondata.raw"
+          else
+            cp "${DIST_DIR}/navis-bin.${ARCH}.img" "${SMOKE_DIR}/navis-bin.raw"
+            cp "${DIST_DIR}/rootfs.${ARCH}.img" "${SMOKE_DIR}/rootfs.raw"
+            cp "${SMOKE_DIR}/sessiondata.img" "${SMOKE_DIR}/sessiondata.raw"
+          fi
+
+          e2fsck -fn "${SMOKE_DIR}/rootfs.raw"
+          e2fsck -fn "${SMOKE_DIR}/navis-bin.raw"
+          e2fsck -fn "${SMOKE_DIR}/sessiondata.raw"
+
+          debugfs -R "stat /sbin/navis-init" "${SMOKE_DIR}/rootfs.raw" >/dev/null
+          debugfs -R "stat /usr/local/bin/navis-guestd" "${SMOKE_DIR}/rootfs.raw" >/dev/null
+          debugfs -R "stat /etc/resolv.conf" "${SMOKE_DIR}/rootfs.raw" >/dev/null
+          debugfs -R "stat /bin/navis-guestd" "${SMOKE_DIR}/navis-bin.raw" >/dev/null
+          debugfs -R "stat /bin/navis-fsguard" "${SMOKE_DIR}/navis-bin.raw" >/dev/null
+          debugfs -R "stat /opt/navis/cli-wrapper" "${SMOKE_DIR}/navis-bin.raw" >/dev/null
+          debugfs -R "stat /uploads" "${SMOKE_DIR}/sessiondata.raw" >/dev/null
+          debugfs -R "stat /outputs" "${SMOKE_DIR}/sessiondata.raw" >/dev/null
+          echo "All ext4/VHDX smoke checks passed for ${ARCH}"
+
+      - name: Generate and verify vm-bundle-manifest.json
+        run: |
+          DIST_DIR="build/vm-image/dist/${{ matrix.arch }}"
+          MANIFEST_PATH="${DIST_DIR}/vm-bundle-manifest.${{ matrix.arch }}.json"
+          node build/vm-image/scripts/build-manifest.mjs \
+            --version "${{ steps.meta.outputs.version }}" \
+            --arch "${{ matrix.arch }}" \
+            --platform "${{ matrix.target_os }}" \
+            --disk-format "${{ matrix.disk_format }}" \
+            --input-dir "${DIST_DIR}" \
+            --base-url "${{ steps.meta.outputs.base_url }}" \
+            --output "${MANIFEST_PATH}"
+
+          node build/vm-image/scripts/build-manifest.mjs \
+            --verify "${MANIFEST_PATH}" \
+            --input-dir "${DIST_DIR}"
+
+          (cd "${DIST_DIR}" && sha256sum *.zst "vm-bundle-manifest.${{ matrix.arch }}.json" > "SHA256SUMS.${{ matrix.arch }}.txt")
+
+      - name: Upload bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-bundle-${{ matrix.arch }}
+          retention-days: 14
+          path: |
+            build/vm-image/dist/${{ matrix.arch }}/*.zst
+            build/vm-image/dist/${{ matrix.arch }}/*.sha256
+            build/vm-image/dist/${{ matrix.arch }}/vm-bundle-manifest.${{ matrix.arch }}.json
+            build/vm-image/dist/${{ matrix.arch }}/SHA256SUMS.${{ matrix.arch }}.txt
+
+  publish-release:
+    name: Publish VM Bundle Release
+    needs: build-bundle
+    if: startsWith(github.ref, 'refs/tags/vm-image-v') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vm-bundle-*
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Merge SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          cat SHA256SUMS.*.txt | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release with manifests & checksums
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/vm-image-v') && github.ref_name || format('vm-image-v{0}', inputs.version) }}
+          name: Navis Cowork Micro-VM Bundle ${{ startsWith(github.ref, 'refs/tags/vm-image-v') && github.ref_name || format('v{0}', inputs.version) }}
+          generate_release_notes: true
+          files: |
+            release-artifacts/*.zst
+            release-artifacts/vm-bundle-manifest.*.json
+            release-artifacts/SHA256SUMS.txt

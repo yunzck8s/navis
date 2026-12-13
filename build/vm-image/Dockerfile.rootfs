@@ -1,0 +1,134 @@
+# syntax=docker/dockerfile:1.7
+# Reproducible Debian bookworm-slim Cowork Micro-VM rootfs.
+# Built 100% from open-source upstream packages (zero proprietary Anthropic binaries).
+#
+# Build args:
+#   FULL_OFFICE=0  -> Slim default image (no LibreOffice)
+#   FULL_OFFICE=1  -> Full office suite (adds libreoffice-core, poppler-utils, fonts)
+#   NODE_MAJOR=22  -> Node.js LTS major version
+
+FROM debian:bookworm-slim
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG FULL_OFFICE=0
+ARG NODE_MAJOR=22
+ARG NAVIS_ROOTFS_VERSION=0.1.0
+
+LABEL org.opencontainers.image.title="Navis Cowork Micro-VM RootFS" \
+      org.opencontainers.image.description="Reproducible Debian bookworm-slim runtime for Navis Cowork Micro-VM" \
+      org.opencontainers.image.version="${NAVIS_ROOTFS_VERSION}" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+# 1. Core Linux toolchain, filesystem utilities, FUSE, Python, and process supervisor
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        coreutils \
+        curl \
+        dnsutils \
+        e2fsprogs \
+        fd-find \
+        file \
+        findutils \
+        fuse3 \
+        git \
+        gnupg \
+        iproute2 \
+        iputils-ping \
+        jq \
+        less \
+        mount \
+        openssh-client \
+        openssl \
+        procps \
+        python3 \
+        python3-pip \
+        python3-venv \
+        ripgrep \
+        socat \
+        sqlite3 \
+        tar \
+        tini \
+        unzip \
+        util-linux \
+        vim-tiny \
+        xz-utils \
+        zstd \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. Node.js v22 (official NodeSource apt repository, supports amd64 & arm64)
+RUN mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+        | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+        > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
+    && node --version \
+    && npm --version \
+    && rm -rf /var/lib/apt/lists/*
+
+# 3. Python document & data reporting stack (available to system python3 without venv activation)
+RUN python3 -m pip install --no-cache-dir --break-system-packages \
+        "pyyaml>=6.0,<7.0" \
+        "openpyxl>=3.1,<4.0" \
+        "python-docx>=1.1,<2.0" \
+        "pypdf>=5.0,<6.0" \
+        "reportlab>=4.2,<5.0" \
+    && python3 -c "import yaml, openpyxl, docx, pypdf, reportlab; print('python toolchain ok')"
+
+# 4. Optional full office & PDF rendering stack (FULL_OFFICE=1 vs slim default)
+RUN if [ "${FULL_OFFICE}" = "1" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends \
+            libreoffice-core \
+            libreoffice-writer \
+            libreoffice-calc \
+            poppler-utils \
+            fonts-dejavu-core \
+            fonts-liberation \
+        && rm -rf /var/lib/apt/lists/*; \
+    else \
+        apt-get update \
+        && apt-get install -y --no-install-recommends \
+            fonts-dejavu-core \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# 5. Micro-VM directory layout, FUSE configuration, non-root cowork user, and release metadata
+#    Pre-create all mountpoints and symlinks required when rootfs is mounted strictly read-only.
+RUN mkdir -p \
+        /proc \
+        /sys \
+        /dev \
+        /run \
+        /tmp \
+        /sessions \
+        /mnt/navis-bin \
+        /mnt/host \
+        /opt/navis/bin \
+        /etc/navis/ca-certificates \
+        /usr/local/share/ca-certificates/navis \
+    && echo "user_allow_other" > /etc/fuse.conf \
+    && useradd -m -u 1000 -s /bin/bash cowork \
+    && printf "NAVIS_ROOTFS_VERSION=%s\nFULL_OFFICE=%s\nNODE_MAJOR=%s\n" \
+        "${NAVIS_ROOTFS_VERSION}" "${FULL_OFFICE}" "${NODE_MAJOR}" > /etc/navis/rootfs-release \
+    && rm -rf /tmp/* /var/tmp/* /var/cache/apt/archives/*
+
+# 6. Install minimal PID 1 init script, fallback cli-wrapper, and pre-linked navis-bin paths
+#    so a read-only rootfs never attempts to create symlinks on `/` at boot.
+COPY init/navis-init /sbin/navis-init
+COPY cli-wrapper/cli-wrapper.sh /opt/navis/cli-wrapper-fallback
+RUN chmod 0755 /sbin/navis-init /opt/navis/cli-wrapper-fallback \
+    && ln -sfn /mnt/navis-bin/bin/navis-guestd /usr/local/bin/navis-guestd \
+    && ln -sfn /mnt/navis-bin/bin/navis-fsguard /usr/local/bin/navis-fsguard \
+    && ln -sfn /mnt/navis-bin/opt/navis/cli-wrapper /opt/navis/cli-wrapper
+
+ENV PATH="/opt/navis/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    LANG="C.UTF-8" \
+    LC_ALL="C.UTF-8" \
+    NAVIS_VM="1"
+
+ENTRYPOINT ["/sbin/navis-init"]
