@@ -14,6 +14,45 @@ import {
 } from "../workers/cliBinaryResolver.js";
 
 /**
+ * Determines whether a model profile is genuinely configured and ready to
+ * appear in the chat model picker or run a session:
+ * - `subscription`: requires the corresponding official CLI login AND not explicitly disabled.
+ * - `api-key`: requires a saved API key OR being explicitly saved (`!isPreset`, e.g. Ollama/vLLM).
+ * - `external-gateway`: requires being explicitly saved (`!isPreset`) OR having a saved token.
+ */
+export function isModelProfileConfigured(
+  profile: ModelProfile,
+  authStatus: Pick<AuthStatus, "claude" | "codex">,
+  disabledSubscriptionIds?: ReadonlySet<string> | readonly string[],
+): boolean {
+  if (profile.track === "subscription") {
+    if (profile.hasApiKey === false) {
+      return false;
+    }
+    if (disabledSubscriptionIds) {
+      const disabled =
+        "has" in disabledSubscriptionIds
+          ? disabledSubscriptionIds.has(profile.id)
+          : disabledSubscriptionIds.includes(profile.id);
+      if (disabled) {
+        return false;
+      }
+    }
+    return (
+      (profile.harness === "claude" && Boolean(authStatus.claude.authenticated)) ||
+      (profile.harness === "codex" && Boolean(authStatus.codex.authenticated))
+    );
+  }
+  if (profile.track === "api-key") {
+    return profile.hasApiKey === true || !profile.isPreset;
+  }
+  if (profile.track === "external-gateway") {
+    return !profile.isPreset || profile.hasApiKey === true;
+  }
+  return false;
+}
+
+/**
  * Built-in Three-Track Model & Subscription presets:
  * Track 1 (`subscription`): Official Claude Code `/login` + Official Codex ChatGPT OAuth
  * Track 2 (`api-key`): Anthropic API, OpenAI API, DeepSeek, Kimi, Zhipu GLM, Qwen, MiniMax, OpenRouter, Ollama
@@ -24,7 +63,7 @@ export function getDefaultModelProfiles(): ModelProfile[] {
     // Track 1: Official Subscriptions (native CLI auth, NEVER scrapes OAuth tokens)
     {
       id: "claude-subscription",
-      name: "Claude Pro / Max (Official CLI)",
+      name: "Claude Pro / Max（官方 CLI）",
       track: "subscription",
       provider: "anthropic-cli",
       harness: "claude",
@@ -40,11 +79,11 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       hasApiKey: true,
       isPreset: true,
       description:
-        "Uses your official `claude /login` subscription directly inside Claude Code CLI without extracting tokens.",
+        "直接复用本机官方 claude /login 订阅登录态，不读取或提取任何 OAuth 令牌。",
     },
     {
       id: "chatgpt-codex-subscription",
-      name: "ChatGPT Plus / Pro (Codex CLI)",
+      name: "ChatGPT Plus / Pro（Codex CLI）",
       track: "subscription",
       provider: "openai-codex-cli",
       harness: "codex",
@@ -56,7 +95,7 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       hasApiKey: true,
       isPreset: true,
       description:
-        "Uses official `codex app-server` with your ChatGPT OAuth session.",
+        "使用本机官方 codex app-server 与 ChatGPT OAuth 登录会话。",
     },
 
     // Track 2: API Keys & Coding Plans via Bifrost / ops-daemon ephemeral lease
@@ -77,7 +116,7 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       authHeader: "x-api-key",
       hasApiKey: false,
       isPreset: true,
-      description: "Direct Anthropic Console API key (including Max monthly API credits).",
+      description: "直连 Anthropic 官方 API 密钥（支持 Max 月度 API 额度）。",
     },
     {
       id: "openai-api",
@@ -92,7 +131,7 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
-      description: "Direct OpenAI Platform API key via Responses/Chat proxy.",
+      description: "直连 OpenAI 平台 API 密钥（Responses / Chat 协议）。",
     },
     {
       id: "deepseek",
@@ -107,12 +146,12 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
-      codingPlanTag: "Anthropic-Compatible",
-      description: "DeepSeek V3 / R1 via Anthropic-compatible endpoint.",
+      codingPlanTag: "Anthropic 兼容",
+      description: "通过 Anthropic 兼容接口调用 DeepSeek V3 / R1。",
     },
     {
       id: "kimi",
-      name: "Kimi (Moonshot)",
+      name: "Kimi（月之暗面）",
       track: "api-key",
       provider: "moonshot",
       harness: "claude",
@@ -124,11 +163,11 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       hasApiKey: false,
       isPreset: true,
       codingPlanTag: "Coding Plan",
-      description: "Moonshot Kimi K2 Coding Plan / API endpoint.",
+      description: "Moonshot Kimi K2 编程套餐 / API 接口。",
     },
     {
       id: "zhipu-glm",
-      name: "Zhipu GLM / Z.ai",
+      name: "智谱 GLM / Z.ai",
       track: "api-key",
       provider: "zhipu",
       harness: "claude",
@@ -140,11 +179,11 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       hasApiKey: false,
       isPreset: true,
       codingPlanTag: "Coding Plan",
-      description: "Zhipu BigModel / Z.ai GLM Coding Plan.",
+      description: "智谱 BigModel / Z.ai GLM Coding Plan 接口。",
     },
     {
       id: "qwen",
-      name: "Qwen (DashScope)",
+      name: "通义千问（百炼）",
       track: "api-key",
       provider: "qwen",
       harness: "claude",
@@ -156,7 +195,7 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       hasApiKey: false,
       isPreset: true,
       codingPlanTag: "Coding Plan",
-      description: "Alibaba Cloud Qwen3 Coder endpoint.",
+      description: "阿里云百炼 Qwen3 Coder 编程套餐接口。",
     },
     {
       id: "minimax",
@@ -171,7 +210,7 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
-      description: "MiniMax Anthropic-compatible API endpoint.",
+      description: "MiniMax Anthropic 兼容 API 接口。",
     },
     {
       id: "openrouter",
@@ -190,11 +229,11 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
-      description: "Multi-provider OpenRouter API translated via Navis Bifrost gateway.",
+      description: "通过 Navis Bifrost 网关调用 OpenRouter 多模型 API。",
     },
     {
       id: "ollama-local",
-      name: "Ollama / vLLM (Local)",
+      name: "Ollama / vLLM（本地）",
       track: "api-key",
       provider: "ollama",
       harness: "claude",
@@ -203,15 +242,15 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       model: "qwen2.5-coder:32b",
       availableModels: ["qwen2.5-coder:32b", "deepseek-r1:14b"],
       authHeader: "none",
-      hasApiKey: true,
+      hasApiKey: false,
       isPreset: true,
-      description: "Zero-cost local models running on Ollama or vLLM.",
+      description: "零成本接入本机运行的 Ollama 或 vLLM 本地模型服务。",
     },
 
     // Track 3: Custom External Proxy Gateway
     {
       id: "external-gateway-default",
-      name: "Custom Gateway (LiteLLM / CLIProxyAPI / New API)",
+      name: "自定义外部网关（LiteLLM / CLIProxyAPI / New API）",
       track: "external-gateway",
       provider: "custom-gateway",
       harness: "claude",
@@ -223,7 +262,7 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       hasApiKey: false,
       isPreset: true,
       description:
-        "Connect your self-hosted LiteLLM, CLIProxyAPI, New API, or CC Switch endpoint with a virtual key.",
+        "接入自建 LiteLLM、CLIProxyAPI、New API 或 CC Switch 聚合网关与虚拟密钥。",
     },
   ];
 }
@@ -284,7 +323,7 @@ export function buildSessionHarnessEnv(
   if (profile.track === "subscription") {
     if (executionMode === "vm") {
       warnings.push(
-        "Official CLI subscription auth runs best in Local Mode or with an authenticated CLI session inside the VM.",
+        "官方 CLI 订阅认证在隔离工作区沙箱或已在 VM 内登录 CLI 时体验最佳。",
       );
     }
     return { env, unsetKeys, usesProxyLease: false, warnings };
@@ -320,7 +359,7 @@ export function buildSessionHarnessEnv(
     }
 
     warnings.push(
-      "ops-daemon Bifrost proxy lease is unavailable; real API keys are never injected directly into child processes or VMs.",
+      "ops-daemon Bifrost 代理租约暂不可用；出于安全策略，不会向子进程或 VM 直接注入原始 API 密钥。",
     );
     return { env, unsetKeys, usesProxyLease: false, warnings };
   }
@@ -340,7 +379,7 @@ export function buildSessionHarnessEnv(
 
   if (executionMode === "vm") {
     warnings.push(
-      "Refused to pass raw external gateway credentials into VM without an ephemeral ops-daemon proxy lease.",
+      "无临时 ops-daemon 代理租约时，拒绝向 VM 传入外部网关原始凭据。",
     );
     return { env, unsetKeys, usesProxyLease: false, warnings };
   }
@@ -412,9 +451,9 @@ export function detectCliAuthStatus(opts?: {
     loginCommand: "claude /login",
     note: claudeBin
       ? claudeAuthenticated
-        ? "Official Claude Code CLI session detected."
-        : "Claude Code CLI installed. Run `claude /login` in your terminal to sign in with Claude Pro/Max."
-      : "Install Claude Code CLI with `npm install -g @anthropic-ai/claude-code`.",
+        ? "已检测到本机官方 Claude Code CLI 登录会话。"
+        : "已安装 Claude Code CLI。请在终端运行 claude /login 登录您的 Claude Pro / Max 订阅。"
+      : "尚未安装 Claude Code CLI，请先执行 npm install -g @anthropic-ai/claude-code 安装。",
   };
 
   // Detect OpenAI Codex CLI (presence check only — zero token extraction)
@@ -427,13 +466,13 @@ export function detectCliAuthStatus(opts?: {
     binaryPath: codexBin?.displayPath,
     version: codexBin ? probeCliVersion(codexBin) : undefined,
     authenticated: codexAuthenticated,
-    accountLabel: codexAuthenticated ? "Codex CLI Signed In" : undefined,
+    accountLabel: codexAuthenticated ? "已登录 Codex CLI" : undefined,
     loginCommand: "codex login",
     note: codexBin
       ? codexAuthenticated
-        ? "Official Codex CLI ChatGPT OAuth session detected."
-        : "Codex CLI installed. Run `codex login` to authenticate with ChatGPT Plus/Pro."
-      : "Install OpenAI Codex CLI with `npm install -g @openai/codex`.",
+        ? "已检测到本机官方 Codex CLI（ChatGPT OAuth）登录会话。"
+        : "已安装 Codex CLI。请在终端运行 codex login 登录您的 ChatGPT Plus / Pro 订阅。"
+      : "尚未安装 OpenAI Codex CLI，请先执行 npm install -g @openai/codex 安装。",
   };
 
   return {

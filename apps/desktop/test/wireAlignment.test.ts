@@ -128,6 +128,66 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
           return;
         }
 
+        if (req.method === "POST" && req.url === "/api/profiles/kimi/test") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              track: "coding-plan",
+              protocol: "anthropic",
+              status: 401,
+              latencyMs: 25,
+              message: "HTTP 401 from api.moonshot.cn",
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "POST" && req.url === "/api/profiles/claude-subscription/test") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              track: "subscription",
+              protocol: "native-cli",
+              latencyMs: 1,
+              message:
+                "Native CLI subscription profile (handled directly by official CLI; no API key required)",
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "POST" && req.url === "/api/profiles/anthropic-api/test") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              track: "api-key",
+              protocol: "anthropic",
+              latencyMs: 1,
+              message: "API key is not configured",
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "POST" && req.url === "/api/profiles/openrouter/test") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              track: "api-key",
+              protocol: "openai-chat",
+              status: 404,
+              latencyMs: 40,
+              message:
+                "Endpoint reachable (openrouter.ai returned 404 on /models probe)",
+            }),
+          );
+          return;
+        }
+
         if (req.method === "POST" && req.url === "/api/leases") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
@@ -229,7 +289,7 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
       expect(kimi?.codingPlanTag).toBe("Coding Plan");
       const ds = profiles.find((p) => p.id === "deepseek");
       expect(ds?.track).toBe("api-key");
-      expect(ds?.codingPlanTag).toBe("Anthropic-Compatible");
+      expect(ds?.codingPlanTag).toBe("Anthropic 兼容");
       expect(ds?.hasApiKey).toBe(true);
 
       // 2. POST /api/profiles sends Go-compatible payload
@@ -248,10 +308,32 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
       expect(receivedSaveBodies).toHaveLength(1);
       expect(receivedSaveBodies[0].apiKey).toBe("sk-secret-test");
 
-      // 3. POST /api/profiles/:id/test maps Go `status` -> `statusCode`
+      // 3. POST /api/profiles/:id/test maps Go `status` -> `statusCode` and localizes probe copy
       const testRes = await client.testProfile("deepseek");
       expect(testRes.ok).toBe(true);
       expect(testRes.statusCode).toBe(200);
+      expect(testRes.message).toContain("连通成功");
+      expect(testRes.message).toContain("api.deepseek.com");
+
+      const authFailRes = await client.testProfile("kimi");
+      expect(authFailRes.ok).toBe(false);
+      expect(authFailRes.statusCode).toBe(401);
+      expect(authFailRes.message).toContain("鉴权失败");
+      expect(authFailRes.message).toContain("HTTP 401");
+
+      const subTestRes = await client.testProfile("claude-subscription");
+      expect(subTestRes.ok).toBe(true);
+      expect(subTestRes.message).toContain("官方 CLI 订阅");
+
+      const noKeyRes = await client.testProfile("anthropic-api");
+      expect(noKeyRes.ok).toBe(false);
+      expect(noKeyRes.message).toContain("尚未配置 API 密钥");
+
+      const reach404Res = await client.testProfile("openrouter");
+      expect(reach404Res.ok).toBe(true);
+      expect(reach404Res.statusCode).toBe(404);
+      expect(reach404Res.message).toContain("接口连通成功");
+      expect(reach404Res.message).toContain("openrouter.ai");
 
       // 4. POST /api/leases maps `token` + `proxyPath`
       const lease = await client.createProxyLease("sess-1", "deepseek", "local");
@@ -380,8 +462,9 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
       const status = await client.getStatus();
       expect(status.serviceConnected).toBe(true);
       expect(status.hypervisorAvailable).toBe(true);
-      expect(status.hypervisorDetail).toContain("vmcompute: Running");
-      expect(status.hypervisorDetail).toContain("vmms: Running");
+      expect(status.hypervisorDetail).toContain("vmcompute：运行中");
+      expect(status.hypervisorDetail).toContain("vmms：运行中");
+      expect(status.actionableHint).toContain("自动沙箱托管");
       expect(status.hostMemoryMb).toBe(32768);
       expect(client.isEventsSubscribed).toBe(true);
 

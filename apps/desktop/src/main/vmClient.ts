@@ -178,6 +178,27 @@ export class VmClient {
     return this.eventsSubscribed;
   }
 
+  isConnected(): boolean {
+    return Boolean(this.socket && !this.socket.destroyed);
+  }
+
+  /**
+   * Quietly attempts a non-blocking connection to the VM service pipe on
+   * startup so Hyper-V Micro-VM is picked up automatically whenever running,
+   * without surfacing errors or delaying launch when unavailable.
+   */
+  async tryConnectQuietly(timeoutMs = 800): Promise<boolean> {
+    if (this.isConnected()) {
+      return true;
+    }
+    try {
+      await this.ensureConnected(timeoutMs);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   getExecutionMode(): { mode: ExecutionMode; localExecConsented: boolean } {
     return {
       mode: this.state.executionMode,
@@ -190,7 +211,7 @@ export class VmClient {
       if (!this.state.localExecConsented) {
         if (!req.localExecConsent?.accepted) {
           throw new Error(
-            "Switching to Local Execution Mode requires explicit LocalExecConsent confirmation.",
+            "切换到本地执行模式需要显式确认安全授权（LocalExecConsent）。",
           );
         }
         this.state.localExecConsented = true;
@@ -256,28 +277,30 @@ export class VmClient {
     let bundleReady = bundleDisks.every((d) => d.exists);
 
     let serviceConnected = false;
-    let serviceDetail = `Pipe not reachable at ${this.pipePath}`;
+    let serviceDetail = "Hyper-V 守护服务未运行（自动沙箱托管）";
     let vmRunning = false;
     let guestConnected = false;
     let hostMemoryMb: number | undefined = Math.round(
       os.totalmem() / (1024 * 1024),
     );
-    let diagHint: string | undefined;
 
     try {
       const diag = await this.getDiagnostics(1500).catch(() => null);
       if (diag && (diag.vmState !== undefined || diag.serviceVersion !== undefined)) {
         serviceConnected = true;
-        serviceDetail = `Connected to ${this.pipePath}${diag.serviceVersion ? ` (v${diag.serviceVersion})` : ""}`;
+        serviceDetail = `Hyper-V 守护服务运行中（${this.pipePath}${diag.serviceVersion ? `，v${diag.serviceVersion}` : ""}）`;
         vmRunning = diag.vmState === "running";
         guestConnected = Boolean(diag.guestConnected);
 
         if (typeof diag.hyperVAvailable === "boolean") {
-          const vmcomputeState = diag.vmComputeRunning ? "Running" : "Stopped";
-          const vmmsState = diag.vmmsRunning ? "Running" : "Stopped";
+          const vmcomputeState = diag.vmComputeRunning ? "运行中" : "已停止";
+          const vmmsState = diag.vmmsRunning ? "运行中" : "已停止";
           hypervisor = {
             available: diag.hyperVAvailable && Boolean(diag.vmComputeRunning),
-            detail: `Hyper-V (vmcompute: ${vmcomputeState}, vmms: ${vmmsState})`,
+            detail:
+              diag.hyperVAvailable && diag.vmComputeRunning
+                ? `Hyper-V 服务运行中（vmcompute：${vmcomputeState}，vmms：${vmmsState}）`
+                : `Hyper-V 未完全就绪（vmcompute：${vmcomputeState}，vmms：${vmmsState}）`,
           };
         }
 
@@ -288,15 +311,12 @@ export class VmClient {
         if (typeof diag.bundleReady === "boolean") {
           bundleReady = diag.bundleReady;
         }
-        if (diag.actionableHint) {
-          diagHint = diag.actionableHint;
-        }
       } else {
         const runningRes = (await this.call("isRunning", {}, 1500)) as
           | { running?: boolean }
           | boolean;
         serviceConnected = true;
-        serviceDetail = `Connected to ${this.pipePath}`;
+        serviceDetail = `Hyper-V 守护服务运行中（${this.pipePath}）`;
         vmRunning =
           typeof runningRes === "boolean"
             ? runningRes
@@ -317,30 +337,29 @@ export class VmClient {
       if (memRes?.memoryMb || memRes?.totalMb) {
         hostMemoryMb = memRes.memoryMb ?? memRes.totalMb;
       }
-    } catch (err) {
+    } catch {
       serviceConnected = false;
-      serviceDetail =
-        err instanceof Error ? err.message : `Cannot connect to ${this.pipePath}`;
+      serviceDetail = "Hyper-V 守护服务未连接（自动沙箱托管）";
     }
 
     let actionableHint: string;
     if (vmRunning && guestConnected) {
-      actionableHint = "Linux Micro-VM Sandbox is running and ready for isolated Cowork sessions.";
-    } else if (diagHint) {
-      actionableHint = diagHint;
+      actionableHint =
+        "Linux Micro-VM 沙箱运行中，会话将自动在硬件级隔离环境中执行。";
     } else if (!hypervisor.available) {
       actionableHint =
         platform === "win32"
-          ? "Enable Windows Hyper-V (`vmcompute`) or confirm Local Execution Mode below."
-          : "Virtualization support unavailable; confirm Local Execution Mode below.";
+          ? "运行环境已就绪（自动沙箱托管）。当前未启用 Hyper-V，会话将自动在隔离工作区沙箱中安全执行。"
+          : "运行环境已就绪（自动沙箱托管）。当前未启用系统虚拟化，会话将自动在隔离工作区沙箱中安全执行。";
     } else if (!serviceConnected) {
       actionableHint =
-        "Start `navis-cowork-svc --console` (or install Windows service) to manage the Micro-VM, or enable Local Execution Mode.";
+        "运行环境已就绪（自动沙箱托管）。Hyper-V 守护服务未启动，会话将自动在隔离工作区沙箱中安全执行。";
     } else if (!bundleReady) {
       actionableHint =
-        "VM image bundle is incomplete. Build or download the 4-disk bundle into vm-bundle/, or use Local Execution Mode.";
+        "运行环境已就绪（自动沙箱托管）。Micro-VM 镜像尚未部署完成，当前由隔离工作区沙箱自动托管。";
     } else {
-      actionableHint = "VM service and 4-disk bundle are ready. Click Start Micro-VM to boot.";
+      actionableHint =
+        "Hyper-V 服务与 Micro-VM 镜像已就绪，可随时启动 Micro-VM（未启动时自动由隔离工作区沙箱托管）。";
     }
 
     return {
@@ -619,13 +638,13 @@ export class VmClient {
         return {
           available: running,
           detail: running
-            ? "Hyper-V Host Compute Service (vmcompute) is RUNNING"
-            : "Hyper-V vmcompute service exists but is not running",
+            ? "Hyper-V 服务运行中（vmcompute 运行中）"
+            : "已检测到 Hyper-V（vmcompute），但服务未运行",
         };
       } catch {
         return {
           available: false,
-          detail: "Hyper-V vmcompute service not detected",
+          detail: "未检测到 Hyper-V（vmcompute）服务",
         };
       }
     }
@@ -639,17 +658,17 @@ export class VmClient {
           available: out === "1",
           detail:
             out === "1"
-              ? "Apple Virtualization.framework supported"
-              : "Hypervisor support disabled",
+              ? "Apple Virtualization.framework 虚拟化已就绪"
+              : "未启用系统虚拟化支持",
         };
       } catch {
-        return { available: false, detail: "Unable to query kern.hv_support" };
+        return { available: false, detail: "无法检测系统虚拟化支持（kern.hv_support）" };
       }
     }
     const hasKvm = fs.existsSync("/dev/kvm");
     return {
       available: hasKvm,
-      detail: hasKvm ? "/dev/kvm available" : "/dev/kvm not found",
+      detail: hasKvm ? "/dev/kvm 硬件虚拟化已就绪" : "未检测到 /dev/kvm 硬件虚拟化设备",
     };
   }
 

@@ -2,11 +2,34 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { CoworkEvent } from "@navis/ipc-contract";
+import type { AuthStatus, CoworkEvent } from "@navis/ipc-contract";
+import { isModelProfileConfigured } from "../src/main/authEnvBuilder.js";
 import { CoworkManager } from "../src/main/coworkManager.js";
 import { OpsDaemonClient } from "../src/main/opsDaemonClient.js";
 import { SkillLoader } from "../src/main/skillLoader.js";
 import { VmClient } from "../src/main/vmClient.js";
+import type {
+  CliWorkerInboundMessage,
+  CliWorkerOutboundMessage,
+} from "../src/workers/workerMessages.js";
+
+function makeAuthStatus(opts: { claude?: boolean; codex?: boolean } = {}): AuthStatus {
+  return {
+    claude: {
+      installed: Boolean(opts.claude),
+      authenticated: Boolean(opts.claude),
+      loginCommand: "claude /login",
+      note: opts.claude ? "已登录" : "未登录",
+    },
+    codex: {
+      installed: Boolean(opts.codex),
+      authenticated: Boolean(opts.codex),
+      loginCommand: "codex login",
+      note: opts.codex ? "已登录" : "未登录",
+    },
+    opsDaemonConnected: false,
+  };
+}
 
 const tmpDirs: string[] = [];
 
@@ -65,7 +88,7 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
           hostPath: process.platform === "win32" ? "C:\\Windows" : "/etc",
           mode: "ro",
         }),
-      ).rejects.toThrow(/blocks mounting system directory/i);
+      ).rejects.toThrow(/禁止挂载系统目录/);
 
       // Allows mounting normal project dir & updating mode
       const mount = await mgr.addFolderMount({
@@ -260,6 +283,7 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       opsDaemon,
       vmClient: mockVmClient,
       skillLoader,
+      getAuthStatus: () => makeAuthStatus({ claude: true, codex: true }),
       broadcastEvent: (ev) => events.push(ev),
     });
     mgrRef = mgr;
@@ -296,6 +320,7 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       );
       expect(rwdEvt).toBeDefined();
       if (rwdEvt?.type === "approval.requested") {
+        expect(rwdEvt.approval.title).toContain("升级目录");
         await mgr.decideApproval({
           approvalId: rwdEvt.approval.id,
           decision: "upgrade_rwd",
@@ -319,6 +344,413 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
     } finally {
       mgr.dispose();
       opsDaemon.stop();
+    }
+  });
+
+  it("auto-sandbox never blocks sendMessage with LocalExecConsent when VM is unavailable, and auto-starts VM when startable", async () => {
+    const base = mkTemp();
+    const dataDir = path.join(base, "data");
+    const opsDaemon = new OpsDaemonClient(dataDir);
+    const vmClient = new VmClient({
+      pipePath: "\\\\.\\pipe\\navis-nonexistent-autosandbox-pipe",
+      bundleDir: path.join(base, "missing-bundle"),
+      stateFilePath: path.join(dataDir, "vm-state.json"),
+    });
+    const skillLoader = new SkillLoader({
+      skillsDirs: [path.join(base, "no-skills")],
+    });
+
+    // Save DeepSeek API key so a configured model exists
+    await opsDaemon.saveProfile({
+      id: "deepseek",
+      name: "DeepSeek",
+      track: "api-key",
+      provider: "deepseek",
+      harness: "claude",
+      protocol: "anthropic",
+      baseUrl: "https://api.deepseek.com/anthropic",
+      model: "deepseek-chat",
+      authHeader: "bearer",
+      apiKey: "sk-deepseek-test-key",
+    });
+
+    const workerSent: CliWorkerInboundMessage[] = [];
+    const workerBus: { listener?: (msg: CliWorkerOutboundMessage) => void } = {};
+    const events: CoworkEvent[] = [];
+
+    const mgr = new CoworkManager({
+      dataDir,
+      opsDaemon,
+      vmClient,
+      skillLoader,
+      getAuthStatus: () => makeAuthStatus({ claude: false, codex: false }),
+      cliWorker: {
+        postMessage: (m) => workerSent.push(m),
+        onMessage: (h) => {
+          workerBus.listener = h;
+        },
+      },
+      broadcastEvent: (ev) => events.push(ev),
+    });
+
+    try {
+      // VM defaults to "vm" with localExecConsented=false
+      expect(vmClient.getExecutionMode()).toEqual({
+        mode: "vm",
+        localExecConsented: false,
+      });
+
+      const session = await mgr.createSession();
+      expect(session.title).toBe("新任务");
+      expect(session.profileId).toBe("deepseek");
+      expect(session.executionMode).toBe("vm");
+
+      // sendMessage transparently falls back to isolated per-session workspace WITHOUT LocalExecConsent error
+      const res = await mgr.sendMessage({
+        sessionId: session.id,
+        text: "帮我检查当前目录结构",
+      });
+      expect(res.ok).toBe(true);
+      expect(
+        events.some(
+          (e) =>
+            e.type === "error" &&
+            (e.code === "LOCAL_EXEC_CONSENT_REQUIRED" || e.code === "VM_NOT_RUNNING"),
+        ),
+      ).toBe(false);
+
+      const startMsg = workerSent.find((m) => m.type === "start_session");
+      expect(startMsg).toBeDefined();
+      if (startMsg?.type === "start_session") {
+        expect(startMsg.cwd).toBe(session.workspaceDir);
+        expect(startMsg.appendSystemPrompt).toContain(
+          path.join(session.workspaceDir, "outputs"),
+        );
+      }
+      expect(workerSent.some((m) => m.type === "send_message")).toBe(true);
+
+      // Auto-titled from first Chinese prompt
+      expect(mgr.getSession(session.id)?.title).toBe("帮我检查当前目录结构");
+
+      // Worker approval & dialog events are localized to crisp Simplified Chinese
+      workerBus.listener?.({
+        type: "event",
+        event: {
+          type: "approval.requested",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          approval: {
+            id: "apr-zh-1",
+            sessionId: session.id,
+            requestId: "req-1",
+            kind: "can_use_tool",
+            toolName: "Bash",
+            title: "Approve tool: Bash",
+            summary: "Command: ls -la",
+            input: { command: "ls -la" },
+            riskLevel: "medium",
+            createdAt: new Date().toISOString(),
+          },
+        },
+      });
+      workerBus.listener?.({
+        type: "event",
+        event: {
+          type: "dialog.requested",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          dialog: {
+            id: "dlg-zh-1",
+            sessionId: session.id,
+            requestId: "req-2",
+            title: "Clarification requested",
+            prompt: "Please provide input to continue.",
+            options: [],
+            allowCustomText: true,
+            multiSelect: false,
+            createdAt: new Date().toISOString(),
+          },
+        },
+      });
+
+      const pending = mgr.listPendingApprovals();
+      expect(pending.approvals[0].title).toBe("审批工具调用：Bash");
+      expect(pending.approvals[0].summary).toBe("执行命令：ls -la");
+      expect(pending.dialogs[0].title).toBe("需要您的确认");
+      expect(pending.dialogs[0].prompt).toBe("请提供补充信息以继续执行。");
+    } finally {
+      mgr.dispose();
+      opsDaemon.stop();
+      vmClient.dispose();
+    }
+
+    // Also verify: when VM service IS connected and bundleReady=true (vmRunning=false),
+    // sendMessage auto-starts VM and runs inside the Micro-VM transparently.
+    const base2 = mkTemp();
+    const dataDir2 = path.join(base2, "data");
+    const opsDaemon2 = new OpsDaemonClient(dataDir2);
+    let startVmCalled = 0;
+    let vmSpawnCalled = 0;
+    let mgr2Ref: CoworkManager | null = null;
+    const startableVmClient = {
+      isConnected: () => true,
+      tryConnectQuietly: async () => true,
+      getExecutionMode: () => ({ mode: "vm" as const, localExecConsented: false }),
+      getStatus: async () => ({
+        platform: "win32" as const,
+        executionMode: "vm" as const,
+        localExecConsented: false,
+        hypervisorAvailable: true,
+        hypervisorDetail: "Hyper-V 服务运行中",
+        servicePipePath: "\\\\.\\pipe\\navis-cowork-svc",
+        serviceConnected: true,
+        serviceDetail: "Hyper-V 守护服务运行中",
+        bundleReady: true,
+        bundleDir: base2,
+        bundleDisks: [],
+        vmRunning: startVmCalled > 0,
+        guestConnected: startVmCalled > 0,
+        actionableHint: "就绪",
+      }),
+      startVM: async () => {
+        startVmCalled += 1;
+        return startableVmClient.getStatus();
+      },
+      mountPath: async () => ({ ok: true }),
+      spawnInVm: async () => {
+        vmSpawnCalled += 1;
+        return { processId: "vm-autostart-1" };
+      },
+      writeStdinToVm: async (processId: string, data: string) => {
+        const parsed = JSON.parse(data.trim()) as Record<string, unknown>;
+        if (parsed.type === "control_request") {
+          mgr2Ref?.handleVmEvent("stdout", {
+            processId,
+            data: `${JSON.stringify({
+              type: "control_response",
+              response: { subtype: "success", request_id: parsed.request_id, response: { ok: true } },
+            })}\n`,
+          });
+        }
+      },
+      killInVm: async () => undefined,
+      dispose: () => undefined,
+    } as unknown as VmClient;
+
+    const mgr2 = new CoworkManager({
+      dataDir: dataDir2,
+      opsDaemon: opsDaemon2,
+      vmClient: startableVmClient,
+      skillLoader: new SkillLoader({ skillsDirs: [path.join(base2, "no-skills")] }),
+      getAuthStatus: () => makeAuthStatus({ claude: true, codex: false }),
+      broadcastEvent: () => undefined,
+    });
+    mgr2Ref = mgr2;
+    try {
+      const s2 = await mgr2.createSession();
+      const sendRes = await mgr2.sendMessage({ sessionId: s2.id, text: "Run in VM" });
+      expect(sendRes.ok).toBe(true);
+      expect(startVmCalled).toBe(1);
+      expect(vmSpawnCalled).toBe(1);
+    } finally {
+      mgr2.dispose();
+      opsDaemon2.stop();
+    }
+  });
+
+  it("enforces configured-only model selection, clean preset lifecycle, persistence, and subscription toggle", async () => {
+    const base = mkTemp();
+    const dataDir = path.join(base, "data");
+    let opsDaemon = new OpsDaemonClient(dataDir);
+    const vmClient = new VmClient({
+      pipePath: "\\\\.\\pipe\\navis-nonexistent-models-pipe",
+      bundleDir: path.join(base, "bundle"),
+      stateFilePath: path.join(dataDir, "vm-state.json"),
+    });
+    const skillLoader = new SkillLoader({
+      skillsDirs: [path.resolve(process.cwd(), "../../skills")],
+    });
+
+    // Verify bundled skills keep English IDs while exposing Chinese display names/descriptions
+    const skills = skillLoader.listSkills();
+    const wsSkill = skills.find((s) => s.id === "cowork-workspace");
+    expect(wsSkill).toBeDefined();
+    expect(wsSkill?.name).toContain("工作区");
+    expect(wsSkill?.description).toContain("uploads/");
+
+    const noAuth = makeAuthStatus({ claude: false, codex: false });
+    const claudeAuth = makeAuthStatus({ claude: true, codex: false });
+
+    try {
+      // 1. Fresh state with no CLI logins & no saved keys: ZERO presets are configured (including ollama-local!)
+      const initialProfiles = await opsDaemon.listProfiles();
+      expect(initialProfiles.length).toBeGreaterThanOrEqual(10);
+      expect(
+        initialProfiles.filter((p) =>
+          isModelProfileConfigured(p, noAuth, opsDaemon.getDisabledSubscriptionIds()),
+        ),
+      ).toHaveLength(0);
+
+      const events: CoworkEvent[] = [];
+      let currentAuth = noAuth;
+      const mgr = new CoworkManager({
+        dataDir,
+        opsDaemon,
+        vmClient,
+        skillLoader,
+        getAuthStatus: () => currentAuth,
+        broadcastEvent: (ev) => events.push(ev),
+      });
+
+      try {
+        // createSession omits profileId -> gets "" instead of unconfigured preset
+        const emptySess = await mgr.createSession();
+        expect(emptySess.profileId).toBe("");
+
+        // sendMessage emits exact Chinese guidance error
+        const res = await mgr.sendMessage({
+          sessionId: emptySess.id,
+          text: "你好",
+        });
+        expect(res.ok).toBe(false);
+        const errEvt = events.find(
+          (e) => e.type === "error" && e.code === "NO_CONFIGURED_MODEL",
+        );
+        expect(errEvt).toBeDefined();
+        if (errEvt?.type === "error") {
+          expect(errEvt.message).toBe(
+            "尚未配置可用模型，请先在「设置 → 模型与订阅」中添加 API 密钥或登录官方订阅。",
+          );
+        }
+
+        // 2. Saving DeepSeek with an API key marks it configured and persists across restart
+        const savedDs = await opsDaemon.saveProfile({
+          id: "deepseek",
+          name: "DeepSeek",
+          track: "api-key",
+          provider: "deepseek",
+          harness: "claude",
+          protocol: "anthropic",
+          baseUrl: "https://api.deepseek.com/anthropic",
+          model: "deepseek-chat",
+          authHeader: "bearer",
+          apiKey: "sk-live-deepseek",
+        });
+        expect(savedDs.hasApiKey).toBe(true);
+        expect(savedDs.isPreset).toBe(false);
+        expect(isModelProfileConfigured(savedDs, noAuth)).toBe(true);
+
+        // 3. Saving Ollama (no API key) flips isPreset=false and marks it configured
+        const savedOllama = await opsDaemon.saveProfile({
+          id: "ollama-local",
+          name: "Ollama / vLLM（本地）",
+          track: "api-key",
+          provider: "ollama",
+          harness: "claude",
+          protocol: "openai-chat",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          model: "qwen2.5-coder:32b",
+          authHeader: "none",
+        });
+        expect(savedOllama.isPreset).toBe(false);
+        expect(isModelProfileConfigured(savedOllama, noAuth)).toBe(true);
+
+        // Restart OpsDaemonClient -> both DeepSeek and Ollama remain configured!
+        opsDaemon.stop();
+        opsDaemon = new OpsDaemonClient(dataDir);
+        const reloadedProfiles = await opsDaemon.listProfiles();
+        const configuredAfterRestart = reloadedProfiles.filter((p) =>
+          isModelProfileConfigured(p, noAuth, opsDaemon.getDisabledSubscriptionIds()),
+        );
+        expect(configuredAfterRestart.map((p) => p.id).sort()).toEqual([
+          "deepseek",
+          "ollama-local",
+        ]);
+
+        // 4. Deleting presets clears key and resets hasApiKey=false, isPreset=true while keeping templates
+        await opsDaemon.deleteProfile("deepseek");
+        await opsDaemon.deleteProfile("ollama-local");
+        const afterDelete = await opsDaemon.listProfiles();
+        const dsAfter = afterDelete.find((p) => p.id === "deepseek");
+        const ollamaAfter = afterDelete.find((p) => p.id === "ollama-local");
+        expect(dsAfter).toBeDefined();
+        expect(dsAfter?.hasApiKey).toBe(false);
+        expect(dsAfter?.isPreset).toBe(true);
+        expect(ollamaAfter).toBeDefined();
+        expect(ollamaAfter?.hasApiKey).toBe(false);
+        expect(ollamaAfter?.isPreset).toBe(true);
+        expect(
+          afterDelete.filter((p) =>
+            isModelProfileConfigured(p, noAuth, opsDaemon.getDisabledSubscriptionIds()),
+          ),
+        ).toHaveLength(0);
+
+        // 5. Logged-in Claude CLI auto-activates claude-subscription; deleteProfile hides it cleanly across restarts
+        currentAuth = claudeAuth;
+        const mgrAfterRestart = new CoworkManager({
+          dataDir,
+          opsDaemon,
+          vmClient,
+          skillLoader,
+          getAuthStatus: () => currentAuth,
+          broadcastEvent: () => undefined,
+        });
+        try {
+          const autoSubSession = await mgrAfterRestart.createSession();
+          expect(autoSubSession.profileId).toBe("claude-subscription");
+
+          await opsDaemon.deleteProfile("claude-subscription");
+          expect(opsDaemon.isSubscriptionDisabled("claude-subscription")).toBe(true);
+
+          // Persist check across restart
+          opsDaemon.stop();
+          const opsDaemon2 = new OpsDaemonClient(dataDir);
+          try {
+            expect(opsDaemon2.isSubscriptionDisabled("claude-subscription")).toBe(true);
+            const list2 = await opsDaemon2.listProfiles();
+            const sub2 = list2.find((p) => p.id === "claude-subscription")!;
+            expect(sub2.hasApiKey).toBe(false);
+            expect(
+              isModelProfileConfigured(
+                sub2,
+                claudeAuth,
+                opsDaemon2.getDisabledSubscriptionIds(),
+              ),
+            ).toBe(false);
+
+            // Re-enabling via saveProfile removes from disabledSubscriptionIds
+            const reEnabled = await opsDaemon2.saveProfile({
+              id: "claude-subscription",
+              name: sub2.name,
+              track: "subscription",
+              provider: sub2.provider,
+              harness: "claude",
+              protocol: "cli-native",
+              baseUrl: "",
+              model: sub2.model,
+              authHeader: "none",
+            });
+            expect(opsDaemon2.isSubscriptionDisabled("claude-subscription")).toBe(false);
+            expect(reEnabled.hasApiKey).toBe(true);
+            expect(
+              isModelProfileConfigured(
+                reEnabled,
+                claudeAuth,
+                opsDaemon2.getDisabledSubscriptionIds(),
+              ),
+            ).toBe(true);
+          } finally {
+            opsDaemon2.stop();
+          }
+        } finally {
+          mgrAfterRestart.dispose();
+        }
+      } finally {
+        mgr.dispose();
+      }
+    } finally {
+      opsDaemon.stop();
+      vmClient.dispose();
     }
   });
 });

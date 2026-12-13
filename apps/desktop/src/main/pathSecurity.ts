@@ -316,7 +316,7 @@ export class SessionPathTranslator {
       }
       return {
         allowed: false,
-        reason: "Session uploads/ directory is read-only for agents; write deliverables to outputs/.",
+        reason: "会话 uploads/ 目录对代理为只读区域，请将产出文件写入 outputs/ 目录。",
       };
     }
     if (zone === "mount" && resolvedMount) {
@@ -325,7 +325,7 @@ export class SessionPathTranslator {
 
     return {
       allowed: false,
-      reason: `Path is outside authorized session mounts: ${targetPath}`,
+      reason: `路径超出已授权的会话挂载目录范围：${targetPath}`,
     };
   }
 }
@@ -339,7 +339,7 @@ export function evaluateMountMode(
     return {
       allowed: false,
       mount,
-      reason: `Folder "${mount.name}" is currently unmounted (off).`,
+      reason: `目录「${mount.name}」当前未挂载（已关闭）。`,
     };
   }
   if (mode === "ro") {
@@ -349,7 +349,7 @@ export function evaluateMountMode(
     return {
       allowed: false,
       mount,
-      reason: `Folder "${mount.name}" is mounted read-only (ro); ${operation} is blocked.`,
+      reason: `目录「${mount.name}」当前为只读（RO）模式，已阻止${operation === "delete" ? "删除" : "写入"}操作。`,
     };
   }
   if (mode === "rw") {
@@ -358,7 +358,7 @@ export function evaluateMountMode(
         allowed: false,
         mount,
         requiresUpgradeRwd: true,
-        reason: `Folder "${mount.name}" is mounted RW (No Delete). Upgrade to RWD to permit deletion.`,
+        reason: `目录「${mount.name}」当前为可写禁删（RW）模式，升级为允许删除（RWD）后才可删除文件。`,
       };
     }
     return { allowed: true, mount };

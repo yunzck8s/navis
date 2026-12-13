@@ -6,11 +6,13 @@ import type {
   AddMcpServerRequest,
   AnswerDialogRequest,
   ApprovalDecideRequest,
+  AuthStatus,
   CoworkEvent,
   CoworkSession,
   CoworkSessionSummary,
   CreateScheduleRequest,
   CreateSessionRequest,
+  ExecutionMode,
   ExportOutputRequest,
   FolderMount,
   ListPendingApprovalsResponse,
@@ -31,7 +33,11 @@ import type {
   UploadedFile,
   UploadFilesRequest,
 } from "@navis/ipc-contract";
-import { buildSessionHarnessEnv } from "./authEnvBuilder.js";
+import {
+  buildSessionHarnessEnv,
+  detectCliAuthStatus,
+  isModelProfileConfigured,
+} from "./authEnvBuilder.js";
 import { getNativeBridge } from "./nativeBridge.js";
 import type { OpsDaemonClient } from "./opsDaemonClient.js";
 import {
@@ -60,6 +66,8 @@ import type {
   SearchWorkerOutboundMessage,
 } from "../workers/workerMessages.js";
 
+export { isModelProfileConfigured };
+
 export interface WorkerPortLike<TIn, TOut> {
   postMessage(msg: TIn): void;
   onMessage(handler: (msg: TOut) => void): void;
@@ -76,7 +84,65 @@ export interface CoworkManagerDeps {
     SearchWorkerInboundMessage,
     SearchWorkerOutboundMessage
   >;
+  getAuthStatus?: () => AuthStatus;
   broadcastEvent: (event: CoworkEvent) => void;
+}
+
+const DEFAULT_SESSION_TITLE = "新任务";
+const NO_CONFIGURED_MODEL_MESSAGE =
+  "尚未配置可用模型，请先在「设置 → 模型与订阅」中添加 API 密钥或登录官方订阅。";
+
+function localizeApproval(approval: PendingApproval): PendingApproval {
+  let title = approval.title;
+  let summary = approval.summary;
+
+  if (approval.kind === "can_use_tool") {
+    const claudeMatch = title.match(/^Approve tool:\s*(.+)$/i);
+    const codexMatch = title.match(/^Approve Codex action:\s*(.+)$/i);
+    if (claudeMatch) {
+      title = `审批工具调用：${claudeMatch[1]}`;
+    } else if (codexMatch) {
+      title = `审批 Codex 操作：${codexMatch[1]}`;
+    }
+    if (summary.startsWith("Command: ")) {
+      summary = `执行命令：${summary.slice("Command: ".length)}`;
+    } else if (summary.startsWith("Target: ")) {
+      summary = `目标路径：${summary.slice("Target: ".length)}`;
+    }
+  } else if (approval.kind === "mcp_mutating") {
+    if (!title || /^Approve Mutating MCP Tool/i.test(title)) {
+      title = `审批变更类 MCP 工具（${approval.toolName}）`;
+    }
+  }
+
+  return { ...approval, title, summary };
+}
+
+function localizeDialog(dialog: PendingDialog): PendingDialog {
+  const title =
+    !dialog.title || dialog.title === "Clarification requested"
+      ? "需要您的确认"
+      : dialog.title;
+  const prompt =
+    !dialog.prompt || dialog.prompt === "Please provide input to continue."
+      ? "请提供补充信息以继续执行。"
+      : dialog.prompt;
+  return { ...dialog, title, prompt };
+}
+
+function localizeWorkerError(code: string | undefined, message: string): string {
+  if (code === "CLI_NOT_FOUND") {
+    if (/claude/i.test(message)) {
+      return "未在系统 PATH 中找到 Claude Code CLI（claude）。请先执行 npm install -g @anthropic-ai/claude-code 安装。";
+    }
+    if (/codex/i.test(message)) {
+      return "未在系统 PATH 中找到 OpenAI Codex CLI（codex）。请先执行 npm install -g @openai/codex 安装。";
+    }
+  }
+  if (code === "INIT_WARN" && message.startsWith("Initialize handshake warning: ")) {
+    return `初始化握手提示：${message.slice("Initialize handshake warning: ".length)}`;
+  }
+  return message;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -246,6 +312,16 @@ export class CoworkManager {
     return { ...s };
   }
 
+  private getAuthStatus(): AuthStatus {
+    if (this.deps.getAuthStatus) {
+      return this.deps.getAuthStatus();
+    }
+    return detectCliAuthStatus({
+      opsDaemonConnected: this.deps.opsDaemon.isConnected,
+      opsDaemonAddr: this.deps.opsDaemon.daemonAddr,
+    });
+  }
+
   async createSession(req: CreateSessionRequest = {}): Promise<CoworkSession> {
     const id = `cw-${randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
@@ -254,18 +330,26 @@ export class CoworkManager {
     fs.mkdirSync(path.join(workspaceDir, "outputs"), { recursive: true });
 
     const profiles = await this.deps.opsDaemon.listProfiles();
-    const chosenProfile =
-      profiles.find((p) => p.id === req.profileId) ??
-      profiles.find((p) => p.id === "claude-subscription") ??
-      profiles[0];
+    const authStatus = this.getAuthStatus();
+    const disabledSubs = this.deps.opsDaemon.getDisabledSubscriptionIds();
+    const configuredProfiles = profiles.filter((p) =>
+      isModelProfileConfigured(p, authStatus, disabledSubs),
+    );
+
+    const chosenProfile = req.profileId
+      ? profiles.find((p) => p.id === req.profileId)
+      : req.harness
+        ? (configuredProfiles.find((p) => p.harness === req.harness) ??
+          configuredProfiles[0])
+        : configuredProfiles[0];
 
     const execMode = this.deps.vmClient.getExecutionMode().mode;
     const session: CoworkSession = {
       id,
-      title: req.title?.trim() || "New Cowork Session",
+      title: req.title?.trim() || DEFAULT_SESSION_TITLE,
       harness: req.harness ?? chosenProfile?.harness ?? "claude",
-      profileId: chosenProfile?.id ?? "claude-subscription",
-      model: req.model ?? chosenProfile?.model ?? "claude-sonnet-4-5",
+      profileId: chosenProfile?.id ?? "",
+      model: req.model ?? chosenProfile?.model ?? "",
       permissionMode: req.permissionMode ?? "ask",
       executionMode: execMode,
       status: "idle",
@@ -330,14 +414,15 @@ export class CoworkManager {
   async sendMessage(req: SendMessageRequest): Promise<{ ok: boolean }> {
     const session = this.sessions.get(req.sessionId);
     if (!session) {
-      throw new Error(`Session not found: ${req.sessionId}`);
+      throw new Error(`未找到会话：${req.sessionId}`);
     }
 
     const now = new Date().toISOString();
     // Auto-title on first user prompt
     if (
       session.timeline.length === 0 &&
-      session.title === "New Cowork Session"
+      (session.title === DEFAULT_SESSION_TITLE ||
+        session.title === "New Cowork Session")
     ) {
       session.title = req.text.trim().slice(0, 52);
     }
@@ -355,53 +440,103 @@ export class CoworkManager {
     this.appendTranscript(session.id, userEntry);
     this.persistSession(session);
 
+    // Ensure session uses a genuinely configured model before launching any harness
+    const profiles = await this.deps.opsDaemon.listProfiles();
+    const authStatus = this.getAuthStatus();
+    const disabledSubs = this.deps.opsDaemon.getDisabledSubscriptionIds();
+    const configuredProfiles = profiles.filter((p) =>
+      isModelProfileConfigured(p, authStatus, disabledSubs),
+    );
+
+    let profile = session.profileId
+      ? profiles.find((p) => p.id === session.profileId)
+      : undefined;
+
+    if (!session.profileId && configuredProfiles.length > 0) {
+      profile = configuredProfiles[0];
+      session.profileId = profile.id;
+      session.harness = profile.harness;
+      session.model = profile.model;
+      this.persistSession(session);
+    }
+
+    if (!profile || !isModelProfileConfigured(profile, authStatus, disabledSubs)) {
+      this.handleIncomingEvent({
+        type: "error",
+        sessionId: session.id,
+        timestamp: new Date().toISOString(),
+        code: "NO_CONFIGURED_MODEL",
+        message: NO_CONFIGURED_MODEL_MESSAGE,
+      });
+      session.status = "idle";
+      this.persistSession(session);
+      return { ok: false };
+    }
+
     const execMode = this.deps.vmClient.getExecutionMode().mode;
     session.executionMode = execMode;
 
-    // If VM mode is selected but VM is not running, guide user clearly!
-    if (execMode === "vm") {
-      const vmStatus = await this.deps.vmClient.getStatus();
-      if (!vmStatus.vmRunning) {
-        this.handleIncomingEvent({
-          type: "error",
-          sessionId: session.id,
-          timestamp: new Date().toISOString(),
-          code: "VM_NOT_RUNNING",
-          message:
-            "Micro-VM Sandbox is not running. Start the Micro-VM in the VM Sandbox tab, or explicitly confirm Local Execution Mode to run in a local sandboxed workspace.",
-        });
-        session.status = "idle";
-        this.persistSession(session);
-        return { ok: false };
+    // Transparent Auto-Sandbox:
+    // Prefer Hyper-V Micro-VM when VM service is connected and VM is running or
+    // bundleReady (startable). Otherwise seamlessly execute inside an isolated
+    // per-session workspace via cliSpawnHostWorker + safe_fs + JobObject + mount guards
+    // without EVER blocking the user with a LocalExecConsent wall!
+    let useVmExecution = false;
+    if (execMode === "vm" && !this.runningCliSessions.has(session.id)) {
+      if (this.vmSessions.has(session.id)) {
+        useVmExecution = true;
+      } else {
+        let serviceReachable = true;
+        if (typeof this.deps.vmClient.isConnected === "function") {
+          serviceReachable = this.deps.vmClient.isConnected();
+          if (
+            !serviceReachable &&
+            typeof this.deps.vmClient.tryConnectQuietly === "function"
+          ) {
+            serviceReachable = await this.deps.vmClient.tryConnectQuietly(300);
+          }
+        }
+        if (serviceReachable) {
+          const vmStatus = await this.deps.vmClient.getStatus().catch(() => null);
+          const connected =
+            Boolean(vmStatus?.serviceConnected) &&
+            (typeof this.deps.vmClient.isConnected === "function"
+              ? this.deps.vmClient.isConnected()
+              : true);
+          if (connected && vmStatus?.vmRunning) {
+            useVmExecution = true;
+          } else if (connected && vmStatus?.bundleReady) {
+            const started = await this.deps.vmClient.startVM().catch(() => null);
+            if (started?.vmRunning) {
+              useVmExecution = true;
+            }
+          }
+        }
       }
+    }
 
+    if (useVmExecution) {
       // Spawn or reuse live bidirectional protocol driver inside VM via `vmproto`
       let vmDriver = this.vmSessions.get(session.id);
       if (!vmDriver) {
-        const profiles = await this.deps.opsDaemon.listProfiles();
-        const profile = profiles.find((p) => p.id === session.profileId);
-        const lease = profile
-          ? await this.deps.opsDaemon.createProxyLease(
-              session.id,
-              profile.id,
-              "vm",
-            )
-          : null;
-        const builtEnv = profile
-          ? buildSessionHarnessEnv({
-              profile,
-              executionMode: "vm",
-              proxyBaseUrl: lease?.proxyBaseUrl,
-              ephemeralLeaseToken: lease?.leaseToken,
-              mcpBearerToken: lease?.mcpToken,
-            })
-          : { env: {}, unsetKeys: [], usesProxyLease: false, warnings: [] };
+        const lease = await this.deps.opsDaemon.createProxyLease(
+          session.id,
+          profile.id,
+          "vm",
+        );
+        const builtEnv = buildSessionHarnessEnv({
+          profile,
+          executionMode: "vm",
+          proxyBaseUrl: lease?.proxyBaseUrl,
+          ephemeralLeaseToken: lease?.leaseToken,
+          mcpBearerToken: lease?.mcpToken,
+        });
 
         const mcpEndpoint = lease?.mcpUrl
           ? { url: lease.mcpUrl, token: lease.mcpToken ?? "" }
           : null;
         const mcpServers = this.buildSessionMcpConfig(mcpEndpoint);
-        const systemPrompt = this.buildCoworkSystemPrompt(session);
+        const systemPrompt = this.buildCoworkSystemPrompt(session, "vm");
         const skillsPrompt = this.deps.skillLoader.buildActiveSkillsPrompt();
 
         const isCodex = session.harness === "codex";
@@ -418,6 +553,14 @@ export class CoworkManager {
                 .filter(Boolean)
                 .join("\n\n"),
             });
+
+        for (const mount of session.mounts) {
+          if (mount.mode !== "off") {
+            await this.deps.vmClient
+              .mountPath(session.id, mount)
+              .catch(() => undefined);
+          }
+        }
 
         const proc = await this.deps.vmClient.spawnInVm({
           sessionId: session.id,
@@ -492,28 +635,14 @@ export class CoworkManager {
       return { ok: true };
     }
 
-    // Local Execution Mode — verify consent first!
-    if (!this.deps.vmClient.getExecutionMode().localExecConsented) {
-      this.handleIncomingEvent({
-        type: "error",
-        sessionId: session.id,
-        timestamp: new Date().toISOString(),
-        code: "LOCAL_EXEC_CONSENT_REQUIRED",
-        message:
-          "Local Execution Mode requires explicit confirmation in the VM Sandbox view before running agents locally.",
-      });
-      session.status = "idle";
-      this.persistSession(session);
-      return { ok: false };
-    }
-
+    // Isolated per-session workspace execution (auto-sandbox fallback or explicit local mode)
     if (!this.deps.cliWorker) {
       this.handleIncomingEvent({
         type: "error",
         sessionId: session.id,
         timestamp: new Date().toISOString(),
         code: "WORKER_UNAVAILABLE",
-        message: "CLI spawn host worker is not initialized.",
+        message: "CLI 执行工作进程尚未初始化。",
       });
       session.status = "idle";
       this.persistSession(session);
@@ -521,29 +650,23 @@ export class CoworkManager {
     }
 
     if (!this.runningCliSessions.has(session.id)) {
-      const profiles = await this.deps.opsDaemon.listProfiles();
-      const profile = profiles.find((p) => p.id === session.profileId);
-      const lease = profile
-        ? await this.deps.opsDaemon.createProxyLease(
-            session.id,
-            profile.id,
-            "local",
-          )
-        : null;
+      const lease = await this.deps.opsDaemon.createProxyLease(
+        session.id,
+        profile.id,
+        "local",
+      );
       const mcpEndpoint = this.deps.opsDaemon.getBuiltInMcpEndpoint();
 
-      const builtEnv = profile
-        ? buildSessionHarnessEnv({
-            profile,
-            executionMode: "local",
-            proxyBaseUrl: lease?.proxyBaseUrl,
-            ephemeralLeaseToken: lease?.leaseToken,
-            mcpBearerToken: lease?.mcpToken ?? mcpEndpoint?.token,
-            customGatewayVirtualKey: this.deps.opsDaemon.getCustomGatewayVirtualKey(
-              profile.id,
-            ),
-          })
-        : { env: {}, unsetKeys: [], usesProxyLease: false, warnings: [] };
+      const builtEnv = buildSessionHarnessEnv({
+        profile,
+        executionMode: "local",
+        proxyBaseUrl: lease?.proxyBaseUrl,
+        ephemeralLeaseToken: lease?.leaseToken,
+        mcpBearerToken: lease?.mcpToken ?? mcpEndpoint?.token,
+        customGatewayVirtualKey: this.deps.opsDaemon.getCustomGatewayVirtualKey(
+          profile.id,
+        ),
+      });
 
       const mcpServers = this.buildSessionMcpConfig(mcpEndpoint);
 
@@ -561,7 +684,7 @@ export class CoworkManager {
         mcpServers,
         mcpUrl: mcpEndpoint?.url,
         mcpBearerEnvVar: mcpEndpoint ? "NAVIS_MCP_TOKEN" : undefined,
-        appendSystemPrompt: this.buildCoworkSystemPrompt(session),
+        appendSystemPrompt: this.buildCoworkSystemPrompt(session, "local"),
         skillsPrompt: this.deps.skillLoader.buildActiveSkillsPrompt(),
       });
     }
@@ -593,7 +716,7 @@ export class CoworkManager {
 
   async setModel(req: SetSessionModelRequest): Promise<CoworkSession> {
     const session = this.sessions.get(req.sessionId);
-    if (!session) throw new Error(`Session not found: ${req.sessionId}`);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
 
     const profiles = await this.deps.opsDaemon.listProfiles();
     const profile = profiles.find((p) => p.id === req.profileId);
@@ -641,7 +764,7 @@ export class CoworkManager {
     req: SetPermissionModeRequest,
   ): Promise<CoworkSession> {
     const session = this.sessions.get(req.sessionId);
-    if (!session) throw new Error(`Session not found: ${req.sessionId}`);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
 
     session.permissionMode = req.mode;
     session.updatedAt = new Date().toISOString();
@@ -668,16 +791,14 @@ export class CoworkManager {
 
   async addFolderMount(req: AddFolderMountRequest): Promise<FolderMount> {
     const session = this.sessions.get(req.sessionId);
-    if (!session) throw new Error(`Session not found: ${req.sessionId}`);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
 
     const resolvedHost = path.resolve(req.hostPath);
     if (isBlockedSystemPath(resolvedHost)) {
-      throw new Error(
-        `Security policy blocks mounting system directory: ${resolvedHost}`,
-      );
+      throw new Error(`安全策略已拦截：禁止挂载系统目录「${resolvedHost}」`);
     }
     if (!fs.existsSync(resolvedHost) || !fs.statSync(resolvedHost).isDirectory()) {
-      throw new Error(`Directory does not exist: ${resolvedHost}`);
+      throw new Error(`目录不存在：${resolvedHost}`);
     }
 
     const existing = session.mounts.find(
@@ -706,7 +827,11 @@ export class CoworkManager {
     this.persistSession(session);
 
     // Sync to VM if VM mode is active & connected
-    if (this.deps.vmClient.getExecutionMode().mode === "vm") {
+    if (
+      this.deps.vmClient.getExecutionMode().mode === "vm" &&
+      (typeof this.deps.vmClient.isConnected !== "function" ||
+        this.deps.vmClient.isConnected())
+    ) {
       await this.deps.vmClient.mountPath(session.id, mount).catch(() => undefined);
     }
 
@@ -717,17 +842,21 @@ export class CoworkManager {
     req: UpdateFolderMountModeRequest,
   ): Promise<FolderMount> {
     const session = this.sessions.get(req.sessionId);
-    if (!session) throw new Error(`Session not found: ${req.sessionId}`);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
 
     const mount = session.mounts.find((m) => m.id === req.mountId);
-    if (!mount) throw new Error(`Folder mount not found: ${req.mountId}`);
+    if (!mount) throw new Error(`未找到已挂载目录：${req.mountId}`);
 
     mount.mode = req.mode;
     session.mountCount = session.mounts.filter((m) => m.mode !== "off").length;
     session.updatedAt = new Date().toISOString();
     this.persistSession(session);
 
-    if (this.deps.vmClient.getExecutionMode().mode === "vm") {
+    if (
+      this.deps.vmClient.getExecutionMode().mode === "vm" &&
+      (typeof this.deps.vmClient.isConnected !== "function" ||
+        this.deps.vmClient.isConnected())
+    ) {
       await this.deps.vmClient.mountPath(session.id, mount).catch(() => undefined);
     }
 
@@ -736,7 +865,7 @@ export class CoworkManager {
 
   async uploadFiles(req: UploadFilesRequest): Promise<UploadedFile[]> {
     const session = this.sessions.get(req.sessionId);
-    if (!session) throw new Error(`Session not found: ${req.sessionId}`);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
 
     const uploadsDir = path.join(session.workspaceDir, "uploads");
     fs.mkdirSync(uploadsDir, { recursive: true });
@@ -783,7 +912,7 @@ export class CoworkManager {
   resolveSafeOutputFilePath(sessionId: string, relativePath: string): string {
     const session = this.sessions.get(sessionId);
     if (!session) {
-      throw new Error(`Session not found: ${sessionId}`);
+      throw new Error(`未找到会话：${sessionId}`);
     }
     const outputsDir = path.join(session.workspaceDir, "outputs");
     return this.native.validatePathWithinRoot(outputsDir, relativePath);
@@ -791,7 +920,7 @@ export class CoworkManager {
 
   readOutputPreview(req: ReadOutputPreviewRequest): OutputPreview {
     const session = this.sessions.get(req.sessionId);
-    if (!session) throw new Error(`Session not found: ${req.sessionId}`);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
 
     const outputsDir = path.join(session.workspaceDir, "outputs");
     const maxBytes = req.maxBytes ?? 512 * 1024;
@@ -847,7 +976,7 @@ export class CoworkManager {
     destinationDir: string,
   ): { ok: boolean; exportedPath: string } {
     const session = this.sessions.get(req.sessionId);
-    if (!session) throw new Error(`Session not found: ${req.sessionId}`);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
 
     const outputsDir = path.join(session.workspaceDir, "outputs");
     const content = this.native.readSafeFile(outputsDir, req.relativePath);
@@ -909,8 +1038,9 @@ export class CoworkManager {
   }
 
   registerExternalMcpApproval(approval: PendingApproval): void {
-    this.pendingApprovals.set(approval.id, approval);
-    const session = this.sessions.get(approval.sessionId);
+    const localized = localizeApproval(approval);
+    this.pendingApprovals.set(localized.id, localized);
+    const session = this.sessions.get(localized.sessionId);
     if (session) {
       session.pendingApprovals = this.countPendingForSession(session.id);
       session.status = "waiting_approval";
@@ -918,9 +1048,9 @@ export class CoworkManager {
     }
     this.deps.broadcastEvent({
       type: "approval.requested",
-      sessionId: approval.sessionId,
-      timestamp: approval.createdAt,
-      approval,
+      sessionId: localized.sessionId,
+      timestamp: localized.createdAt,
+      approval: localized,
     });
   }
 
@@ -1019,9 +1149,9 @@ export class CoworkManager {
     const builtInEndpoint = this.deps.opsDaemon.getBuiltInMcpEndpoint();
     const builtIn: McpServerConfig = {
       id: "navis-builtin",
-      name: "Navis Built-in MCP",
+      name: "Navis 内置 MCP",
       transport: "http",
-      url: builtInEndpoint?.url ?? "http://127.0.0.1/mcp (ops-daemon standby)",
+      url: builtInEndpoint?.url ?? "http://127.0.0.1/mcp（ops-daemon 待机中）",
       envKeys: [],
       enabled: true,
       builtIn: true,
@@ -1067,7 +1197,7 @@ export class CoworkManager {
 
   removeMcpServer(serverId: string): { ok: boolean } {
     if (serverId === "navis-builtin") {
-      throw new Error("Cannot remove built-in Navis MCP server");
+      throw new Error("无法移除 Navis 内置 MCP 服务");
     }
     this.deps.mcpWorker?.postMessage({ type: "stop_server", serverId });
     this.mcpServers.delete(serverId);
@@ -1078,7 +1208,7 @@ export class CoworkManager {
 
   toggleMcpServer(serverId: string, enabled: boolean): McpServerConfig {
     const srv = this.mcpServers.get(serverId);
-    if (!srv) throw new Error(`MCP server not found: ${serverId}`);
+    if (!srv) throw new Error(`未找到 MCP 服务：${serverId}`);
     srv.enabled = enabled;
     if (enabled) {
       srv.status = "starting";
@@ -1131,7 +1261,7 @@ export class CoworkManager {
 
   toggleSchedule(scheduleId: string, enabled: boolean): ScheduleItem {
     const item = this.schedules.get(scheduleId);
-    if (!item) throw new Error(`Schedule not found: ${scheduleId}`);
+    if (!item) throw new Error(`未找到定时任务：${scheduleId}`);
     item.enabled = enabled;
     this.saveSchedules();
     void this.deps.opsDaemon.syncSchedule(item).catch(() => undefined);
@@ -1149,12 +1279,12 @@ export class CoworkManager {
     scheduleId: string,
   ): Promise<{ ok: boolean; sessionId?: string }> {
     const item = this.schedules.get(scheduleId);
-    if (!item) throw new Error(`Schedule not found: ${scheduleId}`);
+    if (!item) throw new Error(`未找到定时任务：${scheduleId}`);
 
     item.lastRunAt = new Date().toISOString();
     item.lastStatus = "running";
     const session = await this.createSession({
-      title: `[Scheduled] ${item.name}`,
+      title: `[定时任务] ${item.name}`,
       harness: item.harness,
       profileId: item.profileId,
       permissionMode: item.readOnly ? "plan" : "ask",
@@ -1244,8 +1374,8 @@ export class CoworkManager {
           : typeof params.exitCode === "number"
             ? params.exitCode
             : 0;
-      drv.claude?.failAllPending(`VM process exited with code ${exitCode}`);
-      drv.codex?.failAllPending(`VM process exited with code ${exitCode}`);
+      drv.claude?.failAllPending(`沙箱进程已退出（退出码 ${exitCode}）`);
+      drv.codex?.failAllPending(`沙箱进程已退出（退出码 ${exitCode}）`);
       this.vmSessions.delete(drv.sessionId);
 
       const session = this.sessions.get(drv.sessionId);
@@ -1295,9 +1425,9 @@ export class CoworkManager {
         kind: "upgrade_rwd",
         toolName: "fsguard",
         title: mount
-          ? `Upgrade folder "${mount.name}" to RWD (Allow Delete)`
-          : "Upgrade folder mount to RWD (Allow Delete)",
-        summary: `VM fsguard blocked deletion of "${targetPath || shareName}" on RW (No Delete) mount.`,
+          ? `升级目录「${mount.name}」为允许删除（RWD）`
+          : "升级挂载目录权限为允许删除（RWD）",
+        summary: `沙箱文件保护已拦截对禁删目录（RW）中「${targetPath || shareName}」的删除操作。`,
         input: params,
         riskLevel: "high",
         mountId: mount?.id,
@@ -1321,8 +1451,8 @@ export class CoworkManager {
     const drv = this.vmSessions.get(sessionId);
     if (!drv) return;
     this.vmSessions.delete(sessionId);
-    drv.claude?.failAllPending("VM session stopped");
-    drv.codex?.failAllPending("VM session stopped");
+    drv.claude?.failAllPending("沙箱会话已停止");
+    drv.codex?.failAllPending("沙箱会话已停止");
     await this.deps.vmClient.killInVm(drv.processId).catch(() => undefined);
   }
 
@@ -1444,9 +1574,8 @@ export class CoworkManager {
       }
       case "approval.requested": {
         // Also inspect folder mount policies for `rw -> rwd` upgrade detection
-        const enriched = this.enrichApprovalWithMountPolicy(
-          session,
-          event.approval,
+        const enriched = localizeApproval(
+          this.enrichApprovalWithMountPolicy(session, event.approval),
         );
         this.pendingApprovals.set(enriched.id, enriched);
         event.approval = enriched;
@@ -1455,7 +1584,9 @@ export class CoworkManager {
         return;
       }
       case "dialog.requested": {
-        this.pendingDialogs.set(event.dialog.id, event.dialog);
+        const localized = localizeDialog(event.dialog);
+        event.dialog = localized;
+        this.pendingDialogs.set(localized.id, localized);
         session.status = "waiting_dialog";
         return;
       }
@@ -1532,10 +1663,12 @@ export class CoworkManager {
       }
       case "error": {
         this.finalizeStreamingEntries(session);
+        const localizedMessage = localizeWorkerError(event.code, event.message);
+        event.message = localizedMessage;
         const entry: TimelineEntry = {
           id: `err-${randomUUID().slice(0, 8)}`,
           kind: "error",
-          message: event.message,
+          message: localizedMessage,
           code: event.code,
           timestamp: event.timestamp,
         };
@@ -1565,10 +1698,10 @@ export class CoworkManager {
         kind: "upgrade_rwd",
         riskLevel: "high",
         mountId: guard.mount.id,
-        title: `Upgrade folder "${guard.mount.name}" to RWD (Allow Delete)`,
+        title: `升级目录「${guard.mount.name}」为允许删除（RWD）`,
         summary:
           guard.reason ||
-          `Tool ${approval.toolName} requested deletion inside RW mount "${guard.mount.name}".`,
+          `工具 ${approval.toolName} 请求删除禁删目录「${guard.mount.name}」中的文件。`,
       };
     }
     return approval;
@@ -1590,24 +1723,27 @@ export class CoworkManager {
     return count;
   }
 
-  private buildCoworkSystemPrompt(session: CoworkSession): string {
+  private buildCoworkSystemPrompt(
+    session: CoworkSession,
+    runtimeMode: ExecutionMode = session.executionMode,
+  ): string {
     const mountLines =
       session.mounts.length > 0
         ? session.mounts
             .filter((m) => m.mode !== "off")
             .map(
               (m) =>
-                `- ${m.name}: ${session.executionMode === "vm" ? m.vmPath : m.hostPath} (mode: ${m.mode.toUpperCase()})`,
+                `- ${m.name}: ${runtimeMode === "vm" ? m.vmPath : m.hostPath} (mode: ${m.mode.toUpperCase()})`,
             )
             .join("\n")
         : "- None mounted yet";
 
     const outDir =
-      session.executionMode === "vm"
+      runtimeMode === "vm"
         ? `/sessions/${session.id}/outputs`
         : path.join(session.workspaceDir, "outputs");
     const upDir =
-      session.executionMode === "vm"
+      runtimeMode === "vm"
         ? `/sessions/${session.id}/uploads`
         : path.join(session.workspaceDir, "uploads");
 

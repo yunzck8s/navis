@@ -18,14 +18,46 @@ interface LoadedSkill extends SkillInfo {
   body: string;
 }
 
+interface LocalizedSkillMeta {
+  name: string;
+  description: string;
+  category: string;
+}
+
+const BUNDLED_SKILL_ZH: Record<string, LocalizedSkillMeta> = {
+  "cowork-workspace": {
+    name: "Cowork 工作区规范",
+    description:
+      "安全使用会话 uploads/、outputs/ 与挂载目录，严格遵守只读 / 禁删 / 可删权限并规范产出交付文件。",
+    category: "工作区",
+  },
+  "ops-report-docx-xlsx": {
+    name: "运维报告与表格（DOCX / XLSX / PDF）",
+    description:
+      "在 outputs/ 中生成规范排版的故障复盘文档、巡检审计表格与 PDF 摘要报告。",
+    category: "文档产出",
+  },
+  "k8s-incident-triage": {
+    name: "Kubernetes 故障排查 SOP",
+    description:
+      "针对 CrashLoopBackOff、OOMKilled、Pending 与网络异常的标准化排查流程：先只读取证，变更须经人工审批。",
+    category: "Kubernetes",
+  },
+  "linux-host-forensics": {
+    name: "Linux 主机诊断取证",
+    description:
+      "只读优先排查 systemd、磁盘、内存、Nginx 与 journald 日志，所有修复操作均需人工审批确认。",
+    category: "Linux 运维",
+  },
+};
+
 const FALLBACK_SKILLS: LoadedSkill[] = [
   {
     id: "cowork-workspace",
-    name: "Cowork Workspace",
-    description:
-      "Use session uploads/, outputs/, and mounted folders safely while respecting RO/RW/RWD permissions.",
+    name: BUNDLED_SKILL_ZH["cowork-workspace"].name,
+    description: BUNDLED_SKILL_ZH["cowork-workspace"].description,
     tier: "core",
-    category: "workspace",
+    category: BUNDLED_SKILL_ZH["cowork-workspace"].category,
     entry: "cowork-workspace/SKILL.md",
     enabled: true,
     source: "bundled",
@@ -33,11 +65,10 @@ const FALLBACK_SKILLS: LoadedSkill[] = [
   },
   {
     id: "ops-report-docx-xlsx",
-    name: "Ops Report (DOCX / XLSX / PDF)",
-    description:
-      "Generate formatted incident postmortems, audit spreadsheets, and PDF summaries in outputs/.",
+    name: BUNDLED_SKILL_ZH["ops-report-docx-xlsx"].name,
+    description: BUNDLED_SKILL_ZH["ops-report-docx-xlsx"].description,
     tier: "core",
-    category: "documents",
+    category: BUNDLED_SKILL_ZH["ops-report-docx-xlsx"].category,
     entry: "ops-report-docx-xlsx/SKILL.md",
     enabled: true,
     source: "bundled",
@@ -45,11 +76,10 @@ const FALLBACK_SKILLS: LoadedSkill[] = [
   },
   {
     id: "k8s-incident-triage",
-    name: "K8s Incident Triage",
-    description:
-      "Structured CrashLoopBackOff, OOMKilled, Pending, and Network diagnostics SOP via Navis MCP tools.",
+    name: BUNDLED_SKILL_ZH["k8s-incident-triage"].name,
+    description: BUNDLED_SKILL_ZH["k8s-incident-triage"].description,
     tier: "ops",
-    category: "kubernetes",
+    category: BUNDLED_SKILL_ZH["k8s-incident-triage"].category,
     entry: "k8s-incident-triage/SKILL.md",
     enabled: true,
     source: "bundled",
@@ -57,11 +87,10 @@ const FALLBACK_SKILLS: LoadedSkill[] = [
   },
   {
     id: "linux-host-forensics",
-    name: "Linux Host Forensics",
-    description:
-      "Read-only first systemd, disk, memory, nginx, and journald forensic SOP with HITL-gated remediation.",
+    name: BUNDLED_SKILL_ZH["linux-host-forensics"].name,
+    description: BUNDLED_SKILL_ZH["linux-host-forensics"].description,
     tier: "ops",
-    category: "linux",
+    category: BUNDLED_SKILL_ZH["linux-host-forensics"].category,
     entry: "linux-host-forensics/SKILL.md",
     enabled: true,
     source: "bundled",
@@ -112,12 +141,13 @@ export class SkillLoader {
           if (fs.existsSync(entryPath)) {
             body = stripFrontmatter(fs.readFileSync(entryPath, "utf8"));
           }
+          const zh = BUNDLED_SKILL_ZH[id];
           loaded.push({
             id,
-            name: item.name,
-            description: item.description,
+            name: zh?.name ?? item.name,
+            description: zh?.description ?? item.description,
             tier: item.tier || "core",
-            category: item.category || "general",
+            category: zh?.category ?? item.category ?? "通用",
             entry: item.entry,
             enabled: !this.disabledIds.has(id),
             source: "bundled",
@@ -148,7 +178,7 @@ export class SkillLoader {
   toggleSkill(skillId: string, enabled: boolean): SkillInfo {
     const target = this.cache.find((s) => s.id === skillId);
     if (!target) {
-      throw new Error(`Unknown skill: ${skillId}`);
+      throw new Error(`未找到技能：${skillId}`);
     }
     target.enabled = enabled;
     if (enabled) {

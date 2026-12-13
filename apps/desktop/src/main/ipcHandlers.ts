@@ -145,12 +145,12 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     const win = getMainWindow();
     const result = win
       ? await dialog.showOpenDialog(win, {
-          title: req?.title ?? "Select Workspace Folder",
+          title: req?.title ?? "选择工作区文件夹",
           defaultPath: req?.defaultPath,
           properties: ["openDirectory"],
         })
       : await dialog.showOpenDialog({
-          title: req?.title ?? "Select Workspace Folder",
+          title: req?.title ?? "选择工作区文件夹",
           defaultPath: req?.defaultPath,
           properties: ["openDirectory"],
         });
@@ -167,12 +167,12 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
       req?.multiple === false ? ["openFile"] : ["openFile", "multiSelections"];
     const result = win
       ? await dialog.showOpenDialog(win, {
-          title: req?.title ?? "Upload Files to Cowork Session",
+          title: req?.title ?? "选择要上传到会话的文件",
           filters: req?.filters,
           properties,
         })
       : await dialog.showOpenDialog({
-          title: req?.title ?? "Upload Files to Cowork Session",
+          title: req?.title ?? "选择要上传到会话的文件",
           filters: req?.filters,
           properties,
         });
@@ -255,11 +255,11 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
       const win = getMainWindow();
       const picked = win
         ? await dialog.showOpenDialog(win, {
-            title: "Select Export Folder",
+            title: "选择导出目录",
             properties: ["openDirectory"],
           })
         : await dialog.showOpenDialog({
-            title: "Select Export Folder",
+            title: "选择导出目录",
             properties: ["openDirectory"],
           });
       if (picked.canceled || picked.filePaths.length === 0) {
@@ -334,7 +334,7 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
       if (process.platform === "win32") {
         const psCmd =
           req.provider === "claude"
-            ? "Write-Host 'Run /login inside Claude Code to sign in with your official subscription:'; claude"
+            ? "Write-Host '请在 Claude Code 中输入 /login 完成官方订阅登录：'; claude"
             : "codex login";
         const child = spawn(
           "cmd.exe",
@@ -361,8 +361,8 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
       command: req.provider === "claude" ? "claude /login" : "codex login",
       instructions:
         req.provider === "claude"
-          ? "Complete login inside the official Claude Code terminal (`/login`), then click Refresh Status in Navis."
-          : "Complete ChatGPT OAuth login inside the official Codex CLI terminal (`codex login`), then click Refresh Status in Navis.",
+          ? "请在弹出的官方 Claude Code 终端中输入 /login 完成登录，随后回到 Navis 点击「刷新状态」。"
+          : "请在弹出的官方 Codex CLI 终端中完成 ChatGPT OAuth 登录，随后回到 Navis 点击「刷新状态」。",
     };
   });
 
