@@ -1,0 +1,66 @@
+appId: dev.navis.cowork
+productName: Navis Cowork
+copyright: Copyright © 2026 Navis Contributors
+asar: true
+asarUnpack:
+  - "**/*.node"
+  - "**/node_modules/@navis/native/**"
+afterPack: scripts/flip-fuses.mjs
+directories:
+  output: release/${version}
+  buildResources: build
+files:
+  - out/**/*
+  - package.json
+  - "!**/node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
+extraResources:
+  - from: ../../skills
+    to: skills
+    filter:
+      - "**/*"
+  - from: ../../services/bin
+    to: bin
+    filter:
+      - "navis-ops-daemon*"
+      - "navis-cowork-svc*"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: appx
+      arch:
+        - x64
+  requestedExecutionLevel: asInvoker
+  verifyUpdateCodeSignature: false
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+  deleteAppDataOnUninstall: false
+appx:
+  identityName: Navis.CoworkDesktop
+  applicationId: NavisCowork
+  publisherDisplayName: Navis Contributors
+  publisher: CN=NavisContributors
+  customManifestPath: build/AppxManifest.template.xml
+mac:
+  category: public.app-category.developer-tools
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+  extendInfo:
+    NSCameraUsageDescription: Navis does not access the camera.
+    NSMicrophoneUsageDescription: Navis does not access the microphone.
+dmg:
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
