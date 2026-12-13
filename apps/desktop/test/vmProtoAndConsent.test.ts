@@ -92,4 +92,30 @@ describe("vmproto length-prefixed framing & LocalExecConsent gate", () => {
       localExecConsented: true,
     });
   });
+
+  it("quietly attempts pipe connection without throwing and reports Simplified Chinese status strings", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "navis-vmstatus-zh-"));
+    tmpDirs.push(dir);
+
+    const client = new VmClient({
+      pipePath: "\\\\.\\pipe\\navis-nonexistent-quiet-test",
+      bundleDir: path.join(dir, "bundle"),
+      stateFilePath: path.join(dir, "vm-state.json"),
+    });
+
+    try {
+      expect(client.isConnected()).toBe(false);
+      await expect(client.tryConnectQuietly(200)).resolves.toBe(false);
+      expect(client.isConnected()).toBe(false);
+
+      const status = await client.getStatus();
+      expect(status.executionMode).toBe("vm");
+      expect(status.serviceConnected).toBe(false);
+      expect(status.actionableHint).toContain("运行环境已就绪（自动沙箱托管）");
+      expect(status.serviceDetail).toContain("自动沙箱托管");
+      expect(status.hypervisorDetail).toMatch(/Hyper-V|虚拟化|kvm/);
+    } finally {
+      client.dispose();
+    }
+  });
 });

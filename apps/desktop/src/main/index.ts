@@ -192,6 +192,7 @@ if (!gotSingleInstanceLock) {
         coworkManager?.handleVmEvent(method, params);
       },
     });
+    void vmClient.tryConnectQuietly().catch(() => false);
 
     opsDaemon = new OpsDaemonClient(dataDir, {
       onMcpApprovalRequested: (approval) => {

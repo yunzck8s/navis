@@ -37,6 +37,7 @@ interface StoredProfileRecord {
 interface FallbackStoreData {
   profiles: StoredProfileRecord[];
   usage: Record<string, UsageLedgerEntry>;
+  disabledSubscriptionIds?: string[];
 }
 
 export interface ProxyLease {
@@ -114,6 +115,17 @@ const BUILTIN_GO_PRESET_IDS = new Set([
   "ollama-local",
   "external-gateway",
   "external-gateway-default",
+]);
+
+const GO_DEFAULT_ENGLISH_NAMES = new Set([
+  "Claude Subscription (Official CLI /login)",
+  "ChatGPT / Codex Subscription (Official app-server)",
+  "Anthropic API (incl. Max Monthly Credits)",
+  "Kimi (Moonshot)",
+  "Zhipu GLM / Z.ai Coding Plan",
+  "Qwen (DashScope Coding Plan)",
+  "Ollama / vLLM Local",
+  "External Gateway (CLIProxyAPI / LiteLLM / New API / CC Switch)",
 ]);
 
 function normalizeProtocolToClient(
@@ -202,6 +214,7 @@ export class OpsDaemonClient {
 
   private localProfiles = new Map<string, StoredProfileRecord>();
   private localUsage = new Map<string, UsageLedgerEntry>();
+  private disabledSubscriptionIds = new Set<string>();
 
   constructor(dataDir: string, callbacks: OpsDaemonCallbacks = {}) {
     this.dataDir = dataDir;
@@ -211,6 +224,14 @@ export class OpsDaemonClient {
       this.presetById.set(preset.id, preset);
     }
     this.loadLocalStore();
+  }
+
+  getDisabledSubscriptionIds(): ReadonlySet<string> {
+    return this.disabledSubscriptionIds;
+  }
+
+  isSubscriptionDisabled(id: string): boolean {
+    return this.disabledSubscriptionIds.has(id);
   }
 
   get isConnected(): boolean {
@@ -398,9 +419,13 @@ export class OpsDaemonClient {
         // fall through to local store
       }
     }
-    return Array.from(this.localProfiles.values()).map((r) => ({
-      ...r.profile,
-    }));
+    return Array.from(this.localProfiles.values()).map((r) => {
+      const profile = { ...r.profile };
+      if (profile.track === "subscription") {
+        profile.hasApiKey = !this.disabledSubscriptionIds.has(profile.id);
+      }
+      return profile;
+    });
   }
 
   async saveProfile(req: SaveModelProfileRequest): Promise<ModelProfile> {
@@ -414,10 +439,19 @@ export class OpsDaemonClient {
         ? this.native.encryptSecret(trimmedKey)
         : existing?.encryptedApiKey;
 
-    const hasApiKey =
-      req.track === "subscription" ||
-      req.authHeader === "none" ||
-      Boolean(encryptedApiKey);
+    const isSubscription = req.track === "subscription";
+    if (isSubscription) {
+      this.disabledSubscriptionIds.delete(id);
+    }
+
+    const hasApiKey = isSubscription ? true : Boolean(encryptedApiKey);
+    // Explicitly saving any non-subscription preset (e.g. Ollama, DeepSeek, custom gateway)
+    // flips `isPreset: false` so it cleanly counts as configured and persists across restarts.
+    const isPreset = isSubscription
+      ? (existing?.profile.isPreset ??
+        preset?.isPreset ??
+        BUILTIN_GO_PRESET_IDS.has(id))
+      : false;
 
     const profile: ModelProfile = {
       id,
@@ -440,10 +474,7 @@ export class OpsDaemonClient {
                 : [],
       authHeader: req.authHeader,
       hasApiKey,
-      isPreset:
-        existing?.profile.isPreset ??
-        preset?.isPreset ??
-        BUILTIN_GO_PRESET_IDS.has(id),
+      isPreset,
       description:
         req.description ?? existing?.profile.description ?? preset?.description,
       codingPlanTag:
@@ -461,6 +492,9 @@ export class OpsDaemonClient {
         availableModels: JSON.stringify(profile.availableModels),
         isPreset: String(profile.isPreset),
       };
+      if (isSubscription) {
+        metadata.disabled = "false";
+      }
       if (profile.description) metadata.description = profile.description;
       if (profile.codingPlanTag) metadata.codingPlanTag = profile.codingPlanTag;
 
@@ -484,9 +518,16 @@ export class OpsDaemonClient {
 
       if (remoteSaved && remoteSaved.id) {
         const normalized = this.normalizeRemoteProfile(remoteSaved);
-        this.localProfiles.set(id, { profile: normalized, encryptedApiKey });
+        const merged: ModelProfile = {
+          ...normalized,
+          isPreset: profile.isPreset,
+          hasApiKey: isSubscription
+            ? true
+            : normalized.hasApiKey || Boolean(encryptedApiKey),
+        };
+        this.localProfiles.set(id, { profile: merged, encryptedApiKey });
         this.saveLocalStore();
-        return normalized;
+        return merged;
       }
     }
 
@@ -495,13 +536,69 @@ export class OpsDaemonClient {
 
   async deleteProfile(id: string): Promise<{ ok: boolean }> {
     const existing = this.localProfiles.get(id);
-    if (existing?.profile.isPreset) {
-      // Clear stored key rather than removing built-in preset
+    const preset = this.presetById.get(id);
+    const isBuiltinPreset = Boolean(preset || BUILTIN_GO_PRESET_IDS.has(id));
+    const track = existing?.profile.track ?? preset?.track;
+
+    if (track === "subscription") {
+      this.disabledSubscriptionIds.add(id);
+      if (isBuiltinPreset) {
+        const base = existing?.profile ?? preset!;
+        const disabledProfile: ModelProfile = {
+          ...base,
+          hasApiKey: false,
+          isPreset: true,
+        };
+        this.localProfiles.set(id, {
+          profile: disabledProfile,
+          encryptedApiKey: undefined,
+        });
+      } else {
+        this.localProfiles.delete(id);
+      }
+      this.saveLocalStore();
+
+      if (this.connected && this.addr) {
+        if (isBuiltinPreset) {
+          const base = this.localProfiles.get(id)?.profile;
+          if (base) {
+            await this.requestJson("POST", "/api/profiles", {
+              id: base.id,
+              name: base.name,
+              track: base.track,
+              provider: base.provider,
+              protocol: normalizeProtocolToDaemon(base.protocol),
+              baseUrl: base.baseUrl,
+              model: base.model,
+              authHeader: base.authHeader,
+              enabled: false,
+              metadata: {
+                harness: base.harness,
+                availableModels: JSON.stringify(base.availableModels),
+                isPreset: "true",
+                disabled: "true",
+                ...(base.description ? { description: base.description } : {}),
+              },
+            }).catch(() => undefined);
+          }
+        } else {
+          await this.requestJson(
+            "DELETE",
+            `/api/profiles/${encodeURIComponent(id)}`,
+          ).catch(() => undefined);
+        }
+      }
+      return { ok: true };
+    }
+
+    if (isBuiltinPreset && (existing || preset)) {
+      // Clear saved API key and reset preset flags so it disappears from configured chat models
+      // while remaining available as a template in Settings -> "添加模型".
+      const base = existing?.profile ?? preset!;
       const cleared: ModelProfile = {
-        ...existing.profile,
-        hasApiKey:
-          existing.profile.track === "subscription" ||
-          existing.profile.authHeader === "none",
+        ...base,
+        hasApiKey: false,
+        isPreset: true,
       };
       this.localProfiles.set(id, {
         profile: cleared,
@@ -570,7 +667,7 @@ export class OpsDaemonClient {
                 ? res.latencyMs
                 : Date.now() - start,
             statusCode: res.statusCode ?? res.status,
-            message: res.message ?? (res.ok ? "Connected." : "Probe failed."),
+            message: res.message ?? (res.ok ? "连通性测试成功。" : "连通性探测失败。"),
           };
         }
       } catch {
@@ -583,7 +680,7 @@ export class OpsDaemonClient {
       return {
         ok: false,
         latencyMs: 0,
-        message: `Profile "${id}" not found.`,
+        message: `未找到模型配置「${id}」。`,
       };
     }
 
@@ -591,7 +688,7 @@ export class OpsDaemonClient {
       return {
         ok: true,
         latencyMs: Date.now() - start,
-        message: "Official CLI subscription profile uses local CLI authentication.",
+        message: "官方 CLI 订阅直接使用本机 CLI 登录态，无需单独配置 API 密钥。",
       };
     }
 
@@ -599,7 +696,7 @@ export class OpsDaemonClient {
       return {
         ok: false,
         latencyMs: Date.now() - start,
-        message: "Base URL is required to test connectivity.",
+        message: "请先填写接口地址（Base URL）后再测试连通性。",
       };
     }
 
@@ -630,7 +727,7 @@ export class OpsDaemonClient {
           ok: true,
           latencyMs,
           statusCode: response.status,
-          message: `Connected successfully (HTTP ${response.status}).`,
+          message: `连通成功（HTTP ${response.status}，${latencyMs}ms）。`,
         };
       }
       if (response.status === 401 || response.status === 403) {
@@ -638,14 +735,14 @@ export class OpsDaemonClient {
           ok: false,
           latencyMs,
           statusCode: response.status,
-          message: `Endpoint reachable, but authentication failed (HTTP ${response.status}). Check your API key.`,
+          message: `接口可达，但鉴权失败（HTTP ${response.status}），请检查 API 密钥是否正确。`,
         };
       }
       return {
         ok: true,
         latencyMs,
         statusCode: response.status,
-        message: `Gateway responded with HTTP ${response.status} (${latencyMs}ms).`,
+        message: `网关已响应（HTTP ${response.status}，${latencyMs}ms）。`,
       };
     } catch (err) {
       return {
@@ -958,41 +1055,56 @@ export class OpsDaemonClient {
       model,
     );
 
+    const isDisabledSub =
+      track === "subscription" &&
+      (this.disabledSubscriptionIds.has(id) || meta.disabled === "true");
+    if (isDisabledSub) {
+      this.disabledSubscriptionIds.add(id);
+    }
+
     const hasApiKey =
-      track === "subscription" ||
-      authHeader === "none" ||
-      Boolean(raw.hasApiKey);
+      track === "subscription" ? !isDisabledSub : Boolean(raw.hasApiKey);
 
     const isPreset =
       typeof raw.isPreset === "boolean"
         ? raw.isPreset
         : meta.isPreset !== undefined
           ? meta.isPreset === "true"
-          : Boolean(preset?.isPreset || BUILTIN_GO_PRESET_IDS.has(id));
+          : localRec?.isPreset !== undefined
+            ? localRec.isPreset
+            : Boolean(preset?.isPreset || BUILTIN_GO_PRESET_IDS.has(id));
+
+    const fallbackPreset =
+      preset ??
+      (id === "external-gateway"
+        ? this.presetById.get("external-gateway-default")
+        : undefined);
+    const localizedName =
+      raw.name && !GO_DEFAULT_ENGLISH_NAMES.has(raw.name)
+        ? raw.name
+        : fallbackPreset?.name || raw.name || id;
+    const rawDesc = raw.description ?? meta.description;
+    const localizedDescription =
+      rawDesc ?? fallbackPreset?.description ?? localRec?.description ?? meta.note;
 
     return {
       id,
-      name: raw.name || preset?.name || id,
+      name: localizedName,
       track,
-      provider: raw.provider || preset?.provider || "custom",
+      provider: raw.provider || fallbackPreset?.provider || "custom",
       harness,
       protocol,
-      baseUrl: raw.baseUrl ?? preset?.baseUrl ?? "",
+      baseUrl: raw.baseUrl ?? fallbackPreset?.baseUrl ?? "",
       model,
       availableModels,
       authHeader,
       hasApiKey,
       isPreset,
-      description:
-        raw.description ??
-        meta.description ??
-        meta.note ??
-        preset?.description ??
-        localRec?.description,
+      description: localizedDescription,
       codingPlanTag:
         raw.codingPlanTag ??
         meta.codingPlanTag ??
-        preset?.codingPlanTag ??
+        fallbackPreset?.codingPlanTag ??
         inferredCodingPlanTag,
     };
   }
@@ -1050,7 +1162,7 @@ export class OpsDaemonClient {
                 toolName: String(raw.toolName ?? raw.tool ?? "mcp_tool"),
                 title: String(
                   raw.title ??
-                    `Approve Mutating MCP Tool (${String(raw.toolName ?? raw.tool ?? "mcp_tool")})`,
+                    `审批变更类 MCP 工具（${String(raw.toolName ?? raw.tool ?? "mcp_tool")}）`,
                 ),
                 summary: String(raw.summary ?? raw.description ?? ""),
                 input: raw.input ?? {},
@@ -1124,9 +1236,40 @@ export class OpsDaemonClient {
       const parsed = JSON.parse(
         fs.readFileSync(this.storePath, "utf8"),
       ) as Partial<FallbackStoreData>;
+      if (Array.isArray(parsed.disabledSubscriptionIds)) {
+        for (const subId of parsed.disabledSubscriptionIds) {
+          if (typeof subId === "string" && subId.length > 0) {
+            this.disabledSubscriptionIds.add(subId);
+          }
+        }
+      }
       for (const rec of parsed.profiles ?? []) {
         if (rec?.profile?.id) {
-          this.localProfiles.set(rec.profile.id, rec);
+          const profile = { ...rec.profile };
+          // Migrate legacy untouched ollama-local preset from `hasApiKey: true` to `false`
+          if (
+            profile.id === "ollama-local" &&
+            profile.isPreset &&
+            !rec.encryptedApiKey
+          ) {
+            profile.hasApiKey = false;
+          }
+          if (
+            profile.track === "subscription" &&
+            this.disabledSubscriptionIds.has(profile.id)
+          ) {
+            profile.hasApiKey = false;
+          }
+          this.localProfiles.set(profile.id, {
+            profile,
+            encryptedApiKey: rec.encryptedApiKey,
+          });
+        }
+      }
+      for (const subId of this.disabledSubscriptionIds) {
+        const rec = this.localProfiles.get(subId);
+        if (rec && rec.profile.track === "subscription") {
+          rec.profile.hasApiKey = false;
         }
       }
       if (parsed.usage) {
@@ -1145,6 +1288,7 @@ export class OpsDaemonClient {
       const data: FallbackStoreData = {
         profiles: Array.from(this.localProfiles.values()),
         usage: Object.fromEntries(this.localUsage.entries()),
+        disabledSubscriptionIds: Array.from(this.disabledSubscriptionIds),
       };
       fs.writeFileSync(this.storePath, JSON.stringify(data, null, 2), "utf8");
     } catch {

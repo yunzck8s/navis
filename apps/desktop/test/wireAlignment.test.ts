@@ -229,7 +229,7 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
       expect(kimi?.codingPlanTag).toBe("Coding Plan");
       const ds = profiles.find((p) => p.id === "deepseek");
       expect(ds?.track).toBe("api-key");
-      expect(ds?.codingPlanTag).toBe("Anthropic-Compatible");
+      expect(ds?.codingPlanTag).toBe("Anthropic 兼容");
       expect(ds?.hasApiKey).toBe(true);
 
       // 2. POST /api/profiles sends Go-compatible payload
@@ -380,8 +380,9 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
       const status = await client.getStatus();
       expect(status.serviceConnected).toBe(true);
       expect(status.hypervisorAvailable).toBe(true);
-      expect(status.hypervisorDetail).toContain("vmcompute: Running");
-      expect(status.hypervisorDetail).toContain("vmms: Running");
+      expect(status.hypervisorDetail).toContain("vmcompute：运行中");
+      expect(status.hypervisorDetail).toContain("vmms：运行中");
+      expect(status.actionableHint).toContain("自动沙箱托管");
       expect(status.hostMemoryMb).toBe(32768);
       expect(client.isEventsSubscribed).toBe(true);
 
