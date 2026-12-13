@@ -26,15 +26,69 @@ import type {
   UsageSummary,
   VmStatus,
 } from "@navis/ipc-contract";
+import { getConfiguredProfiles, getProfileDisplayName } from "../lib/modelConfig";
 import { getNavisApi } from "../lib/navisClient";
 
-export type NavView = "cowork" | "models" | "vm" | "skills-mcp" | "schedules";
+export type NavView = "cowork" | "skills-mcp" | "schedules";
+export type SettingsTab = "models" | "general" | "advanced";
+export type InspectorTab = "workspace" | "outputs";
+
+function readStoredTheme(): "dark" | "light" {
+  try {
+    const val = window.localStorage?.getItem("navis.theme");
+    if (val === "light" || val === "dark") return val;
+  } catch {
+    // ignore storage errors
+  }
+  return "dark";
+}
+
+function writeStoredTheme(theme: "dark" | "light"): void {
+  try {
+    window.localStorage?.setItem("navis.theme", theme);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readStoredPermissionMode(): PermissionMode {
+  try {
+    const val = window.localStorage?.getItem("navis.defaultPermissionMode");
+    if (val === "ask" || val === "auto-edit" || val === "plan") return val;
+  } catch {
+    // ignore
+  }
+  return "ask";
+}
+
+function writeStoredPermissionMode(mode: PermissionMode): void {
+  try {
+    window.localStorage?.setItem("navis.defaultPermissionMode", mode);
+  } catch {
+    // ignore
+  }
+}
+
+function joinHostPath(baseDir: string, ...segments: string[]): string {
+  const sep = baseDir.includes("\\") ? "\\" : "/";
+  const trimmedBase = baseDir.replace(/[\\/]+$/, "");
+  const cleaned = segments
+    .flatMap((s) => s.split(/[\\/]+/))
+    .filter(Boolean);
+  return [trimmedBase, ...cleaned].join(sep);
+}
 
 interface AppState {
   initialized: boolean;
   activeView: NavView;
   theme: "dark" | "light";
+  sidebarOpen: boolean;
   inspectorOpen: boolean;
+  inspectorTab: InspectorTab;
+  commandPaletteOpen: boolean;
+  settingsOpen: boolean;
+  settingsTab: SettingsTab;
+  defaultPermissionMode: PermissionMode;
   isMaximized: boolean;
   platformInfo: PlatformInfo | null;
 
@@ -53,16 +107,30 @@ interface AppState {
   schedules: ScheduleItem[];
 
   previewArtifact: OutputPreview | null;
+  previewModalOpen: boolean;
   searchQuery: string;
   searchHits: TranscriptSearchHit[];
   toastMessage: string | null;
 
   setActiveView(view: NavView): void;
+  setTheme(theme: "dark" | "light"): void;
   toggleTheme(): void;
+  toggleSidebar(): void;
+  setSidebarOpen(open: boolean): void;
   toggleInspector(): void;
+  setInspectorOpen(open: boolean): void;
+  setInspectorTab(tab: InspectorTab): void;
+  openCommandPalette(): void;
+  closeCommandPalette(): void;
+  toggleCommandPalette(): void;
+  openSettings(tab?: SettingsTab): void;
+  closeSettings(): void;
+  setSettingsTab(tab: SettingsTab): void;
+  setDefaultPermissionMode(mode: PermissionMode): void;
   clearToast(): void;
   showToast(msg: string): void;
   closePreview(): void;
+  setPreviewModalOpen(open: boolean): void;
 
   bootstrap(): Promise<void>;
   refreshSessions(): Promise<void>;
@@ -76,14 +144,24 @@ interface AppState {
   addFolderMount(hostPath?: string, mode?: MountMode): Promise<void>;
   updateFolderMountMode(mountId: string, mode: MountMode): Promise<void>;
   uploadFiles(filePaths?: string[]): Promise<void>;
-  openArtifactPreview(relativePath: string): Promise<void>;
+  openArtifactPreview(relativePath: string, openModal?: boolean): Promise<void>;
   exportArtifact(relativePath: string): Promise<void>;
+  revealPath(targetPath: string): Promise<void>;
+  revealOutputArtifact(relativePath: string): Promise<void>;
   searchTranscripts(query: string): Promise<void>;
 
-  decideApproval(approvalId: string, decision: ApprovalDecision, reason?: string): Promise<void>;
+  decideApproval(
+    approvalId: string,
+    decision: ApprovalDecision,
+    reason?: string,
+  ): Promise<void>;
   answerDialog(
     dialogId: string,
-    answer: { selectedValues?: string[]; customText?: string; cancelled?: boolean },
+    answer: {
+      selectedValues?: string[];
+      customText?: string;
+      cancelled?: boolean;
+    },
   ): Promise<void>;
 
   refreshModelsAndAuth(): Promise<void>;
@@ -110,7 +188,10 @@ interface AppState {
   applyCoworkEvent(event: CoworkEvent): void;
 }
 
-function foldTimeline(timeline: TimelineEntry[], event: CoworkEvent): TimelineEntry[] {
+function foldTimeline(
+  timeline: TimelineEntry[],
+  event: CoworkEvent,
+): TimelineEntry[] {
   const next = [...timeline];
   const last = next[next.length - 1];
 
@@ -261,8 +342,14 @@ function foldTimeline(timeline: TimelineEntry[], event: CoworkEvent): TimelineEn
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
   activeView: "cowork",
-  theme: "dark",
-  inspectorOpen: true,
+  theme: readStoredTheme(),
+  sidebarOpen: true,
+  inspectorOpen: false,
+  inspectorTab: "workspace",
+  commandPaletteOpen: false,
+  settingsOpen: false,
+  settingsTab: "models",
+  defaultPermissionMode: readStoredPermissionMode(),
   isMaximized: false,
   platformInfo: null,
 
@@ -281,17 +368,53 @@ export const useAppStore = create<AppState>((set, get) => ({
   schedules: [],
 
   previewArtifact: null,
+  previewModalOpen: false,
   searchQuery: "",
   searchHits: [],
   toastMessage: null,
 
   setActiveView: (view) => set({ activeView: view }),
+  setTheme: (theme) => {
+    writeStoredTheme(theme);
+    set({ theme });
+  },
   toggleTheme: () =>
-    set((s) => ({ theme: s.theme === "dark" ? "light" : "dark" })),
+    set((s) => {
+      const next = s.theme === "dark" ? "light" : "dark";
+      writeStoredTheme(next);
+      return { theme: next };
+    }),
+  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
+  setSidebarOpen: (open) => set({ sidebarOpen: open }),
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
+  setInspectorOpen: (open) => set({ inspectorOpen: open }),
+  setInspectorTab: (tab) => set({ inspectorTab: tab }),
+  openCommandPalette: () =>
+    set({ commandPaletteOpen: true, searchQuery: "", searchHits: [] }),
+  closeCommandPalette: () =>
+    set({ commandPaletteOpen: false, searchQuery: "", searchHits: [] }),
+  toggleCommandPalette: () =>
+    set((s) => ({
+      commandPaletteOpen: !s.commandPaletteOpen,
+      searchQuery: "",
+      searchHits: [],
+    })),
+  openSettings: (tab) =>
+    set((s) => ({
+      settingsOpen: true,
+      settingsTab: tab ?? s.settingsTab,
+      commandPaletteOpen: false,
+    })),
+  closeSettings: () => set({ settingsOpen: false }),
+  setSettingsTab: (tab) => set({ settingsTab: tab }),
+  setDefaultPermissionMode: (mode) => {
+    writeStoredPermissionMode(mode);
+    set({ defaultPermissionMode: mode });
+  },
   clearToast: () => set({ toastMessage: null }),
   showToast: (msg) => set({ toastMessage: msg }),
-  closePreview: () => set({ previewArtifact: null }),
+  closePreview: () => set({ previewArtifact: null, previewModalOpen: false }),
+  setPreviewModalOpen: (open) => set({ previewModalOpen: open }),
 
   async bootstrap() {
     const api = getNavisApi();
@@ -325,7 +448,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     let activeSessionId: string | null = null;
     if (sessions.length > 0) {
       activeSessionId = sessions[0].id;
-      activeSession = await api.cowork.getSession({ sessionId: activeSessionId });
+      activeSession = await api.cowork.getSession({
+        sessionId: activeSessionId,
+      });
     }
 
     set({
@@ -361,13 +486,29 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeSessionId: sessionId,
       activeSession: session,
       previewArtifact: null,
+      previewModalOpen: false,
+      commandPaletteOpen: false,
     });
   },
 
   async createSession(req) {
     const api = getNavisApi();
     try {
-      const session = await api.cowork.createSession(req);
+      const state = get();
+      const configured = getConfiguredProfiles(state.profiles, state.authStatus);
+      const firstConfigured = configured[0];
+      const payload: CreateSessionRequest = {
+        permissionMode: state.defaultPermissionMode,
+        ...(firstConfigured
+          ? {
+              profileId: firstConfigured.id,
+              model: firstConfigured.model,
+              harness: firstConfigured.harness,
+            }
+          : {}),
+        ...req,
+      };
+      const session = await api.cowork.createSession(payload);
       const sessions = await api.cowork.listSessions();
       set({
         activeView: "cowork",
@@ -375,6 +516,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeSession: session,
         sessions,
         previewArtifact: null,
+        previewModalOpen: false,
+        commandPaletteOpen: false,
       });
       return session;
     } catch (err) {
@@ -397,6 +540,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         sessions,
         activeSessionId: nextId,
         activeSession: nextSession,
+        previewArtifact: null,
+        previewModalOpen: false,
       });
     } else {
       set({ sessions });
@@ -405,10 +550,35 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async sendMessage(text, attachments) {
     const api = getNavisApi();
+    const state = get();
+    const configured = getConfiguredProfiles(state.profiles, state.authStatus);
+    if (configured.length === 0) {
+      get().showToast("尚未配置可用模型，请先添加 API 密钥或登录官方订阅。");
+      set({ settingsOpen: true, settingsTab: "models" });
+      return;
+    }
+
     let session = get().activeSession;
     if (!session) {
       session = await get().createSession();
       if (!session) return;
+    }
+
+    const activeProfileValid = configured.some(
+      (p) => p.id === session!.profileId,
+    );
+    if (!activeProfileValid && configured[0]) {
+      try {
+        session = await api.cowork.setModel({
+          sessionId: session.id,
+          profileId: configured[0].id,
+          model: configured[0].model,
+          harness: configured[0].harness,
+        });
+        set({ activeSession: session });
+      } catch {
+        // continue and let backend handle if needed
+      }
     }
 
     const optimisticEntry: TimelineEntry = {
@@ -425,8 +595,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...s.activeSession,
             title:
               s.activeSession.timeline.length === 0 &&
-              s.activeSession.title === "New Cowork Session"
-                ? text.trim().slice(0, 52)
+              (s.activeSession.title === "New Cowork Session" ||
+                s.activeSession.title === "新任务")
+                ? text.trim().slice(0, 36)
                 : s.activeSession.title,
             status: "running",
             timeline: [...s.activeSession.timeline, optimisticEntry],
@@ -434,11 +605,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         : null,
     }));
 
-    await api.cowork.sendMessage({
-      sessionId: session.id,
-      text,
-      attachments,
-    });
+    try {
+      await api.cowork.sendMessage({
+        sessionId: session.id,
+        text,
+        attachments,
+      });
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+      set((s) => ({
+        activeSession: s.activeSession
+          ? { ...s.activeSession, status: "error" }
+          : null,
+      }));
+    }
     await get().refreshSessions();
   },
 
@@ -455,15 +635,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   async setSessionModel(profileId, model) {
+    const chosen = get().profiles.find((p) => p.id === profileId);
     const session = get().activeSession;
     if (!session) {
-      await get().createSession({ profileId, model });
+      await get().createSession({
+        profileId,
+        model: model ?? chosen?.model,
+        harness: chosen?.harness,
+      });
       return;
     }
     const updated = await getNavisApi().cowork.setModel({
       sessionId: session.id,
       profileId,
-      model,
+      model: model ?? chosen?.model,
+      harness: chosen?.harness,
     });
     set({ activeSession: updated });
     await get().refreshSessions();
@@ -471,7 +657,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async setSessionPermissionMode(mode) {
     const session = get().activeSession;
-    if (!session) return;
+    if (!session) {
+      get().setDefaultPermissionMode(mode);
+      return;
+    }
     const updated = await getNavisApi().cowork.setPermissionMode({
       sessionId: session.id,
       mode,
@@ -484,7 +673,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     let folder = hostPath;
     if (!folder) {
       const picked = await api.window.selectFolder({
-        title: "Mount Host Folder into Cowork Session",
+        title: "选择要挂载的工作文件夹",
       });
       if (!picked) return;
       folder = picked;
@@ -492,7 +681,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     let session = get().activeSession;
     if (!session) {
-      session = await get().createSession({
+      await get().createSession({
         initialFolderPath: folder,
         initialFolderMode: mode,
       });
@@ -531,7 +720,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const api = getNavisApi();
     let files = filePaths;
     if (!files || files.length === 0) {
-      files = await api.window.selectFiles({ multiple: true });
+      files = await api.window.selectFiles({
+        title: "选择要上传到当前任务的文件",
+        multiple: true,
+      });
       if (files.length === 0) return;
     }
     let session = get().activeSession;
@@ -542,10 +734,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     await api.cowork.uploadFiles({ sessionId: session.id, filePaths: files });
     const refreshed = await api.cowork.getSession({ sessionId: session.id });
     set({ activeSession: refreshed });
-    get().showToast(`Uploaded ${files.length} file(s) to session uploads/`);
+    get().showToast(`已上传 ${files.length} 个文件`);
   },
 
-  async openArtifactPreview(relativePath) {
+  async openArtifactPreview(relativePath, openModal = false) {
     const sessionId = get().activeSessionId;
     if (!sessionId) return;
     try {
@@ -553,7 +745,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         sessionId,
         relativePath,
       });
-      set({ previewArtifact: preview });
+      set({
+        previewArtifact: preview,
+        previewModalOpen: openModal,
+        inspectorTab: "outputs",
+      });
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err));
     }
@@ -567,8 +763,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       relativePath,
     });
     if (res.ok && res.exportedPath) {
-      get().showToast(`Exported to ${res.exportedPath}`);
+      get().showToast(`已导出至 ${res.exportedPath}`);
     }
+  },
+
+  async revealPath(targetPath) {
+    const res = await getNavisApi().window.openPath({
+      path: targetPath,
+      revealInFolder: true,
+    });
+    if (!res.ok && res.error) {
+      get().showToast(res.error);
+    }
+  },
+
+  async revealOutputArtifact(relativePath) {
+    const session = get().activeSession;
+    if (!session?.workspaceDir) return;
+    const fullPath = joinHostPath(session.workspaceDir, "outputs", relativePath);
+    await get().revealPath(fullPath);
   },
 
   async searchTranscripts(query) {
@@ -577,11 +790,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ searchHits: [] });
       return;
     }
-    const hits = await getNavisApi().cowork.searchTranscripts({
-      query,
-      limit: 15,
-    });
-    set({ searchHits: hits });
+    try {
+      const hits = await getNavisApi().cowork.searchTranscripts({
+        query,
+        limit: 15,
+      });
+      if (get().searchQuery === query) {
+        set({ searchHits: hits });
+      }
+    } catch {
+      // ignore transient search errors
+    }
   },
 
   async decideApproval(approvalId, decision, reason) {
@@ -619,13 +838,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   async saveModelProfile(req) {
     const saved = await getNavisApi().models.saveProfile(req);
     await get().refreshModelsAndAuth();
-    get().showToast(`Saved profile "${saved.name}"`);
+    get().showToast(`已保存模型「${getProfileDisplayName(saved)}」`);
     return saved;
   },
 
   async deleteModelProfile(id) {
+    const target = get().profiles.find((p) => p.id === id);
     await getNavisApi().models.deleteProfile({ id });
     await get().refreshModelsAndAuth();
+    get().showToast(
+      target?.track === "subscription" ? "已停用该官方订阅" : "已移除该模型配置",
+    );
   },
 
   async testModelProfile(id) {
@@ -647,7 +870,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const vmStatus = await getNavisApi().vm.startVM();
       set({ vmStatus });
-      get().showToast("Micro-VM started.");
+      get().showToast("Micro-VM 沙箱已启动");
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err));
       await get().refreshVmStatus();
@@ -658,7 +881,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const vmStatus = await getNavisApi().vm.stopVM();
       set({ vmStatus });
-      get().showToast("Micro-VM stopped.");
+      get().showToast("Micro-VM 沙箱已停止");
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err));
       await get().refreshVmStatus();
@@ -670,9 +893,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const vmStatus = await getNavisApi().vm.setExecutionMode(req);
       set({ vmStatus });
       get().showToast(
-        req.mode === "local"
-          ? "Switched to Local Execution Mode (consent recorded)."
-          : "Switched to Micro-VM Sandbox Mode.",
+        req.mode === "vm" ? "已切换为自动 VM 沙箱托管" : "已切换为本地隔离工作区模式",
       );
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err));
@@ -689,13 +910,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     await getNavisApi().mcp.addServer(req);
     const mcpServers = await getNavisApi().mcp.listServers();
     set({ mcpServers });
-    get().showToast(`Added MCP server "${req.name}"`);
+    get().showToast(`已添加 MCP 服务「${req.name}」`);
   },
 
   async removeMcpServer(serverId) {
     await getNavisApi().mcp.removeServer({ serverId });
     const mcpServers = await getNavisApi().mcp.listServers();
     set({ mcpServers });
+    get().showToast("已移除 MCP 服务");
   },
 
   async toggleMcpServer(serverId, enabled) {
@@ -708,7 +930,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     await getNavisApi().schedules.createSchedule(req);
     const schedules = await getNavisApi().schedules.listSchedules();
     set({ schedules });
-    get().showToast(`Created schedule "${req.name}"`);
+    get().showToast(`已创建定时任务「${req.name}」`);
   },
 
   async toggleSchedule(scheduleId, enabled) {
@@ -721,6 +943,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     await getNavisApi().schedules.deleteSchedule({ scheduleId });
     const schedules = await getNavisApi().schedules.listSchedules();
     set({ schedules });
+    get().showToast("已删除定时任务");
   },
 
   async runScheduleNow(scheduleId) {
@@ -798,15 +1021,23 @@ export const useAppStore = create<AppState>((set, get) => ({
                   : event.type === "error"
                     ? "error"
                     : s.status,
-          pendingApprovals: pendingApprovals.filter((a) => a.sessionId === s.id)
-            .length,
           outputCount:
-            event.type === "output.updated" ? event.outputs.length : s.outputCount,
+            event.type === "output.updated"
+              ? event.outputs.length
+              : s.outputCount,
+          pendingApprovals: pendingApprovals.filter(
+            (a) => a.sessionId === s.id,
+          ).length,
           updatedAt: event.timestamp,
         };
       });
 
-      return { pendingApprovals, pendingDialogs, activeSession, sessions };
+      return {
+        pendingApprovals,
+        pendingDialogs,
+        activeSession,
+        sessions,
+      };
     });
   },
 }));

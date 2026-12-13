@@ -1,160 +1,137 @@
-import {
-  Cpu,
-  Minus,
-  Moon,
-  PanelRight,
-  ShieldCheck,
-  Square,
-  Sun,
-  X,
-} from "lucide-react";
+import { Minus, PanelLeftOpen, PanelRight, Square, X } from "lucide-react";
 import { getNavisApi } from "../lib/navisClient";
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 
 const VIEW_TITLES: Record<string, string> = {
-  cowork: "Cowork",
-  models: "Models & Subscriptions",
-  vm: "VM Sandbox & Execution Mode",
-  "skills-mcp": "Skills & MCP Servers",
-  schedules: "Scheduled Cowork Tasks",
+  cowork: "",
+  "skills-mcp": "技能与工具",
+  schedules: "定时任务",
 };
 
 export function TitleBar() {
+  const sidebarOpen = useAppStore((s) => s.sidebarOpen);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const activeView = useAppStore((s) => s.activeView);
   const activeSession = useAppStore((s) => s.activeSession);
-  const vmStatus = useAppStore((s) => s.vmStatus);
-  const theme = useAppStore((s) => s.theme);
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);
-  const toggleTheme = useAppStore((s) => s.toggleTheme);
   const toggleInspector = useAppStore((s) => s.toggleInspector);
-  const setActiveView = useAppStore((s) => s.setActiveView);
   const platformInfo = useAppStore((s) => s.platformInfo);
 
   const api = getNavisApi();
   const isMac = platformInfo?.platform === "darwin";
 
-  const isVmMode = vmStatus?.executionMode !== "local";
-  const isVmActive = Boolean(vmStatus?.vmRunning && vmStatus?.guestConnected);
+  const activeMountsCount =
+    activeSession?.mounts.filter((m) => m.mode !== "off").length ?? 0;
+  const outputsCount = activeSession?.outputs.length ?? 0;
+  const uploadsCount = activeSession?.uploads.length ?? 0;
+  const badgeCount = activeMountsCount + outputsCount + uploadsCount;
+
+  const displayTitle =
+    activeView === "cowork"
+      ? activeSession && activeSession.timeline.length > 0
+        ? activeSession.title === "New Cowork Session"
+          ? "新任务"
+          : activeSession.title
+        : ""
+      : VIEW_TITLES[activeView] ?? "";
 
   return (
     <header
-      className="app-drag-region flex h-11 shrink-0 items-center justify-between border-b px-3 text-xs"
-      style={{
-        backgroundColor: "var(--bg-sidebar)",
-        borderColor: "var(--border-subtle)",
-      }}
+      className="app-drag-region flex h-11 shrink-0 items-center justify-between px-3 select-none"
+      style={{ backgroundColor: "var(--bg-canvas)" }}
     >
-      <div className={cn("flex items-center gap-2.5", isMac && "pl-16")}>
-        <div
-          className="flex size-6 items-center justify-center rounded-md text-[11px] font-bold text-white shadow-sm"
-          style={{
-            background: "linear-gradient(135deg, #df7d5b 0%, #b85838 100%)",
-          }}
-        >
-          N
-        </div>
-        <span className="font-semibold tracking-tight text-[13px]">
-          Navis Cowork
-        </span>
-        <span style={{ color: "var(--fg-muted)" }}>/</span>
-        <span
-          className="max-w-[340px] truncate font-medium"
-          style={{ color: "var(--fg-secondary)" }}
-        >
-          {activeView === "cowork" && activeSession
-            ? activeSession.title
-            : VIEW_TITLES[activeView]}
-        </span>
+      {/* Left: Sidebar expand trigger (when collapsed) + restrained task title */}
+      <div
+        className={cn(
+          "flex min-w-0 items-center gap-2",
+          isMac && !sidebarOpen && "pl-16",
+        )}
+      >
+        {!sidebarOpen && (
+          <button
+            type="button"
+            onClick={toggleSidebar}
+            data-testid="expand-sidebar-btn"
+            className="app-no-drag navis-row-hover flex size-7 shrink-0 items-center justify-center rounded-md"
+            style={{ color: "var(--text-secondary)" }}
+            title="展开侧边栏 (Ctrl+B)"
+            aria-label="展开侧边栏"
+          >
+            <PanelLeftOpen className="size-4" />
+          </button>
+        )}
+
+        {displayTitle && (
+          <span
+            className="max-w-[380px] truncate text-[13px] font-medium"
+            style={{ color: "var(--text-secondary)" }}
+            title={displayTitle}
+          >
+            {displayTitle}
+          </span>
+        )}
       </div>
 
-      <div className="app-no-drag flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => setActiveView("vm")}
-          className="flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors hover:opacity-90"
-          style={{
-            borderColor: "var(--border-subtle)",
-            backgroundColor: "var(--bg-surface)",
-            color: "var(--fg-secondary)",
-          }}
-          title="Configure VM Sandbox or Local Execution Mode"
-        >
-          {isVmMode ? (
-            <ShieldCheck
-              className="size-3.5"
-              style={{ color: isVmActive ? "var(--success)" : "var(--warning)" }}
-            />
-          ) : (
-            <Cpu className="size-3.5" style={{ color: "var(--accent)" }} />
-          )}
-          <span>
-            {isVmMode
-              ? isVmActive
-                ? "VM Sandbox · Active"
-                : "VM Sandbox · Standby"
-              : "Local Mode"}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={toggleTheme}
-          className="flex size-7 items-center justify-center rounded-md transition-colors hover:bg-black/5 dark:hover:bg-white/10"
-          style={{ color: "var(--fg-secondary)" }}
-          title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-          aria-label="Toggle theme"
-        >
-          {theme === "dark" ? (
-            <Sun className="size-3.5" />
-          ) : (
-            <Moon className="size-3.5" />
-          )}
-        </button>
-
+      {/* Right: Files & Outputs drawer toggle + minimalist Windows controls */}
+      <div className="app-no-drag flex items-center gap-1">
         {activeView === "cowork" && (
           <button
             type="button"
             onClick={toggleInspector}
-            className={cn(
-              "flex size-7 items-center justify-center rounded-md transition-colors hover:bg-black/5 dark:hover:bg-white/10",
-            )}
+            data-testid="toggle-inspector-btn"
+            className="navis-row-hover flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium"
             style={{
-              color: inspectorOpen ? "var(--accent)" : "var(--fg-secondary)",
+              color: inspectorOpen ? "var(--accent)" : "var(--text-secondary)",
+              backgroundColor: inspectorOpen ? "var(--accent-soft)" : undefined,
             }}
-            title="Toggle Workspace Inspector"
-            aria-label="Toggle Inspector"
+            title="文件与产出物"
+            aria-label="切换文件与产出物抽屉"
           >
             <PanelRight className="size-3.5" />
+            <span>文件与产出物</span>
+            {badgeCount > 0 && (
+              <span
+                className="flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-semibold"
+                style={{
+                  backgroundColor: inspectorOpen
+                    ? "var(--accent)"
+                    : "var(--bg-active)",
+                  color: inspectorOpen ? "#ffffff" : "var(--text-primary)",
+                }}
+              >
+                {badgeCount}
+              </span>
+            )}
           </button>
         )}
 
         {!isMac && (
-          <div className="ml-1 flex items-center border-l pl-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+          <div className="ml-1.5 flex items-center gap-0.5">
             <button
               type="button"
               onClick={() => void api.window.minimize()}
-              className="flex size-7 items-center justify-center rounded-md hover:bg-black/5 dark:hover:bg-white/10"
-              style={{ color: "var(--fg-secondary)" }}
-              aria-label="Minimize window"
+              className="navis-row-hover flex size-7 items-center justify-center rounded-md"
+              style={{ color: "var(--text-muted)" }}
+              aria-label="最小化"
             >
               <Minus className="size-3.5" />
             </button>
             <button
               type="button"
               onClick={() => void api.window.maximize()}
-              className="flex size-7 items-center justify-center rounded-md hover:bg-black/5 dark:hover:bg-white/10"
-              style={{ color: "var(--fg-secondary)" }}
-              aria-label="Maximize window"
+              className="navis-row-hover flex size-7 items-center justify-center rounded-md"
+              style={{ color: "var(--text-muted)" }}
+              aria-label="最大化"
             >
               <Square className="size-3" />
             </button>
             <button
               type="button"
               onClick={() => void api.window.close()}
-              className="flex size-7 items-center justify-center rounded-md hover:bg-red-500/80 hover:text-white"
-              style={{ color: "var(--fg-secondary)" }}
-              aria-label="Close window"
+              className="flex size-7 items-center justify-center rounded-md transition-colors hover:bg-red-500/85 hover:text-white"
+              style={{ color: "var(--text-muted)" }}
+              aria-label="关闭"
             >
               <X className="size-3.5" />
             </button>

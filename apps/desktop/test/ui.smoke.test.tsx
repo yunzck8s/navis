@@ -1,22 +1,51 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CoworkEvent, NavisPreloadApi } from "@navis/ipc-contract";
+import type {
+  AuthStatus,
+  CoworkEvent,
+  ModelProfile,
+  NavisPreloadApi,
+} from "@navis/ipc-contract";
 import { getDefaultModelProfiles } from "../src/main/authEnvBuilder";
 import { App } from "../src/renderer/src/App";
+import { getConfiguredProfiles } from "../src/renderer/src/lib/modelConfig";
 import { useAppStore } from "../src/renderer/src/store/useAppStore";
 
-function createMockNavisApi() {
+function createMockNavisApi(opts?: {
+  claudeAuthenticated?: boolean;
+  codexAuthenticated?: boolean;
+  profiles?: ModelProfile[];
+}) {
   let eventListener: ((ev: CoworkEvent) => void) | null = null;
   const decideSpy = vi.fn(async () => ({ ok: true }));
   const answerDialogSpy = vi.fn(async () => ({ ok: true }));
+  const saveProfileSpy = vi.fn(async (req) => ({
+    ...getDefaultModelProfiles()[0],
+    ...req,
+    id: req.id ?? "custom-1",
+    availableModels: req.availableModels ?? [req.model],
+    hasApiKey: true,
+    isPreset: false,
+  }));
+
+  const claudeAuthenticated = opts?.claudeAuthenticated ?? true;
+  const codexAuthenticated = opts?.codexAuthenticated ?? false;
+  const initialProfiles = opts?.profiles ?? getDefaultModelProfiles();
 
   const mockSession = {
     id: "cw-demo-1",
-    title: "Q4 Ops Audit",
+    title: "Q4 运维审计",
     harness: "claude" as const,
-    profileId: "claude-subscription",
+    profileId: claudeAuthenticated ? "claude-subscription" : "",
     model: "claude-sonnet-4-5",
     permissionMode: "ask" as const,
     executionMode: "vm" as const,
@@ -24,7 +53,7 @@ function createMockNavisApi() {
     pendingApprovals: 0,
     mountCount: 1,
     outputCount: 1,
-    workspaceDir: "/tmp/cw-demo-1",
+    workspaceDir: "C:\\Users\\demo\\AppData\\Local\\Navis\\sessions\\cw-demo-1",
     uploads: [],
     mounts: [
       {
@@ -108,11 +137,14 @@ function createMockNavisApi() {
         mimeType: "text/markdown",
         sizeBytes: 2048,
         encoding: "utf8" as const,
-        content: "# Audit Report",
+        content: "# 审计报告\n\n一切正常。",
         truncated: false,
         previewUrl: "navis-file://cw-demo-1/outputs/audit-report.md",
       })),
-      exportOutput: vi.fn(async () => ({ ok: true, exportedPath: "C:\\out\\audit-report.md" })),
+      exportOutput: vi.fn(async () => ({
+        ok: true,
+        exportedPath: "C:\\out\\audit-report.md",
+      })),
       searchTranscripts: vi.fn(async () => []),
       onEvent: (cb) => {
         eventListener = cb;
@@ -127,15 +159,8 @@ function createMockNavisApi() {
       answerDialog: answerDialogSpy,
     },
     models: {
-      listProfiles: vi.fn(async () => getDefaultModelProfiles()),
-      saveProfile: vi.fn(async (req) => ({
-        ...getDefaultModelProfiles()[0],
-        ...req,
-        id: req.id ?? "custom-1",
-        availableModels: [req.model],
-        hasApiKey: true,
-        isPreset: false,
-      })),
+      listProfiles: vi.fn(async () => initialProfiles),
+      saveProfile: saveProfileSpy,
       deleteProfile: vi.fn(async () => ({ ok: true })),
       testProfile: vi.fn(async () => ({
         ok: true,
@@ -145,25 +170,27 @@ function createMockNavisApi() {
       })),
       getAuthStatus: vi.fn(async () => ({
         claude: {
-          installed: true,
-          version: "2.1.337 (Claude Code)",
-          authenticated: true,
-          accountLabel: "dev@navis.local",
+          installed: claudeAuthenticated,
+          version: claudeAuthenticated ? "2.1.337 (Claude Code)" : undefined,
+          authenticated: claudeAuthenticated,
+          accountLabel: claudeAuthenticated ? "dev@navis.local" : undefined,
           loginCommand: "claude /login",
-          note: "Official Claude Code CLI session detected.",
+          note: claudeAuthenticated
+            ? "已检测到 Claude Code CLI 官方登录会话。"
+            : "请先运行 claude /login 登录。",
         },
         codex: {
-          installed: false,
-          authenticated: false,
+          installed: codexAuthenticated,
+          authenticated: codexAuthenticated,
           loginCommand: "codex login",
-          note: "Install OpenAI Codex CLI.",
+          note: "尚未安装 Codex CLI。",
         },
         opsDaemonConnected: false,
       })),
       triggerOfficialLogin: vi.fn(async () => ({
         started: true,
         command: "claude /login",
-        instructions: "Complete login in terminal.",
+        instructions: "请在终端中完成官方登录。",
       })),
       getUsageSummary: vi.fn(async () => ({
         totalRequests: 0,
@@ -177,33 +204,34 @@ function createMockNavisApi() {
       getStatus: vi.fn(async () => ({
         platform: "win32" as const,
         executionMode: "vm" as const,
-        localExecConsented: false,
+        localExecConsented: true,
         hypervisorAvailable: true,
-        hypervisorDetail: "Hyper-V vmcompute RUNNING",
+        hypervisorDetail: "Hyper-V 虚拟化服务运行中",
         servicePipePath: "\\\\.\\pipe\\navis-cowork-svc",
         serviceConnected: false,
-        serviceDetail: "Standby",
+        serviceDetail: "未连接",
         bundleReady: false,
         bundleDir: "C:\\Users\\demo\\AppData\\Local\\Navis\\vm-bundle",
         bundleDisks: [
           { name: "vmlinux", path: "vmlinux", exists: false, sizeBytes: 0 },
-          { name: "rootfs.vhdx", path: "rootfs.vhdx", exists: false, sizeBytes: 0 },
+          {
+            name: "rootfs.vhdx",
+            path: "rootfs.vhdx",
+            exists: false,
+            sizeBytes: 0,
+          },
         ],
         vmRunning: false,
         guestConnected: false,
-        actionableHint: "Start navis-cowork-svc or confirm Local Execution Mode.",
+        actionableHint: "运行环境已就绪（自动沙箱托管）",
       })),
       startVM: vi.fn(async () => api.vm.getStatus()),
       stopVM: vi.fn(async () => api.vm.getStatus()),
       getExecutionMode: vi.fn(async () => ({
         mode: "vm" as const,
-        localExecConsented: false,
-      })),
-      setExecutionMode: vi.fn(async () => ({
-        ...(await api.vm.getStatus()),
-        executionMode: "local" as const,
         localExecConsented: true,
       })),
+      setExecutionMode: vi.fn(async () => api.vm.getStatus()),
     },
     skills: {
       listSkills: vi.fn(async () => [
@@ -269,38 +297,133 @@ function createMockNavisApi() {
     emit: (ev: CoworkEvent) => eventListener?.(ev),
     decideSpy,
     answerDialogSpy,
+    saveProfileSpy,
   };
 }
 
 afterEach(() => {
   cleanup();
   delete window.navis;
+  document.documentElement.classList.add("dark");
   useAppStore.setState({
     initialized: false,
     activeView: "cowork",
+    theme: "dark",
+    sidebarOpen: true,
+    inspectorOpen: false,
+    inspectorTab: "workspace",
+    commandPaletteOpen: false,
+    settingsOpen: false,
+    settingsTab: "models",
     sessions: [],
     activeSessionId: null,
     activeSession: null,
     pendingApprovals: [],
     pendingDialogs: [],
+    profiles: [],
+    authStatus: null,
+    previewArtifact: null,
+    previewModalOpen: false,
+    toastMessage: null,
   });
 });
 
-describe("Navis Cowork Desktop UI smoke tests", () => {
-  it("renders shell, receives live HITL approval + elicitation events, and navigates across dedicated views", async () => {
-    const { api, emit, decideSpy, answerDialogSpy } = createMockNavisApi();
+describe("getConfiguredProfiles pure filter", () => {
+  const baseAuth: AuthStatus = {
+    claude: {
+      installed: true,
+      authenticated: false,
+      loginCommand: "claude /login",
+      note: "",
+    },
+    codex: {
+      installed: false,
+      authenticated: false,
+      loginCommand: "codex login",
+      note: "",
+    },
+    opsDaemonConnected: false,
+  };
+
+  it("excludes all untouched presets when no CLI is authenticated and no API keys exist", () => {
+    const defaults = getDefaultModelProfiles();
+    expect(getConfiguredProfiles(defaults, baseAuth)).toEqual([]);
+  });
+
+  it("includes only authenticated subscriptions (respecting disabled hasApiKey=false) and configured API/gateway profiles", () => {
+    const defaults = getDefaultModelProfiles().map((p) => {
+      if (p.id === "deepseek") {
+        return { ...p, hasApiKey: true };
+      }
+      if (p.id === "ollama-local") {
+        return { ...p, isPreset: false };
+      }
+      return p;
+    });
+
+    const authed: AuthStatus = {
+      ...baseAuth,
+      claude: { ...baseAuth.claude, authenticated: true },
+      codex: { ...baseAuth.codex, authenticated: true },
+    };
+
+    const configured = getConfiguredProfiles(defaults, authed);
+    expect(configured.map((p) => p.id)).toEqual([
+      "claude-subscription",
+      "chatgpt-codex-subscription",
+      "deepseek",
+      "ollama-local",
+    ]);
+
+    // Disabling claude-subscription (backend marks hasApiKey: false) removes it immediately
+    const withDisabledSub = defaults.map((p) =>
+      p.id === "claude-subscription" ? { ...p, hasApiKey: false } : p,
+    );
+    expect(getConfiguredProfiles(withDisabledSub, authed).map((p) => p.id)).toEqual([
+      "chatgpt-codex-subscription",
+      "deepseek",
+      "ollama-local",
+    ]);
+  });
+});
+
+describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
+  it("renders Chinese Claude-style shell, default-collapsed inspector, configured-only model picker, HITL cards, Ctrl+K, Settings, and views", async () => {
+    const { api, emit, decideSpy, answerDialogSpy } = createMockNavisApi({
+      claudeAuthenticated: true,
+      codexAuthenticated: false,
+    });
     window.navis = api;
 
     render(<App />);
 
+    // 1. Greeting, centered composer, subtle roadmap line, zero VM Sandbox chrome
     await waitFor(() => {
-      expect(screen.getByText("What shall we work on together?")).toBeInTheDocument();
+      expect(screen.getByTestId("empty-greeting")).toHaveTextContent(
+        "今天一起处理什么？",
+      );
     });
-    expect(screen.getByText("infra-config")).toBeInTheDocument();
-    expect(screen.getByText("audit-report.md")).toBeInTheDocument();
-    expect(screen.getByText("Coming Next")).toBeInTheDocument();
+    expect(screen.getByText("K8s · SSH（即将推出）")).toBeInTheDocument();
+    expect(screen.queryByText(/VM Sandbox/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("nav-vm")).not.toBeInTheDocument();
 
-    // Emit live HITL approval + elicitation dialog
+    // 2. Inspector drawer is strictly collapsed by default; opening it shows mounts & outputs
+    expect(screen.queryByTestId("inspector-drawer")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    expect(await screen.findByTestId("inspector-drawer")).toBeInTheDocument();
+    expect(screen.getAllByText("infra-config").length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(screen.getByTestId("inspector-tab-outputs"));
+    expect(await screen.findByText("audit-report.md")).toBeInTheDocument();
+
+    // 3. Chat model picker shows ONLY configured models (never unconfigured presets)
+    fireEvent.click(screen.getByTestId("model-picker-trigger"));
+    const menu = await screen.findByTestId("model-picker-menu");
+    expect(menu).toHaveTextContent("Claude 订阅");
+    expect(menu).not.toHaveTextContent("DeepSeek");
+    expect(menu).not.toHaveTextContent("OpenRouter");
+    expect(menu).not.toHaveTextContent("Ollama");
+
+    // 4. Live HITL approval & interactive elicitation cards work in Chinese
     act(() => {
       emit({
         type: "approval.requested",
@@ -312,8 +435,8 @@ describe("Navis Cowork Desktop UI smoke tests", () => {
           requestId: "req-1",
           kind: "can_use_tool",
           toolName: "Bash",
-          title: "Approve tool: Bash",
-          summary: "Command: kubectl get pods",
+          title: "确认执行命令",
+          summary: "命令：kubectl get pods",
           input: { command: "kubectl get pods" },
           riskLevel: "medium",
           createdAt: "2026-12-13T10:10:00.000Z",
@@ -327,9 +450,9 @@ describe("Navis Cowork Desktop UI smoke tests", () => {
           id: "dlg-live-1",
           sessionId: "cw-demo-1",
           requestId: "req-2",
-          title: "Select Export Format",
-          prompt: "Choose the deliverable format",
-          options: [{ label: "DOCX", value: "docx" }],
+          title: "选择导出格式",
+          prompt: "请选择交付报告的文件格式",
+          options: [{ label: "DOCX 文档", value: "docx" }],
           allowCustomText: true,
           multiSelect: false,
           createdAt: "2026-12-13T10:10:01.000Z",
@@ -337,8 +460,8 @@ describe("Navis Cowork Desktop UI smoke tests", () => {
       });
     });
 
-    expect(await screen.findByText("Approve tool: Bash")).toBeInTheDocument();
-    fireEvent.click(screen.getByText("Approve Once"));
+    expect(await screen.findByText("确认执行命令")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("允许本次"));
     await waitFor(() => {
       expect(decideSpy).toHaveBeenCalledWith({
         approvalId: "apr-live-1",
@@ -347,9 +470,9 @@ describe("Navis Cowork Desktop UI smoke tests", () => {
       });
     });
 
-    expect(screen.getByText("Select Export Format")).toBeInTheDocument();
-    fireEvent.click(screen.getByText("DOCX"));
-    fireEvent.click(screen.getByText("Submit Answer"));
+    expect(screen.getByText("选择导出格式")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("DOCX 文档"));
+    fireEvent.click(screen.getByText("提交回复"));
     await waitFor(() => {
       expect(answerDialogSpy).toHaveBeenCalledWith({
         dialogId: "dlg-live-1",
@@ -358,32 +481,72 @@ describe("Navis Cowork Desktop UI smoke tests", () => {
       });
     });
 
-    // Navigate to Models & Auth view and confirm 3 tracks render
-    fireEvent.click(screen.getByTestId("nav-models"));
-    expect(
-      await screen.findByText(/Track 1 · Official Subscriptions/),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/Track 2 · API Keys/)).toBeInTheDocument();
-    expect(screen.getByText(/Track 3 · External Proxy Gateways/)).toBeInTheDocument();
+    // 5. Command Palette via Ctrl+K and Sidebar collapse via Ctrl+B
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(await screen.findByTestId("command-palette")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    });
 
-    // Navigate to VM Sandbox view and verify LocalExecConsent modal gate
-    fireEvent.click(screen.getByTestId("nav-vm"));
-    expect(
-      await screen.findByText("VM Sandbox & Execution Isolation"),
-    ).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("enable-local-mode-btn"));
-    expect(
-      await screen.findByText(/Local Execution Safety Confirmation/),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("confirm-local-consent-btn")).toBeDisabled();
+    fireEvent.keyDown(window, { key: "b", ctrlKey: true });
+    expect(screen.queryByTestId("app-sidebar")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("expand-sidebar-btn"));
+    expect(screen.getByTestId("app-sidebar")).toBeInTheDocument();
 
-    // Navigate to Skills & MCP and Schedules
+    // 6. Settings Modal: Models -> Appearance (Theme Switch) -> Advanced (quiet VM diagnostics, zero LocalExecConsent)
+    fireEvent.click(screen.getByTestId("open-settings-btn"));
+    expect(await screen.findByTestId("settings-modal")).toBeInTheDocument();
+    expect(screen.getByTestId("enabled-models-section")).toHaveTextContent(
+      "Claude Pro / Max 官方订阅",
+    );
+
+    // Click DeepSeek template to reveal focused config form
+    fireEvent.click(screen.getByTestId("template-deepseek"));
+    expect(screen.getByTestId("template-config-form")).toBeInTheDocument();
+
+    // Switch to Appearance tab and toggle light theme
+    fireEvent.click(screen.getByTestId("settings-tab-general"));
+    fireEvent.click(screen.getByTestId("theme-option-light"));
+    await waitFor(() => {
+      expect(document.documentElement.classList.contains("dark")).toBe(false);
+    });
+
+    // Switch to Advanced tab — quiet diagnostics without LocalExecConsent wall
+    fireEvent.click(screen.getByTestId("settings-tab-advanced"));
+    expect(screen.getByText("运行环境与沙箱诊断")).toBeInTheDocument();
+    expect(screen.queryByText(/LocalExecConsent/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("close-settings-btn"));
+
+    // 7. Navigate to Skills & MCP and Schedules views
     fireEvent.click(screen.getByTestId("nav-skills-mcp"));
-    expect(await screen.findByText("Cowork Skill Packs")).toBeInTheDocument();
+    expect(await screen.findByText("协作技能包")).toBeInTheDocument();
+    expect(screen.getByText("协作工作区规范")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("nav-schedules"));
     expect(
-      await screen.findByRole("heading", { name: "Scheduled Cowork Tasks" }),
+      await screen.findByRole("heading", { name: "定时任务" }),
     ).toBeInTheDocument();
+  });
+
+  it("shows '配置模型 →' CTA when zero models are configured and opens Settings modal on click", async () => {
+    const { api } = createMockNavisApi({
+      claudeAuthenticated: false,
+      codexAuthenticated: false,
+    });
+    window.navis = api;
+
+    render(<App />);
+
+    const cta = await screen.findByTestId("configure-models-cta");
+    expect(cta).toHaveTextContent("配置模型");
+    expect(screen.queryByTestId("model-picker-trigger")).not.toBeInTheDocument();
+
+    fireEvent.click(cta);
+    expect(await screen.findByTestId("settings-modal")).toBeInTheDocument();
+    expect(screen.getByTestId("enabled-models-section")).toHaveTextContent(
+      "尚未启用任何模型",
+    );
   });
 });

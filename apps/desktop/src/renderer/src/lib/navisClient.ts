@@ -16,35 +16,35 @@ const noopFallback: NavisPreloadApi = {
       nativeAddonLoaded: false,
       material: "none",
     }),
-    openPath: async () => ({ ok: false, error: "Preview mode" }),
+    openPath: async () => ({ ok: false, error: "当前为预览模式，无法打开本地路径" }),
     selectFolder: async () => null,
     selectFiles: async () => [],
   },
   cowork: {
     listSessions: async () => [],
     createSession: async () => {
-      throw new Error("Electron preload bridge unavailable");
+      throw new Error("未检测到桌面端通信通道");
     },
     getSession: async () => null,
     deleteSession: async () => ({ ok: true }),
     sendMessage: async () => ({ ok: false }),
     interruptSession: async () => ({ ok: true }),
     setModel: async () => {
-      throw new Error("Electron preload bridge unavailable");
+      throw new Error("未检测到桌面端通信通道");
     },
     setPermissionMode: async () => {
-      throw new Error("Electron preload bridge unavailable");
+      throw new Error("未检测到桌面端通信通道");
     },
     addFolderMount: async () => {
-      throw new Error("Electron preload bridge unavailable");
+      throw new Error("未检测到桌面端通信通道");
     },
     updateFolderMountMode: async () => {
-      throw new Error("Electron preload bridge unavailable");
+      throw new Error("未检测到桌面端通信通道");
     },
     uploadFiles: async () => [],
     listOutputs: async () => [],
     readOutputPreview: async () => {
-      throw new Error("Electron preload bridge unavailable");
+      throw new Error("未检测到桌面端通信通道");
     },
     exportOutput: async () => ({ ok: false, cancelled: true }),
     searchTranscripts: async () => [],
@@ -58,29 +58,29 @@ const noopFallback: NavisPreloadApi = {
   models: {
     listProfiles: async () => [],
     saveProfile: async () => {
-      throw new Error("Electron preload bridge unavailable");
+      throw new Error("未检测到桌面端通信通道");
     },
     deleteProfile: async () => ({ ok: true }),
-    testProfile: async () => ({ ok: false, latencyMs: 0, message: "Preview mode" }),
+    testProfile: async () => ({ ok: false, latencyMs: 0, message: "当前为预览模式" }),
     getAuthStatus: async () => ({
       claude: {
         installed: false,
         authenticated: false,
         loginCommand: "claude /login",
-        note: "Preview mode",
+        note: "当前为预览模式",
       },
       codex: {
         installed: false,
         authenticated: false,
         loginCommand: "codex login",
-        note: "Preview mode",
+        note: "当前为预览模式",
       },
       opsDaemonConnected: false,
     }),
     triggerOfficialLogin: async () => ({
       started: false,
       command: "claude /login",
-      instructions: "Run in terminal",
+      instructions: "请在终端运行登录命令完成授权",
     }),
     getUsageSummary: async () => ({
       totalRequests: 0,
@@ -94,47 +94,47 @@ const noopFallback: NavisPreloadApi = {
     getStatus: async () => ({
       platform: "win32",
       executionMode: "vm",
-      localExecConsented: false,
+      localExecConsented: true,
       hypervisorAvailable: false,
-      hypervisorDetail: "Preview mode",
+      hypervisorDetail: "当前为预览模式",
       servicePipePath: "\\\\.\\pipe\\navis-cowork-svc",
       serviceConnected: false,
-      serviceDetail: "Preview mode",
+      serviceDetail: "未连接",
       bundleReady: false,
       bundleDir: "",
       bundleDisks: [],
       vmRunning: false,
       guestConnected: false,
-      actionableHint: "Preview mode",
+      actionableHint: "运行环境由 Navis 自动托管",
     }),
     startVM: async () => noopFallback.vm.getStatus(),
     stopVM: async () => noopFallback.vm.getStatus(),
-    getExecutionMode: async () => ({ mode: "vm", localExecConsented: false }),
+    getExecutionMode: async () => ({ mode: "vm", localExecConsented: true }),
     setExecutionMode: async () => noopFallback.vm.getStatus(),
   },
   skills: {
     listSkills: async () => [],
     toggleSkill: async () => {
-      throw new Error("Preview mode");
+      throw new Error("当前为预览模式");
     },
   },
   mcp: {
     listServers: async () => [],
     addServer: async () => {
-      throw new Error("Preview mode");
+      throw new Error("当前为预览模式");
     },
     removeServer: async () => ({ ok: true }),
     toggleServer: async () => {
-      throw new Error("Preview mode");
+      throw new Error("当前为预览模式");
     },
   },
   schedules: {
     listSchedules: async () => [],
     createSchedule: async () => {
-      throw new Error("Preview mode");
+      throw new Error("当前为预览模式");
     },
     toggleSchedule: async () => {
-      throw new Error("Preview mode");
+      throw new Error("当前为预览模式");
     },
     deleteSchedule: async () => ({ ok: true }),
     runNow: async () => ({ ok: false }),

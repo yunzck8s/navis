@@ -1,350 +1,676 @@
 import {
-  Blocks,
+  ArrowLeft,
   Download,
-  Eye,
+  ExternalLink,
+  FileCode2,
   FileText,
   Folder,
+  FolderOpen,
   FolderPlus,
   Image,
-  Plug,
+  Maximize2,
+  Paperclip,
+  Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import type { MountMode } from "@navis/ipc-contract";
-import { formatBytes } from "../lib/utils";
+import { MOUNT_MODE_OPTIONS } from "../lib/modelConfig";
+import { formatBytes, formatShortTime } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
+import { MarkdownView } from "./MarkdownView";
 
-const MOUNT_MODES: Array<{ id: MountMode; label: string; title: string }> = [
-  { id: "ro", label: "RO", title: "Read-Only" },
-  { id: "rw", label: "RW", title: "Read/Write (Delete blocked)" },
-  { id: "rwd", label: "RWD", title: "Read/Write/Delete" },
-  { id: "off", label: "OFF", title: "Temporarily unmounted" },
-];
+function isMarkdownArtifact(name: string, mimeType: string): boolean {
+  return (
+    mimeType === "text/markdown" ||
+    name.toLowerCase().endsWith(".md") ||
+    name.toLowerCase().endsWith(".markdown")
+  );
+}
 
 export function InspectorDrawer() {
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);
+  const setInspectorOpen = useAppStore((s) => s.setInspectorOpen);
+  const inspectorTab = useAppStore((s) => s.inspectorTab);
+  const setInspectorTab = useAppStore((s) => s.setInspectorTab);
   const activeSession = useAppStore((s) => s.activeSession);
-  const skills = useAppStore((s) => s.skills);
-  const mcpServers = useAppStore((s) => s.mcpServers);
   const previewArtifact = useAppStore((s) => s.previewArtifact);
+  const previewModalOpen = useAppStore((s) => s.previewModalOpen);
 
   const addFolderMount = useAppStore((s) => s.addFolderMount);
   const updateFolderMountMode = useAppStore((s) => s.updateFolderMountMode);
+  const uploadFiles = useAppStore((s) => s.uploadFiles);
   const openArtifactPreview = useAppStore((s) => s.openArtifactPreview);
   const exportArtifact = useAppStore((s) => s.exportArtifact);
+  const revealPath = useAppStore((s) => s.revealPath);
+  const revealOutputArtifact = useAppStore((s) => s.revealOutputArtifact);
   const closePreview = useAppStore((s) => s.closePreview);
-  const toggleSkill = useAppStore((s) => s.toggleSkill);
+  const setPreviewModalOpen = useAppStore((s) => s.setPreviewModalOpen);
 
-  if (!inspectorOpen) return null;
+  const activeMounts = (activeSession?.mounts ?? []).filter(
+    (m) => m.mode !== "off",
+  );
+  const uploads = activeSession?.uploads ?? [];
+  const outputs = activeSession?.outputs ?? [];
 
   return (
     <>
-      <aside
-        className="flex w-[308px] shrink-0 flex-col border-l text-xs"
-        style={{
-          backgroundColor: "var(--bg-sidebar)",
-          borderColor: "var(--border-subtle)",
-        }}
-      >
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-3.5">
-          {/* 1. Workspace Folders */}
-          <section>
-            <div className="mb-2 flex items-center justify-between">
-              <h3
-                className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider uppercase"
-                style={{ color: "var(--fg-muted)" }}
-              >
-                <Folder className="size-3.5" />
-                Workspace Folders
-              </h3>
+      {inspectorOpen && (
+        <aside
+          data-testid="inspector-drawer"
+          className="flex h-full w-[360px] shrink-0 flex-col border-l"
+          style={{
+            backgroundColor: "var(--bg-sidebar)",
+            borderColor: "var(--border-subtle)",
+          }}
+        >
+          {/* Drawer Header */}
+          <div
+            className="flex h-11 shrink-0 items-center justify-between border-b px-4"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <span
+              className="text-[13px] font-semibold"
+              style={{ color: "var(--text-primary)" }}
+            >
+              文件与产出物
+            </span>
+            <button
+              type="button"
+              onClick={() => setInspectorOpen(false)}
+              className="navis-row-hover flex size-7 items-center justify-center rounded-md"
+              style={{ color: "var(--text-muted)" }}
+              aria-label="收起文件与产出物抽屉"
+            >
+              <X className="size-4" />
+            </button>
+          </div>
+
+          {/* Segmented Tabs: 工作区 / 产出物 */}
+          <div className="shrink-0 px-3.5 pt-3 pb-2">
+            <div
+              className="grid grid-cols-2 rounded-xl p-1 text-[12.5px]"
+              style={{ backgroundColor: "var(--bg-hover)" }}
+            >
               <button
                 type="button"
-                onClick={() => void addFolderMount()}
-                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-black/5 dark:hover:bg-white/10"
-                style={{ color: "var(--accent)" }}
+                onClick={() => setInspectorTab("workspace")}
+                data-testid="inspector-tab-workspace"
+                className="flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors"
+                style={
+                  inspectorTab === "workspace"
+                    ? {
+                        backgroundColor: "var(--bg-elevated)",
+                        color: "var(--text-primary)",
+                        boxShadow: "0 1px 2px rgba(0,0,0,0.08)",
+                      }
+                    : { color: "var(--text-secondary)" }
+                }
               >
-                <FolderPlus className="size-3" />
-                Add
+                <span>工作区</span>
+                {activeMounts.length + uploads.length > 0 && (
+                  <span
+                    className="text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {activeMounts.length + uploads.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setInspectorTab("outputs")}
+                data-testid="inspector-tab-outputs"
+                className="flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors"
+                style={
+                  inspectorTab === "outputs"
+                    ? {
+                        backgroundColor: "var(--bg-elevated)",
+                        color: "var(--text-primary)",
+                        boxShadow: "0 1px 2px rgba(0,0,0,0.08)",
+                      }
+                    : { color: "var(--text-secondary)" }
+                }
+              >
+                <span>产出物</span>
+                {outputs.length > 0 && (
+                  <span
+                    className="text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {outputs.length}
+                  </span>
+                )}
               </button>
             </div>
+          </div>
 
-            {!activeSession || activeSession.mounts.length === 0 ? (
-              <div
-                className="rounded-lg border border-dashed p-3 text-[11px]"
-                style={{
-                  borderColor: "var(--border-subtle)",
-                  color: "var(--fg-muted)",
-                }}
-              >
-                No folders mounted. Add a host directory with RO, RW (No Delete), or RWD access.
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {activeSession.mounts.map((m) => (
-                  <div
-                    key={m.id}
-                    className="rounded-lg border p-2.5"
-                    style={{
-                      backgroundColor: "var(--bg-surface)",
-                      borderColor: "var(--border-subtle)",
-                    }}
-                  >
-                    <div className="truncate font-medium">{m.name}</div>
-                    <div
-                      className="mt-0.5 truncate font-mono text-[10px]"
-                      style={{ color: "var(--fg-muted)" }}
-                      title={m.hostPath}
-                    >
-                      {m.hostPath}
-                    </div>
-                    <div className="mt-2 flex items-center gap-1">
-                      {MOUNT_MODES.map((mode) => {
-                        const active = m.mode === mode.id;
-                        return (
-                          <button
-                            key={mode.id}
-                            type="button"
-                            title={mode.title}
-                            onClick={() => void updateFolderMountMode(m.id, mode.id)}
-                            className="flex-1 rounded py-0.5 text-[10px] font-semibold transition-colors"
-                            style={
-                              active
-                                ? {
-                                    backgroundColor:
-                                      mode.id === "rwd"
-                                        ? "rgba(229, 100, 100, 0.18)"
-                                        : mode.id === "off"
-                                          ? "var(--bg-elevated)"
-                                          : "var(--accent-soft)",
-                                    color:
-                                      mode.id === "rwd"
-                                        ? "var(--danger)"
-                                        : mode.id === "off"
-                                          ? "var(--fg-muted)"
-                                          : "var(--accent)",
-                                  }
-                                : { color: "var(--fg-muted)" }
-                            }
-                          >
-                            {mode.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* 2. Outputs & Artifacts */}
-          <section>
-            <div className="mb-2 flex items-center justify-between">
-              <h3
-                className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider uppercase"
-                style={{ color: "var(--fg-muted)" }}
-              >
-                <FileText className="size-3.5" />
-                Outputs &amp; Artifacts
-              </h3>
-              <span
-                className="rounded px-1.5 py-0.5 text-[10px]"
-                style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  color: "var(--fg-muted)",
-                }}
-              >
-                {activeSession?.outputs.length ?? 0}
-              </span>
-            </div>
-
-            {!activeSession || activeSession.outputs.length === 0 ? (
-              <div
-                className="rounded-lg border border-dashed p-3 text-[11px]"
-                style={{
-                  borderColor: "var(--border-subtle)",
-                  color: "var(--fg-muted)",
-                }}
-              >
-                Files generated in <code className="font-mono">outputs/</code> appear here automatically for preview &amp; export.
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {activeSession.outputs.map((art) => (
-                  <div
-                    key={art.relativePath}
-                    className="flex items-center gap-2 rounded-lg border p-2"
-                    style={{
-                      backgroundColor: "var(--bg-surface)",
-                      borderColor: "var(--border-subtle)",
-                    }}
-                  >
-                    {art.isPreviewableImage ? (
-                      <Image className="size-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-                    ) : (
-                      <FileText className="size-3.5 shrink-0" style={{ color: "var(--accent)" }} />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium" title={art.relativePath}>
-                        {art.name}
-                      </div>
-                      <div className="text-[10px]" style={{ color: "var(--fg-muted)" }}>
-                        {formatBytes(art.sizeBytes)}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void openArtifactPreview(art.relativePath)}
-                      className="rounded p-1 hover:bg-black/5 dark:hover:bg-white/10"
-                      title="Preview artifact"
-                    >
-                      <Eye className="size-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void exportArtifact(art.relativePath)}
-                      className="rounded p-1 hover:bg-black/5 dark:hover:bg-white/10"
-                      title="Export to host folder"
-                    >
-                      <Download className="size-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* 3. Active Skills & MCP */}
-          <section>
-            <h3
-              className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider uppercase"
-              style={{ color: "var(--fg-muted)" }}
-            >
-              <Blocks className="size-3.5" />
-              Active Skills &amp; MCP
-            </h3>
-
-            <div className="space-y-1.5">
-              {skills.map((skill) => (
-                <label
-                  key={skill.id}
-                  className="flex cursor-pointer items-center justify-between rounded-lg border px-2.5 py-2"
-                  style={{
-                    backgroundColor: "var(--bg-surface)",
-                    borderColor: "var(--border-subtle)",
-                  }}
-                >
-                  <div className="min-w-0 pr-2">
-                    <div className="truncate font-medium">{skill.name}</div>
-                    <div className="text-[10px]" style={{ color: "var(--fg-muted)" }}>
-                      {skill.category} · {skill.tier}
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={skill.enabled}
-                    onChange={(e) => void toggleSkill(skill.id, e.target.checked)}
-                    className="accent-[#df7d5b]"
-                  />
-                </label>
-              ))}
-
-              <div className="pt-1">
-                {mcpServers.map((srv) => (
-                  <div
-                    key={srv.id}
-                    className="mt-1 flex items-center justify-between rounded-lg border px-2.5 py-1.5"
-                    style={{
-                      backgroundColor: "var(--bg-surface)",
-                      borderColor: "var(--border-subtle)",
-                    }}
-                  >
-                    <span className="flex items-center gap-1.5 truncate">
-                      <Plug className="size-3" style={{ color: "var(--fg-muted)" }} />
-                      <span className="truncate">{srv.name}</span>
-                    </span>
+          {/* Drawer Content */}
+          <div className="min-h-0 flex-1 overflow-y-auto px-3.5 pb-4">
+            {inspectorTab === "workspace" ? (
+              <div className="space-y-5 pt-2">
+                {/* Authorized Folders */}
+                <section>
+                  <div className="mb-2 flex items-center justify-between">
                     <span
-                      className="size-2 shrink-0 rounded-full"
-                      style={{
-                        backgroundColor:
-                          srv.status === "connected"
-                            ? "var(--success)"
-                            : srv.status === "error"
-                              ? "var(--danger)"
-                              : "var(--fg-muted)",
-                      }}
-                      title={srv.status}
-                    />
+                      className="text-[11.5px] font-medium"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      已授权文件夹
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void addFolderMount()}
+                      className="navis-row-hover flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      <FolderPlus className="size-3.5" />
+                      <span>添加文件夹</span>
+                    </button>
                   </div>
-                ))}
-              </div>
-            </div>
-          </section>
-        </div>
-      </aside>
 
-      {/* Artifact Preview Modal */}
-      {previewArtifact && (
+                  {activeMounts.length === 0 ? (
+                    <div
+                      className="rounded-xl border border-dashed px-3.5 py-5 text-center text-[12px] leading-relaxed"
+                      style={{
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      尚未挂载本地目录。添加后可按「只读 / 禁删 / 可删」精细控制访问权限。
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {activeMounts.map((m) => (
+                        <div
+                          key={m.id}
+                          className="rounded-xl border p-3"
+                          style={{
+                            backgroundColor: "var(--bg-elevated)",
+                            borderColor: "var(--border-subtle)",
+                          }}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <Folder
+                                className="size-4 shrink-0"
+                                style={{ color: "var(--accent)" }}
+                              />
+                              <span
+                                className="truncate text-[13px] font-medium"
+                                style={{ color: "var(--text-primary)" }}
+                              >
+                                {m.name}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              <button
+                                type="button"
+                                onClick={() => void revealPath(m.hostPath)}
+                                className="navis-row-hover rounded p-1"
+                                style={{ color: "var(--text-muted)" }}
+                                title="在文件夹中显示"
+                                aria-label={`在文件夹中显示 ${m.name}`}
+                              >
+                                <FolderOpen className="size-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void updateFolderMountMode(m.id, "off")
+                                }
+                                className="rounded p-1 transition-colors hover:bg-red-500/10"
+                                style={{ color: "var(--text-muted)" }}
+                                title="移除挂载"
+                                aria-label={`移除挂载 ${m.name}`}
+                              >
+                                <Trash2 className="size-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div
+                            className="mt-1 truncate font-mono text-[11px]"
+                            style={{ color: "var(--text-muted)" }}
+                            title={m.hostPath}
+                          >
+                            {m.hostPath}
+                          </div>
+
+                          <div
+                            className="mt-2.5 grid grid-cols-3 gap-1 rounded-lg p-0.5"
+                            style={{ backgroundColor: "var(--bg-canvas)" }}
+                          >
+                            {MOUNT_MODE_OPTIONS.map((opt) => {
+                              const active = m.mode === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  title={opt.description}
+                                  onClick={() =>
+                                    void updateFolderMountMode(
+                                      m.id,
+                                      opt.id as MountMode,
+                                    )
+                                  }
+                                  className="rounded-md py-1 text-[11px] font-medium transition-colors"
+                                  style={
+                                    active
+                                      ? {
+                                          backgroundColor:
+                                            opt.id === "rwd"
+                                              ? "var(--danger-soft)"
+                                              : "var(--accent-soft)",
+                                          color:
+                                            opt.id === "rwd"
+                                              ? "var(--danger)"
+                                              : "var(--accent)",
+                                        }
+                                      : { color: "var(--text-muted)" }
+                                  }
+                                >
+                                  {opt.shortLabel}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Uploaded Files */}
+                <section>
+                  <div className="mb-2 flex items-center justify-between">
+                    <span
+                      className="text-[11.5px] font-medium"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      已上传文件（uploads/）
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void uploadFiles()}
+                      className="navis-row-hover flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      <Upload className="size-3.5" />
+                      <span>上传文件</span>
+                    </button>
+                  </div>
+
+                  {uploads.length === 0 ? (
+                    <div
+                      className="rounded-xl border border-dashed px-3.5 py-4 text-center text-[12px]"
+                      style={{
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      可直接将文件拖入对话窗口，或点击上方上传。
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {uploads.map((file) => (
+                        <div
+                          key={file.id}
+                          className="flex items-center gap-2.5 rounded-xl border px-3 py-2"
+                          style={{
+                            backgroundColor: "var(--bg-elevated)",
+                            borderColor: "var(--border-subtle)",
+                          }}
+                        >
+                          <Paperclip
+                            className="size-3.5 shrink-0"
+                            style={{ color: "var(--text-muted)" }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div
+                              className="truncate text-[12.5px] font-medium"
+                              style={{ color: "var(--text-primary)" }}
+                              title={file.relativePath}
+                            >
+                              {file.name}
+                            </div>
+                            <div
+                              className="text-[11px]"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              {formatBytes(file.sizeBytes)}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+            ) : (
+              /* Outputs Tab: List or Inline Preview */
+              <div className="pt-2">
+                {previewArtifact && !previewModalOpen ? (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={closePreview}
+                        className="navis-row-hover flex items-center gap-1 rounded-md px-2 py-1 text-[12px]"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        <ArrowLeft className="size-3.5" />
+                        <span>返回列表</span>
+                      </button>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewModalOpen(true)}
+                          className="navis-row-hover rounded-md p-1.5"
+                          style={{ color: "var(--text-secondary)" }}
+                          title="大视窗预览"
+                          aria-label="大视窗预览"
+                        >
+                          <Maximize2 className="size-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void revealOutputArtifact(
+                              previewArtifact.relativePath,
+                            )
+                          }
+                          className="navis-row-hover rounded-md p-1.5"
+                          style={{ color: "var(--text-secondary)" }}
+                          title="在文件夹中显示"
+                          aria-label="在文件夹中显示"
+                        >
+                          <FolderOpen className="size-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void exportArtifact(previewArtifact.relativePath)
+                          }
+                          className="navis-accent-btn flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium"
+                        >
+                          <Download className="size-3" />
+                          <span>导出</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      className="rounded-xl border p-3"
+                      style={{
+                        backgroundColor: "var(--bg-elevated)",
+                        borderColor: "var(--border-subtle)",
+                      }}
+                    >
+                      <div
+                        className="truncate text-[13px] font-semibold"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {previewArtifact.name}
+                      </div>
+                      <div
+                        className="mt-0.5 text-[11px]"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {formatBytes(previewArtifact.sizeBytes)}
+                        {previewArtifact.truncated ? " · 已截断预览" : ""}
+                      </div>
+
+                      <div
+                        className="mt-3 max-h-[58vh] overflow-auto border-t pt-3"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                      >
+                        {previewArtifact.mimeType.startsWith("image/") &&
+                        previewArtifact.encoding === "base64" ? (
+                          <img
+                            src={`data:${previewArtifact.mimeType};base64,${previewArtifact.content}`}
+                            alt={previewArtifact.name}
+                            className="mx-auto max-h-[52vh] rounded-lg"
+                          />
+                        ) : previewArtifact.encoding === "utf8" ? (
+                          isMarkdownArtifact(
+                            previewArtifact.name,
+                            previewArtifact.mimeType,
+                          ) ? (
+                            <MarkdownView content={previewArtifact.content} />
+                          ) : (
+                            <pre
+                              className="overflow-x-auto rounded-lg p-2.5 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap select-text"
+                              style={{
+                                backgroundColor: "var(--bg-code)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              {previewArtifact.content}
+                            </pre>
+                          )
+                        ) : (
+                          <div
+                            className="py-8 text-center text-[12px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            二进制文件暂不支持直接预览，请导出或在文件夹中打开。
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ) : outputs.length === 0 ? (
+                  <div
+                    className="rounded-xl border border-dashed px-4 py-8 text-center text-[12px] leading-relaxed"
+                    style={{
+                      borderColor: "var(--border-default)",
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    任务生成的报告、表格、图片或代码产物（outputs/）将自动显示在这里，支持实时预览与一键导出。
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {outputs.map((art) => {
+                      const isMd = isMarkdownArtifact(art.name, art.mimeType);
+                      return (
+                        <div
+                          key={art.relativePath}
+                          onClick={() =>
+                            void openArtifactPreview(art.relativePath, false)
+                          }
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              void openArtifactPreview(art.relativePath, false);
+                            }
+                          }}
+                          className="navis-elevated-hover group flex cursor-pointer items-center gap-2.5 rounded-xl border p-2.5"
+                          style={{
+                            backgroundColor: "var(--bg-elevated)",
+                            borderColor: "var(--border-subtle)",
+                          }}
+                        >
+                          <div
+                            className="flex size-8 shrink-0 items-center justify-center rounded-lg"
+                            style={{
+                              backgroundColor: "var(--accent-soft)",
+                              color: "var(--accent)",
+                            }}
+                          >
+                            {art.isPreviewableImage ? (
+                              <Image className="size-4" />
+                            ) : isMd ? (
+                              <FileText className="size-4" />
+                            ) : (
+                              <FileCode2 className="size-4" />
+                            )}
+                          </div>
+
+                          <div className="min-w-0 flex-1">
+                            <div
+                              className="truncate text-[13px] font-medium"
+                              style={{ color: "var(--text-primary)" }}
+                              title={art.relativePath}
+                            >
+                              {art.name}
+                            </div>
+                            <div
+                              className="mt-0.5 text-[11px]"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              {formatBytes(art.sizeBytes)} ·{" "}
+                              {formatShortTime(art.modifiedAt)}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-0.5 opacity-80 group-hover:opacity-100">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void revealOutputArtifact(art.relativePath);
+                              }}
+                              className="navis-row-hover rounded p-1.5"
+                              style={{ color: "var(--text-muted)" }}
+                              title="在文件夹中显示"
+                              aria-label={`在文件夹中显示 ${art.name}`}
+                            >
+                              <ExternalLink className="size-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void exportArtifact(art.relativePath);
+                              }}
+                              className="navis-row-hover rounded p-1.5"
+                              style={{ color: "var(--text-muted)" }}
+                              title="导出到本地"
+                              aria-label={`导出 ${art.name}`}
+                            >
+                              <Download className="size-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* Large Artifact Preview Modal */}
+      {previewArtifact && previewModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-xs"
-          onClick={closePreview}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-[2px]"
+          onClick={() => setPreviewModalOpen(false)}
         >
           <div
-            className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border shadow-2xl"
+            className="flex max-h-[84vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border"
             style={{
-              backgroundColor: "var(--bg-surface)",
-              borderColor: "var(--border-strong)",
+              backgroundColor: "var(--bg-elevated)",
+              borderColor: "var(--border-default)",
+              boxShadow: "var(--shadow-modal)",
             }}
             onClick={(e) => e.stopPropagation()}
           >
             <div
-              className="flex items-center justify-between border-b px-4 py-3"
+              className="flex items-center justify-between border-b px-5 py-3.5"
               style={{ borderColor: "var(--border-subtle)" }}
             >
-              <div>
-                <h4 className="text-sm font-semibold">{previewArtifact.name}</h4>
-                <div className="text-[11px]" style={{ color: "var(--fg-muted)" }}>
-                  {previewArtifact.mimeType} · {formatBytes(previewArtifact.sizeBytes)}
-                  {previewArtifact.truncated && " · Preview truncated"}
+              <div className="min-w-0">
+                <h4
+                  className="truncate text-[14px] font-semibold"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {previewArtifact.name}
+                </h4>
+                <div
+                  className="mt-0.5 text-[11.5px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {previewArtifact.mimeType} ·{" "}
+                  {formatBytes(previewArtifact.sizeBytes)}
+                  {previewArtifact.truncated ? " · 内容已截断" : ""}
                 </div>
               </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void exportArtifact(previewArtifact.relativePath)}
-                  className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white"
-                  style={{ backgroundColor: "var(--accent)" }}
+                  onClick={() =>
+                    void revealOutputArtifact(previewArtifact.relativePath)
+                  }
+                  className="navis-row-hover flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px]"
+                  style={{
+                    borderColor: "var(--border-default)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <FolderOpen className="size-3.5" />
+                  <span>在文件夹中显示</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void exportArtifact(previewArtifact.relativePath)
+                  }
+                  className="navis-accent-btn flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium"
                 >
                   <Download className="size-3.5" />
-                  Export
+                  <span>导出</span>
                 </button>
                 <button
                   type="button"
                   onClick={closePreview}
-                  className="rounded-lg p-1.5 hover:bg-black/10 dark:hover:bg-white/10"
-                  aria-label="Close preview"
+                  className="navis-row-hover rounded-lg p-1.5"
+                  style={{ color: "var(--text-muted)" }}
+                  aria-label="关闭预览"
                 >
                   <X className="size-4" />
                 </button>
               </div>
             </div>
-            <div className="min-h-0 flex-1 overflow-auto p-4">
+
+            <div className="min-h-0 flex-1 overflow-auto p-6">
               {previewArtifact.mimeType.startsWith("image/") &&
               previewArtifact.encoding === "base64" ? (
                 <img
                   src={`data:${previewArtifact.mimeType};base64,${previewArtifact.content}`}
                   alt={previewArtifact.name}
-                  className="mx-auto max-h-[65vh] rounded-lg"
+                  className="mx-auto max-h-[68vh] rounded-xl"
                 />
               ) : previewArtifact.encoding === "utf8" ? (
-                <pre
-                  className="overflow-x-auto rounded-lg p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap select-text"
-                  style={{ backgroundColor: "var(--bg-canvas)" }}
-                >
-                  {previewArtifact.content}
-                </pre>
+                isMarkdownArtifact(
+                  previewArtifact.name,
+                  previewArtifact.mimeType,
+                ) ? (
+                  <MarkdownView content={previewArtifact.content} />
+                ) : (
+                  <pre
+                    className="overflow-x-auto rounded-xl p-4 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap select-text"
+                    style={{
+                      backgroundColor: "var(--bg-code)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {previewArtifact.content}
+                  </pre>
+                )
               ) : (
-                <div className="py-10 text-center text-xs" style={{ color: "var(--fg-muted)" }}>
-                  Binary file ({previewArtifact.mimeType}). Click Export to open on host.
+                <div
+                  className="py-12 text-center text-[13px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  二进制文件（{previewArtifact.mimeType}），请点击「导出」后使用本地程序打开。
                 </div>
               )}
             </div>
