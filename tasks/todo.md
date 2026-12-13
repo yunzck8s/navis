@@ -1,6 +1,8 @@
 # Navis 任务索引
 
 ## 进行中
+- Navis Cowork AI 引擎全栈落地（Electron + Rust + Go + Micro-VM，AI-First）
+  - 计划详情：[2026-12-13-navis-cowork-ai.md](plan/2026-12-13-navis-cowork-ai.md)
 - Navis 项目架构蓝图落地与 Phase 0–2 MVP 推进
   - 计划详情：[2026-12-12-navis-mvp-roadmap.md](plan/2026-12-12-navis-mvp-roadmap.md)
 
