@@ -1,0 +1,754 @@
+package gateway
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+type usageMetrics struct {
+	Model           string
+	InputTokens     int64
+	OutputTokens    int64
+	CacheReadTokens int64
+}
+
+// --- Anthropic -> OpenAI Chat Completions Translation ---
+
+type anthropicRequest struct {
+	Model         string             `json:"model"`
+	System        json.RawMessage    `json:"system,omitempty"`
+	Messages      []anthropicMessage `json:"messages"`
+	Tools         []anthropicTool    `json:"tools,omitempty"`
+	MaxTokens     int                `json:"max_tokens,omitempty"`
+	Temperature   *float64           `json:"temperature,omitempty"`
+	TopP          *float64           `json:"top_p,omitempty"`
+	StopSequences []string           `json:"stop_sequences,omitempty"`
+	Stream        bool               `json:"stream,omitempty"`
+}
+
+type anthropicMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+type anthropicBlock struct {
+	Type      string          `json:"type"`
+	Text      string          `json:"text,omitempty"`
+	ID        string          `json:"id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	ToolUseID string          `json:"tool_use_id,omitempty"`
+	Content   json.RawMessage `json:"content,omitempty"`
+}
+
+type anthropicTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+}
+
+type openAIChatRequest struct {
+	Model         string            `json:"model"`
+	Messages      []openAIMessage   `json:"messages"`
+	Tools         []openAITool      `json:"tools,omitempty"`
+	MaxTokens     int               `json:"max_tokens,omitempty"`
+	Temperature   *float64          `json:"temperature,omitempty"`
+	TopP          *float64          `json:"top_p,omitempty"`
+	Stop          []string          `json:"stop,omitempty"`
+	Stream        bool              `json:"stream,omitempty"`
+	StreamOptions map[string]any    `json:"stream_options,omitempty"`
+}
+
+type openAIMessage struct {
+	Role       string           `json:"role"`
+	Content    any              `json:"content,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+}
+
+type openAIToolCall struct {
+	Index    *int               `json:"index,omitempty"`
+	ID       string             `json:"id,omitempty"`
+	Type     string             `json:"type,omitempty"`
+	Function openAIToolFunction `json:"function"`
+}
+
+type openAIToolFunction struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
+type openAITool struct {
+	Type     string            `json:"type"`
+	Function openAIToolDefSpec `json:"function"`
+}
+
+type openAIToolDefSpec struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+type openAIChatResponse struct {
+	ID      string `json:"id"`
+	Model   string `json:"model"`
+	Choices []struct {
+		Index        int           `json:"index"`
+		Message      openAIMessage `json:"message"`
+		FinishReason string        `json:"finish_reason"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens     int64 `json:"prompt_tokens"`
+		CompletionTokens int64 `json:"completion_tokens"`
+		TotalTokens      int64 `json:"total_tokens"`
+	} `json:"usage"`
+}
+
+func translateAnthropicToOpenAIChatReq(raw []byte, overrideModel string) ([]byte, bool, string, error) {
+	var in anthropicRequest
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, false, "", fmt.Errorf("decode anthropic request: %w", err)
+	}
+	model := in.Model
+	if overrideModel != "" {
+		model = overrideModel
+	}
+
+	var msgs []openAIMessage
+	if sys := extractAnthropicText(in.System); sys != "" {
+		msgs = append(msgs, openAIMessage{Role: "system", Content: sys})
+	}
+
+	for _, m := range in.Messages {
+		var textStr string
+		if json.Unmarshal(m.Content, &textStr) == nil {
+			msgs = append(msgs, openAIMessage{Role: m.Role, Content: textStr})
+			continue
+		}
+		var blocks []anthropicBlock
+		if json.Unmarshal(m.Content, &blocks) != nil {
+			msgs = append(msgs, openAIMessage{Role: m.Role, Content: string(m.Content)})
+			continue
+		}
+
+		var textParts []string
+		var toolCalls []openAIToolCall
+		var toolResults []openAIMessage
+
+		for _, b := range blocks {
+			switch b.Type {
+			case "text":
+				textParts = append(textParts, b.Text)
+			case "tool_use":
+				args := "{}"
+				if len(b.Input) > 0 {
+					args = string(b.Input)
+				}
+				toolCalls = append(toolCalls, openAIToolCall{
+					ID:   b.ID,
+					Type: "function",
+					Function: openAIToolFunction{
+						Name:      b.Name,
+						Arguments: args,
+					},
+				})
+			case "tool_result":
+				toolResults = append(toolResults, openAIMessage{
+					Role:       "tool",
+					ToolCallID: b.ToolUseID,
+					Content:    extractAnthropicText(b.Content),
+				})
+			}
+		}
+
+		if len(textParts) > 0 || len(toolCalls) > 0 {
+			om := openAIMessage{Role: m.Role}
+			if len(textParts) > 0 {
+				om.Content = strings.Join(textParts, "\n")
+			}
+			if len(toolCalls) > 0 {
+				om.ToolCalls = toolCalls
+			}
+			msgs = append(msgs, om)
+		}
+		msgs = append(msgs, toolResults...)
+	}
+
+	out := openAIChatRequest{
+		Model:       model,
+		Messages:    msgs,
+		MaxTokens:   in.MaxTokens,
+		Temperature: in.Temperature,
+		TopP:        in.TopP,
+		Stop:        in.StopSequences,
+		Stream:      in.Stream,
+	}
+	if in.Stream {
+		out.StreamOptions = map[string]any{"include_usage": true}
+	}
+	for _, t := range in.Tools {
+		out.Tools = append(out.Tools, openAITool{
+			Type: "function",
+			Function: openAIToolDefSpec{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  t.InputSchema,
+			},
+		})
+	}
+
+	b, err := json.Marshal(out)
+	return b, in.Stream, model, err
+}
+
+func translateOpenAIChatToAnthropicResp(raw []byte, fallbackModel string) ([]byte, usageMetrics, error) {
+	var in openAIChatResponse
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, usageMetrics{}, fmt.Errorf("decode openai response: %w", err)
+	}
+	model := in.Model
+	if model == "" {
+		model = fallbackModel
+	}
+	id := in.ID
+	if id == "" {
+		id = "msg_navis_shim"
+	}
+
+	blocks := make([]map[string]any, 0, 2)
+	stopReason := "end_turn"
+	if len(in.Choices) > 0 {
+		ch := in.Choices[0]
+		if text, ok := ch.Message.Content.(string); ok && text != "" {
+			blocks = append(blocks, map[string]any{"type": "text", "text": text})
+		}
+		for _, tc := range ch.Message.ToolCalls {
+			var inp json.RawMessage
+			if json.Valid([]byte(tc.Function.Arguments)) && strings.TrimSpace(tc.Function.Arguments) != "" {
+				inp = json.RawMessage(tc.Function.Arguments)
+			} else {
+				inp = json.RawMessage("{}")
+			}
+			blocks = append(blocks, map[string]any{
+				"type":  "tool_use",
+				"id":    tc.ID,
+				"name":  tc.Function.Name,
+				"input": inp,
+			})
+		}
+		stopReason = mapOpenAIFinishReason(ch.FinishReason)
+	}
+
+	resp := map[string]any{
+		"id":          id,
+		"type":        "message",
+		"role":        "assistant",
+		"model":       model,
+		"content":     blocks,
+		"stop_reason": stopReason,
+		"usage": map[string]int64{
+			"input_tokens":  in.Usage.PromptTokens,
+			"output_tokens": in.Usage.CompletionTokens,
+		},
+	}
+	usage := usageMetrics{
+		Model:        model,
+		InputTokens:  in.Usage.PromptTokens,
+		OutputTokens: in.Usage.CompletionTokens,
+	}
+	b, err := json.Marshal(resp)
+	return b, usage, err
+}
+
+// streamOpenAIChatAsAnthropicSSE converts an OpenAI SSE stream into Anthropic Messages SSE events.
+func streamOpenAIChatAsAnthropicSSE(w http.ResponseWriter, body io.Reader, fallbackModel string) usageMetrics {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	send := func(event string, data any) {
+		b, _ := json.Marshal(data)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	usage := usageMetrics{Model: fallbackModel}
+	started := false
+	textBlockOpen := false
+	textBlockIndex := 0
+	nextBlockIndex := 0
+	stopReason := "end_turn"
+
+	type openToolState struct {
+		blockIndex int
+		id         string
+		name       string
+	}
+	toolBlocks := map[int]*openToolState{}
+
+	ensureStart := func(id, model string) {
+		if started {
+			return
+		}
+		started = true
+		if id == "" {
+			id = "msg_navis_stream"
+		}
+		if model != "" {
+			usage.Model = model
+		}
+		send("message_start", map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"id":          id,
+				"type":        "message",
+				"role":        "assistant",
+				"model":       usage.Model,
+				"content":     []any{},
+				"stop_reason": nil,
+				"usage": map[string]int64{
+					"input_tokens":  0,
+					"output_tokens": 0,
+				},
+			},
+		})
+	}
+
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			ID      string `json:"id"`
+			Model   string `json:"model"`
+			Choices []struct {
+				Delta struct {
+					Content   string           `json:"content"`
+					ToolCalls []openAIToolCall `json:"tool_calls"`
+				} `json:"delta"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens     int64 `json:"prompt_tokens"`
+				CompletionTokens int64 `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal([]byte(data), &chunk) != nil {
+			continue
+		}
+		ensureStart(chunk.ID, chunk.Model)
+		if chunk.Usage != nil {
+			usage.InputTokens = chunk.Usage.PromptTokens
+			usage.OutputTokens = chunk.Usage.CompletionTokens
+		}
+		for _, ch := range chunk.Choices {
+			if ch.Delta.Content != "" {
+				if !textBlockOpen {
+					textBlockOpen = true
+					textBlockIndex = nextBlockIndex
+					nextBlockIndex++
+					send("content_block_start", map[string]any{
+						"type":          "content_block_start",
+						"index":         textBlockIndex,
+						"content_block": map[string]any{"type": "text", "text": ""},
+					})
+				}
+				send("content_block_delta", map[string]any{
+					"type":  "content_block_delta",
+					"index": textBlockIndex,
+					"delta": map[string]any{"type": "text_delta", "text": ch.Delta.Content},
+				})
+			}
+			for i, tc := range ch.Delta.ToolCalls {
+				idx := i
+				if tc.Index != nil {
+					idx = *tc.Index
+				}
+				st, exists := toolBlocks[idx]
+				if !exists {
+					if textBlockOpen {
+						send("content_block_stop", map[string]any{"type": "content_block_stop", "index": textBlockIndex})
+						textBlockOpen = false
+					}
+					st = &openToolState{
+						blockIndex: nextBlockIndex,
+						id:         tc.ID,
+						name:       tc.Function.Name,
+					}
+					if st.id == "" {
+						st.id = fmt.Sprintf("toolu_navis_%d", idx)
+					}
+					nextBlockIndex++
+					toolBlocks[idx] = st
+					send("content_block_start", map[string]any{
+						"type":  "content_block_start",
+						"index": st.blockIndex,
+						"content_block": map[string]any{
+							"type":  "tool_use",
+							"id":    st.id,
+							"name":  st.name,
+							"input": map[string]any{},
+						},
+					})
+				}
+				if tc.Function.Arguments != "" {
+					send("content_block_delta", map[string]any{
+						"type":  "content_block_delta",
+						"index": st.blockIndex,
+						"delta": map[string]any{
+							"type":         "input_json_delta",
+							"partial_json": tc.Function.Arguments,
+						},
+					})
+				}
+			}
+			if ch.FinishReason != "" {
+				stopReason = mapOpenAIFinishReason(ch.FinishReason)
+			}
+		}
+	}
+
+	ensureStart("msg_navis_stream", fallbackModel)
+	if textBlockOpen {
+		send("content_block_stop", map[string]any{"type": "content_block_stop", "index": textBlockIndex})
+	}
+	for _, st := range toolBlocks {
+		send("content_block_stop", map[string]any{"type": "content_block_stop", "index": st.blockIndex})
+	}
+	send("message_delta", map[string]any{
+		"type":  "message_delta",
+		"delta": map[string]any{"stop_reason": stopReason},
+		"usage": map[string]int64{
+			"input_tokens":  usage.InputTokens,
+			"output_tokens": usage.OutputTokens,
+		},
+	})
+	send("message_stop", map[string]any{"type": "message_stop"})
+	return usage
+}
+
+// --- OpenAI Chat Completions -> Anthropic Messages Reverse Translation ---
+
+func translateOpenAIChatToAnthropicReq(raw []byte, overrideModel string) ([]byte, bool, string, error) {
+	var in openAIChatRequest
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, false, "", fmt.Errorf("decode openai chat request: %w", err)
+	}
+	model := in.Model
+	if overrideModel != "" {
+		model = overrideModel
+	}
+	maxTokens := in.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 4096
+	}
+
+	var sysParts []string
+	var outMsgs []anthropicMessage
+	for _, m := range in.Messages {
+		switch m.Role {
+		case "system":
+			if s, ok := m.Content.(string); ok {
+				sysParts = append(sysParts, s)
+			}
+		case "tool":
+			contentStr, _ := m.Content.(string)
+			blocks := []map[string]any{{
+				"type":        "tool_result",
+				"tool_use_id": m.ToolCallID,
+				"content":     contentStr,
+			}}
+			b, _ := json.Marshal(blocks)
+			outMsgs = append(outMsgs, anthropicMessage{Role: "user", Content: b})
+		default:
+			var blocks []map[string]any
+			if s, ok := m.Content.(string); ok && s != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": s})
+			}
+			for _, tc := range m.ToolCalls {
+				inp := json.RawMessage("{}")
+				if json.Valid([]byte(tc.Function.Arguments)) && strings.TrimSpace(tc.Function.Arguments) != "" {
+					inp = json.RawMessage(tc.Function.Arguments)
+				}
+				blocks = append(blocks, map[string]any{
+					"type":  "tool_use",
+					"id":    tc.ID,
+					"name":  tc.Function.Name,
+					"input": inp,
+				})
+			}
+			b, _ := json.Marshal(blocks)
+			outMsgs = append(outMsgs, anthropicMessage{Role: m.Role, Content: b})
+		}
+	}
+
+	req := map[string]any{
+		"model":      model,
+		"max_tokens": maxTokens,
+		"messages":   outMsgs,
+		"stream":     in.Stream,
+	}
+	if len(sysParts) > 0 {
+		req["system"] = strings.Join(sysParts, "\n")
+	}
+	if in.Temperature != nil {
+		req["temperature"] = *in.Temperature
+	}
+	if in.TopP != nil {
+		req["top_p"] = *in.TopP
+	}
+	if len(in.Stop) > 0 {
+		req["stop_sequences"] = in.Stop
+	}
+	if len(in.Tools) > 0 {
+		tools := make([]anthropicTool, 0, len(in.Tools))
+		for _, t := range in.Tools {
+			tools = append(tools, anthropicTool{
+				Name:        t.Function.Name,
+				Description: t.Function.Description,
+				InputSchema: t.Function.Parameters,
+			})
+		}
+		req["tools"] = tools
+	}
+	b, err := json.Marshal(req)
+	return b, in.Stream, model, err
+}
+
+func translateAnthropicToOpenAIChatResp(raw []byte, fallbackModel string) ([]byte, usageMetrics, error) {
+	var in struct {
+		ID         string           `json:"id"`
+		Model      string           `json:"model"`
+		Content    []anthropicBlock `json:"content"`
+		StopReason string           `json:"stop_reason"`
+		Usage      struct {
+			InputTokens     int64 `json:"input_tokens"`
+			OutputTokens    int64 `json:"output_tokens"`
+			CacheReadTokens int64 `json:"cache_read_input_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, usageMetrics{}, fmt.Errorf("decode anthropic response: %w", err)
+	}
+	model := in.Model
+	if model == "" {
+		model = fallbackModel
+	}
+	var texts []string
+	var toolCalls []openAIToolCall
+	for _, blk := range in.Content {
+		switch blk.Type {
+		case "text":
+			texts = append(texts, blk.Text)
+		case "tool_use":
+			toolCalls = append(toolCalls, openAIToolCall{
+				ID:   blk.ID,
+				Type: "function",
+				Function: openAIToolFunction{
+					Name:      blk.Name,
+					Arguments: string(blk.Input),
+				},
+			})
+		}
+	}
+	finish := "stop"
+	switch in.StopReason {
+	case "tool_use":
+		finish = "tool_calls"
+	case "max_tokens":
+		finish = "length"
+	}
+	msg := openAIMessage{Role: "assistant", Content: strings.Join(texts, "\n"), ToolCalls: toolCalls}
+	resp := map[string]any{
+		"id":     in.ID,
+		"object": "chat.completion",
+		"model":  model,
+		"choices": []map[string]any{{
+			"index":         0,
+			"message":       msg,
+			"finish_reason": finish,
+		}},
+		"usage": map[string]int64{
+			"prompt_tokens":     in.Usage.InputTokens,
+			"completion_tokens": in.Usage.OutputTokens,
+			"total_tokens":      in.Usage.InputTokens + in.Usage.OutputTokens,
+		},
+	}
+	usage := usageMetrics{
+		Model:           model,
+		InputTokens:     in.Usage.InputTokens,
+		OutputTokens:    in.Usage.OutputTokens,
+		CacheReadTokens: in.Usage.CacheReadTokens,
+	}
+	b, err := json.Marshal(resp)
+	return b, usage, err
+}
+
+// --- Helpers ---
+
+func extractAnthropicText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		texts := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p.Text != "" {
+				texts = append(texts, p.Text)
+			}
+		}
+		return strings.Join(texts, "\n")
+	}
+	return string(raw)
+}
+
+func mapOpenAIFinishReason(reason string) string {
+	switch reason {
+	case "tool_calls", "function_call":
+		return "tool_use"
+	case "length":
+		return "max_tokens"
+	default:
+		return "end_turn"
+	}
+}
+
+func extractUsageFromJSON(raw []byte, fallbackModel string) usageMetrics {
+	u := usageMetrics{Model: fallbackModel}
+	var m struct {
+		Model string `json:"model"`
+		Usage struct {
+			InputTokens      int64 `json:"input_tokens"`
+			OutputTokens     int64 `json:"output_tokens"`
+			CacheReadTokens  int64 `json:"cache_read_input_tokens"`
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+		} `json:"usage"`
+		Response *struct {
+			Model string `json:"model"`
+			Usage struct {
+				InputTokens  int64 `json:"input_tokens"`
+				OutputTokens int64 `json:"output_tokens"`
+			} `json:"usage"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(raw, &m) != nil {
+		return u
+	}
+	if m.Model != "" {
+		u.Model = m.Model
+	}
+	u.InputTokens = m.Usage.InputTokens
+	if u.InputTokens == 0 {
+		u.InputTokens = m.Usage.PromptTokens
+	}
+	u.OutputTokens = m.Usage.OutputTokens
+	if u.OutputTokens == 0 {
+		u.OutputTokens = m.Usage.CompletionTokens
+	}
+	u.CacheReadTokens = m.Usage.CacheReadTokens
+	if m.Response != nil {
+		if m.Response.Model != "" {
+			u.Model = m.Response.Model
+		}
+		if m.Response.Usage.InputTokens > 0 {
+			u.InputTokens = m.Response.Usage.InputTokens
+		}
+		if m.Response.Usage.OutputTokens > 0 {
+			u.OutputTokens = m.Response.Usage.OutputTokens
+		}
+	}
+	return u
+}
+
+func extractUsageFromSSELine(data string, u *usageMetrics) {
+	var ev struct {
+		Type    string `json:"type"`
+		Model   string `json:"model"`
+		Message *struct {
+			Model string `json:"model"`
+			Usage struct {
+				InputTokens     int64 `json:"input_tokens"`
+				OutputTokens    int64 `json:"output_tokens"`
+				CacheReadTokens int64 `json:"cache_read_input_tokens"`
+			} `json:"usage"`
+		} `json:"message"`
+		Response *struct {
+			Model string `json:"model"`
+			Usage struct {
+				InputTokens  int64 `json:"input_tokens"`
+				OutputTokens int64 `json:"output_tokens"`
+			} `json:"usage"`
+		} `json:"response"`
+		Usage *struct {
+			InputTokens      int64 `json:"input_tokens"`
+			OutputTokens     int64 `json:"output_tokens"`
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal([]byte(data), &ev) != nil {
+		return
+	}
+	if ev.Model != "" {
+		u.Model = ev.Model
+	}
+	if ev.Message != nil {
+		if ev.Message.Model != "" {
+			u.Model = ev.Message.Model
+		}
+		if ev.Message.Usage.InputTokens > 0 {
+			u.InputTokens = ev.Message.Usage.InputTokens
+		}
+		if ev.Message.Usage.OutputTokens > 0 {
+			u.OutputTokens = ev.Message.Usage.OutputTokens
+		}
+		if ev.Message.Usage.CacheReadTokens > 0 {
+			u.CacheReadTokens = ev.Message.Usage.CacheReadTokens
+		}
+	}
+	if ev.Response != nil {
+		if ev.Response.Model != "" {
+			u.Model = ev.Response.Model
+		}
+		if ev.Response.Usage.InputTokens > 0 {
+			u.InputTokens = ev.Response.Usage.InputTokens
+		}
+		if ev.Response.Usage.OutputTokens > 0 {
+			u.OutputTokens = ev.Response.Usage.OutputTokens
+		}
+	}
+	if ev.Usage != nil {
+		if ev.Usage.InputTokens > 0 {
+			u.InputTokens = ev.Usage.InputTokens
+		} else if ev.Usage.PromptTokens > 0 {
+			u.InputTokens = ev.Usage.PromptTokens
+		}
+		if ev.Usage.OutputTokens > 0 {
+			u.OutputTokens = ev.Usage.OutputTokens
+		} else if ev.Usage.CompletionTokens > 0 {
+			u.OutputTokens = ev.Usage.CompletionTokens
+		}
+	}
+}

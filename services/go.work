@@ -1,0 +1,9 @@
+go 1.26.0
+
+use (
+	./pkg/vmproto
+	./ops-daemon
+	./cowork-svc
+	./guestd
+	./fsguard
+)
