@@ -189,6 +189,9 @@ if (!gotSingleInstanceLock) {
 
     vmClient = new VmClient({
       stateFilePath: path.join(dataDir, "vm-state.json"),
+      onEvent: (method, params) => {
+        coworkManager?.handleVmEvent(method, params);
+      },
     });
 
     opsDaemon = new OpsDaemonClient(dataDir, {

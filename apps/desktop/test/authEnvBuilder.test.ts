@@ -6,7 +6,11 @@ import {
   buildSessionHarnessEnv,
   getDefaultModelProfiles,
 } from "../src/main/authEnvBuilder.js";
-import { unwrapWindowsCmdShim } from "../src/workers/cliBinaryResolver.js";
+import {
+  resolveNodeBinary,
+  unwrapWindowsCmdShim,
+} from "../src/workers/cliBinaryResolver.js";
+import { buildChildSpawnEnv } from "../src/workers/cliSpawnHostWorker.js";
 
 const tmpDirs: string[] = [];
 
@@ -49,14 +53,32 @@ describe("Three-Track authEnvBuilder & CLI shim resolver", () => {
     );
     expect(vmRes.env.ANTHROPIC_API_KEY).toBe("lease-256bit-ephemeral-token");
 
-    // Without ops-daemon lease: must NOT inject any raw key
+    // Without ops-daemon lease: must NOT inject any raw key and MUST unset ambient keys
     const noLeaseRes = buildSessionHarnessEnv({
       profile: deepseek,
       executionMode: "vm",
     });
     expect(noLeaseRes.usesProxyLease).toBe(false);
     expect(noLeaseRes.env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(noLeaseRes.unsetKeys).toContain("ANTHROPIC_API_KEY");
+    expect(noLeaseRes.unsetKeys).toContain("OPENAI_API_KEY");
     expect(noLeaseRes.warnings.length).toBeGreaterThan(0);
+
+    // Child spawn env strips ambient host credentials (case-insensitively on win32)
+    const spawnedEnv = buildChildSpawnEnv(
+      {
+        PATH: "C:\\Windows\\System32",
+        Anthropic_Api_Key: "sk-host-ambient-leak",
+        OPENAI_API_KEY: "sk-openai-host-leak",
+      },
+      noLeaseRes.env,
+      noLeaseRes.unsetKeys,
+      "win32",
+    );
+    expect(spawnedEnv.Anthropic_Api_Key).toBeUndefined();
+    expect(spawnedEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(spawnedEnv.OPENAI_API_KEY).toBeUndefined();
+    expect(spawnedEnv.PATH).toBe("C:\\Windows\\System32");
   });
 
   it("Track 3 (external-gateway) blocks raw virtual keys in VM without lease, allows direct in local mode", () => {
@@ -104,5 +126,36 @@ describe("Three-Track authEnvBuilder & CLI shim resolver", () => {
     expect(resolved).not.toBeNull();
     expect(resolved?.command).toBe(exeTarget);
     expect(resolved?.prefixArgs).toEqual([]);
+
+    // Pattern 2 (.js shim) resolves node.exe (never Electron's process.execPath when isElectron=true)
+    const jsTarget = path.join(dir, "node_modules", "@openai", "codex", "bin", "codex.js");
+    fs.mkdirSync(path.dirname(jsTarget), { recursive: true });
+    fs.writeFileSync(jsTarget, "// cli");
+    const jsCmdPath = path.join(dir, "codex.cmd");
+    fs.writeFileSync(
+      jsCmdPath,
+      `@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n`,
+    );
+
+    const fakeNodeDir = path.join(dir, "node-bin");
+    fs.mkdirSync(fakeNodeDir, { recursive: true });
+    const fakeNodeExe = path.join(fakeNodeDir, "node.exe");
+    fs.writeFileSync(fakeNodeExe, "stub");
+
+    const resolvedJs = unwrapWindowsCmdShim(jsCmdPath, {
+      isElectron: true,
+      pathEnv: fakeNodeDir,
+    });
+    expect(resolvedJs?.command).toBe(fakeNodeExe);
+    expect(resolvedJs?.prefixArgs).toEqual([jsTarget]);
+
+    // When inside Electron with no node.exe on PATH, never fall back to process.execPath
+    expect(
+      resolveNodeBinary(undefined, {
+        platform: "win32",
+        isElectron: true,
+        pathEnv: "",
+      }),
+    ).toBe("node.exe");
   });
 });

@@ -126,11 +126,13 @@ const pureNodeFallback: NavisNativeAddon = {
     if (!stat.isFile() && !stat.isSymbolicLink()) {
       throw new Error(`Not a regular file: ${relativePath}`);
     }
-    const buf = fs.readFileSync(safePath);
-    if (maxBytes !== undefined && buf.byteLength > maxBytes) {
-      return buf.subarray(0, maxBytes);
+    const realStat = fs.statSync(safePath);
+    if (maxBytes !== undefined && realStat.size > maxBytes) {
+      throw new Error(
+        `File exceeds maxBytes limit (${realStat.size} > ${maxBytes}): ${relativePath}`,
+      );
     }
-    return buf;
+    return fs.readFileSync(safePath);
   },
 
   writeSafeFile(
@@ -302,10 +304,29 @@ function wrapRawNativeModule(raw: Record<string, unknown>): NavisNativeAddon | n
       isAlive ? Boolean(isAlive(pid)) : pureNodeFallback.isProcessAlive(pid),
     encryptSecret: (p) => String(encrypt(p)),
     decryptSecret: (c) => String(decrypt(c)),
-    getSystemProxy: () =>
-      getProxy
-        ? (getProxy() as SystemProxyConfig)
-        : pureNodeFallback.getSystemProxy(),
+    getSystemProxy: () => {
+      if (!getProxy) {
+        return pureNodeFallback.getSystemProxy();
+      }
+      const rawProxy = getProxy() as {
+        enabled?: boolean;
+        server?: string | null;
+        bypass?: string | null;
+        autoConfigUrl?: string | null;
+        pacUrl?: string | null;
+        pac_url?: string | null;
+      };
+      return {
+        enabled: Boolean(rawProxy?.enabled),
+        server: rawProxy?.server ?? "",
+        bypass: rawProxy?.bypass ?? "",
+        autoConfigUrl:
+          rawProxy?.autoConfigUrl ??
+          rawProxy?.pacUrl ??
+          rawProxy?.pac_url ??
+          undefined,
+      };
+    },
     getTrustedRootCas: () =>
       getCas ? (getCas() as string[]) : pureNodeFallback.getTrustedRootCas(),
     nativeInfo: () => {

@@ -10,10 +10,49 @@ export interface ResolvedCliLaunch {
 }
 
 /**
+ * Resolves a real `node` runtime binary rather than `process.execPath`,
+ * because inside packaged Electron (with Fuse `RunAsNode=false`) `process.execPath`
+ * points to the Electron app binary and cannot run Node `.js` scripts.
+ */
+export function resolveNodeBinary(
+  preferredDir?: string,
+  opts?: {
+    platform?: NodeJS.Platform;
+    isElectron?: boolean;
+    pathEnv?: string;
+  },
+): string {
+  const platform = opts?.platform ?? process.platform;
+  const isElectron = opts?.isElectron ?? Boolean(process.versions.electron);
+  const exeName = platform === "win32" ? "node.exe" : "node";
+
+  if (preferredDir) {
+    const sibling = path.join(preferredDir, exeName);
+    if (fs.existsSync(sibling) && fs.statSync(sibling).isFile()) {
+      return sibling;
+    }
+  }
+
+  const foundOnPath = lookOnPath([exeName], opts?.pathEnv);
+  if (foundOnPath) {
+    return foundOnPath;
+  }
+
+  if (!isElectron) {
+    return process.execPath;
+  }
+
+  return exeName;
+}
+
+/**
  * Unwraps npm-generated Windows `.cmd` shims so we can spawn the underlying
  * `.exe` or `node <script.js>` directly without `shell: true` quoting issues.
  */
-export function unwrapWindowsCmdShim(cmdPath: string): ResolvedCliLaunch | null {
+export function unwrapWindowsCmdShim(
+  cmdPath: string,
+  opts?: { isElectron?: boolean; pathEnv?: string },
+): ResolvedCliLaunch | null {
   if (!fs.existsSync(cmdPath)) {
     return null;
   }
@@ -38,8 +77,13 @@ export function unwrapWindowsCmdShim(cmdPath: string): ResolvedCliLaunch | null 
   if (jsMatch) {
     const resolvedJs = path.resolve(dir, jsMatch[1]);
     if (fs.existsSync(resolvedJs)) {
+      const nodeCmd = resolveNodeBinary(dir, {
+        platform: "win32",
+        isElectron: opts?.isElectron,
+        pathEnv: opts?.pathEnv,
+      });
       return {
-        command: process.execPath,
+        command: nodeCmd,
         prefixArgs: [resolvedJs],
         displayPath: resolvedJs,
       };
@@ -49,8 +93,8 @@ export function unwrapWindowsCmdShim(cmdPath: string): ResolvedCliLaunch | null 
   return null;
 }
 
-function lookOnPath(names: string[]): string | null {
-  const pathEnv = process.env.PATH || "";
+function lookOnPath(names: string[], explicitPathEnv?: string): string | null {
+  const pathEnv = explicitPathEnv ?? process.env.PATH ?? "";
   const dirs = pathEnv.split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
     for (const name of names) {

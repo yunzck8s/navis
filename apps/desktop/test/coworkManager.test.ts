@@ -104,6 +104,18 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       expect(preview.encoding).toBe("utf8");
       expect(preview.content).toContain("All checks passed.");
 
+      // Large output > maxBytes truncates cleanly without throwing even under hard-cap readSafeFile
+      const largeFile = path.join(session.workspaceDir, "outputs", "large.log");
+      fs.writeFileSync(largeFile, "A".repeat(2048));
+      const largePreview = mgr.readOutputPreview({
+        sessionId: session.id,
+        relativePath: "large.log",
+        maxBytes: 256,
+      });
+      expect(largePreview.truncated).toBe(true);
+      expect(largePreview.sizeBytes).toBe(2048);
+      expect(largePreview.content).toHaveLength(256);
+
       expect(() =>
         mgr.resolveSafeOutputFilePath(session.id, "../../secret.txt"),
       ).toThrow(/escapes/i);
@@ -150,6 +162,163 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       mgr.dispose();
       opsDaemon.stop();
       vmClient.dispose();
+    }
+  });
+
+  it("wires VM-mode Claude/Codex protocols with initialize-before-turn and routes fs_delete_blocked to upgrade_rwd", async () => {
+    const base = mkTemp();
+    const dataDir = path.join(base, "data");
+    const repoDir = path.join(base, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const events: CoworkEvent[] = [];
+    const spawnCalls: Array<{ command: string; args: string[] }> = [];
+    const stdinWrites: Array<{ processId: string; line: Record<string, unknown> }> = [];
+    const mountedCalls: Array<{ mode: string }> = [];
+
+    const opsDaemon = new OpsDaemonClient(dataDir);
+    const skillLoader = new SkillLoader({
+      skillsDirs: [path.join(base, "no-skills")],
+    });
+
+    let mgrRef: CoworkManager | null = null;
+    const mockVmClient = {
+      getExecutionMode: () => ({ mode: "vm" as const, localExecConsented: false }),
+      getStatus: async () => ({
+        platform: "win32" as const,
+        executionMode: "vm" as const,
+        localExecConsented: false,
+        hypervisorAvailable: true,
+        hypervisorDetail: "ok",
+        servicePipePath: "\\\\.\\pipe\\navis-cowork-svc",
+        serviceConnected: true,
+        serviceDetail: "connected",
+        bundleReady: true,
+        bundleDir: base,
+        bundleDisks: [],
+        vmRunning: true,
+        guestConnected: true,
+        actionableHint: "ready",
+      }),
+      mountPath: async (_sid: string, mount: { mode: string }) => {
+        mountedCalls.push({ mode: mount.mode });
+        return { ok: true };
+      },
+      spawnInVm: async (params: { sessionId: string; command: string; args: string[] }) => {
+        spawnCalls.push({ command: params.command, args: params.args });
+        return { processId: `vm-proc-${spawnCalls.length}` };
+      },
+      writeStdinToVm: async (processId: string, data: string) => {
+        const parsed = JSON.parse(data.trim()) as Record<string, unknown>;
+        stdinWrites.push({ processId, line: parsed });
+
+        // Simulate guest CLI responses via handleVmEvent("stdout", ...)
+        if (parsed.type === "control_request" && (parsed.request as { subtype?: string })?.subtype === "initialize") {
+          mgrRef?.handleVmEvent("stdout", {
+            processId,
+            data: `${JSON.stringify({
+              type: "control_response",
+              response: { subtype: "success", request_id: parsed.request_id, response: { ok: true } },
+            })}\n`,
+          });
+        } else if (parsed.type === "user") {
+          mgrRef?.handleVmEvent("stdout", {
+            processId,
+            data: `${JSON.stringify({
+              type: "stream_event",
+              event: { type: "content_block_delta", delta: { type: "text_delta", text: "VM reply" } },
+            })}\n`,
+          });
+        } else if (parsed.method === "initialize") {
+          mgrRef?.handleVmEvent("stdout", {
+            processId,
+            data: `${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: {} })}\n`,
+          });
+        } else if (parsed.method === "thread/start") {
+          mgrRef?.handleVmEvent("stdout", {
+            processId,
+            data: `${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { model: "gpt-5.3-codex", thread: { id: "thr-vm-1" } } })}\n`,
+          });
+        } else if (parsed.method === "mcpServerStatus/list") {
+          mgrRef?.handleVmEvent("stdout", {
+            processId,
+            data: `${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { data: [] } })}\n`,
+          });
+        } else if (parsed.method === "turn/start") {
+          mgrRef?.handleVmEvent("stdout", {
+            processId,
+            data: `${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: {} })}\n`,
+          });
+        }
+      },
+      killInVm: async () => undefined,
+      dispose: () => undefined,
+    } as unknown as VmClient;
+
+    const mgr = new CoworkManager({
+      dataDir,
+      opsDaemon,
+      vmClient: mockVmClient,
+      skillLoader,
+      broadcastEvent: (ev) => events.push(ev),
+    });
+    mgrRef = mgr;
+
+    try {
+      // 1. Claude VM session: must send initialize BEFORE user message
+      const claudeSession = await mgr.createSession({
+        title: "VM Claude",
+        harness: "claude",
+      });
+      const mount = await mgr.addFolderMount({
+        sessionId: claudeSession.id,
+        hostPath: repoDir,
+        mode: "rw",
+      });
+      await mgr.sendMessage({ sessionId: claudeSession.id, text: "Hello VM" });
+
+      expect(spawnCalls[0].command).toBe("claude");
+      expect(spawnCalls[0].args).toContain("--await-initialize");
+      const claudeWrites = stdinWrites.filter((w) => w.processId === "vm-proc-1");
+      expect(claudeWrites[0].line.type).toBe("control_request");
+      expect((claudeWrites[0].line.request as { subtype: string }).subtype).toBe("initialize");
+      expect(claudeWrites[1].line.type).toBe("user");
+      expect(events.some((e) => e.type === "text.delta" && e.delta === "VM reply")).toBe(true);
+
+      // 2. fs_delete_blocked -> upgrade_rwd approval -> approving upgrades mount to rwd
+      mgr.handleVmEvent("fs_delete_blocked", {
+        sessionId: claudeSession.id,
+        shareName: mount.name,
+        path: `${mount.vmPath}/old.txt`,
+      });
+      const rwdEvt = events.find(
+        (e) => e.type === "approval.requested" && e.approval.kind === "upgrade_rwd",
+      );
+      expect(rwdEvt).toBeDefined();
+      if (rwdEvt?.type === "approval.requested") {
+        await mgr.decideApproval({
+          approvalId: rwdEvt.approval.id,
+          decision: "upgrade_rwd",
+        });
+        expect(mgr.getSession(claudeSession.id)?.mounts[0].mode).toBe("rwd");
+        expect(mountedCalls.some((m) => m.mode === "rwd")).toBe(true);
+      }
+
+      // 3. Codex VM session: must spawn codex app-server --stdio (NOT Claude flags)
+      const codexSession = await mgr.createSession({
+        title: "VM Codex",
+        harness: "codex",
+        profileId: "chatgpt-codex-subscription",
+      });
+      await mgr.sendMessage({ sessionId: codexSession.id, text: "Inspect repo" });
+
+      expect(spawnCalls[1].command).toBe("codex");
+      expect(spawnCalls[1].args).toContain("app-server");
+      expect(spawnCalls[1].args).toContain("--stdio");
+      expect(spawnCalls[1].args).not.toContain("--await-initialize");
+    } finally {
+      mgr.dispose();
+      opsDaemon.stop();
     }
   });
 });

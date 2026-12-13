@@ -42,7 +42,14 @@ import {
 } from "./pathSecurity.js";
 import type { SkillLoader } from "./skillLoader.js";
 import type { VmClient } from "./vmClient.js";
-import { buildClaudeCliArgs } from "../workers/protocol/claudeControlProtocol.js";
+import {
+  buildClaudeCliArgs,
+  ClaudeControlProtocol,
+} from "../workers/protocol/claudeControlProtocol.js";
+import {
+  buildCodexAppServerArgs,
+  CodexAppServerProtocol,
+} from "../workers/protocol/codexAppServerProtocol.js";
 import { searchSessionTranscripts } from "../workers/transcriptSearchWorker.js";
 import type {
   CliWorkerInboundMessage,
@@ -137,6 +144,19 @@ export class CoworkManager {
 
   private readonly sessions = new Map<string, CoworkSession>();
   private readonly runningCliSessions = new Set<string>();
+  private readonly vmSessions = new Map<
+    string,
+    {
+      sessionId: string;
+      processId: string;
+      harness: "claude" | "codex";
+      claude?: ClaudeControlProtocol;
+      codex?: CodexAppServerProtocol;
+      stdoutBuffer: string;
+      stderr: string;
+      initReady: Promise<void>;
+    }
+  >();
   private readonly outputWatchers = new Map<string, fs.FSWatcher>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly pendingDialogs = new Map<string, PendingDialog>();
@@ -279,6 +299,7 @@ export class CoworkManager {
   async deleteSession(sessionId: string): Promise<{ ok: boolean }> {
     this.deps.cliWorker?.postMessage({ type: "stop_session", sessionId });
     this.runningCliSessions.delete(sessionId);
+    await this.stopVmSession(sessionId);
     const watcher = this.outputWatchers.get(sessionId);
     if (watcher) {
       watcher.close();
@@ -354,45 +375,120 @@ export class CoworkManager {
         return { ok: false };
       }
 
-      // Spawn inside VM via vmClient (`vmproto`)
-      const profiles = await this.deps.opsDaemon.listProfiles();
-      const profile = profiles.find((p) => p.id === session.profileId);
-      const lease = profile
-        ? await this.deps.opsDaemon.createProxyLease(
-            session.id,
-            profile.id,
-            "vm",
-          )
-        : null;
-      const builtEnv = profile
-        ? buildSessionHarnessEnv({
-            profile,
-            executionMode: "vm",
-            proxyBaseUrl: lease?.proxyBaseUrl,
-            ephemeralLeaseToken: lease?.leaseToken,
-            mcpBearerToken: lease?.mcpToken,
-          })
-        : { env: {}, unsetKeys: [], usesProxyLease: false, warnings: [] };
+      // Spawn or reuse live bidirectional protocol driver inside VM via `vmproto`
+      let vmDriver = this.vmSessions.get(session.id);
+      if (!vmDriver) {
+        const profiles = await this.deps.opsDaemon.listProfiles();
+        const profile = profiles.find((p) => p.id === session.profileId);
+        const lease = profile
+          ? await this.deps.opsDaemon.createProxyLease(
+              session.id,
+              profile.id,
+              "vm",
+            )
+          : null;
+        const builtEnv = profile
+          ? buildSessionHarnessEnv({
+              profile,
+              executionMode: "vm",
+              proxyBaseUrl: lease?.proxyBaseUrl,
+              ephemeralLeaseToken: lease?.leaseToken,
+              mcpBearerToken: lease?.mcpToken,
+            })
+          : { env: {}, unsetKeys: [], usesProxyLease: false, warnings: [] };
 
-      const cliArgs = buildClaudeCliArgs({
-        model: session.model,
-        permissionMode: session.permissionMode,
-        resumeSessionId: session.cliSessionId,
-        appendSystemPrompt: this.buildCoworkSystemPrompt(session),
-      });
+        const mcpEndpoint = lease?.mcpUrl
+          ? { url: lease.mcpUrl, token: lease.mcpToken ?? "" }
+          : null;
+        const mcpServers = this.buildSessionMcpConfig(mcpEndpoint);
+        const systemPrompt = this.buildCoworkSystemPrompt(session);
+        const skillsPrompt = this.deps.skillLoader.buildActiveSkillsPrompt();
 
-      const proc = await this.deps.vmClient.spawnInVm({
-        sessionId: session.id,
-        command: session.harness === "codex" ? "codex" : "claude",
-        args: cliArgs,
-        cwd: `/sessions/${session.id}`,
-        env: builtEnv.env,
-      });
+        const isCodex = session.harness === "codex";
+        const cliArgs = isCodex
+          ? buildCodexAppServerArgs({
+              mcpUrl: mcpEndpoint?.url,
+              mcpBearerEnvVar: mcpEndpoint ? "NAVIS_MCP_TOKEN" : undefined,
+            })
+          : buildClaudeCliArgs({
+              model: session.model,
+              permissionMode: session.permissionMode,
+              resumeSessionId: session.cliSessionId,
+              appendSystemPrompt: [systemPrompt, skillsPrompt]
+                .filter(Boolean)
+                .join("\n\n"),
+            });
 
-      await this.deps.vmClient.writeStdinToVm(
-        proc.processId,
-        `${JSON.stringify({ type: "user", message: { role: "user", content: req.text } })}\n`,
-      );
+        const proc = await this.deps.vmClient.spawnInVm({
+          sessionId: session.id,
+          command: isCodex ? "codex" : "claude",
+          args: cliArgs,
+          cwd: `/sessions/${session.id}`,
+          env: builtEnv.env,
+        });
+
+        const writeLine = (line: string) => {
+          void this.deps.vmClient
+            .writeStdinToVm(proc.processId, `${line}\n`)
+            .catch(() => undefined);
+        };
+
+        if (isCodex) {
+          const codex = new CodexAppServerProtocol(session.id, {
+            writeLine,
+            emitEvent: (ev) => this.handleIncomingEvent(ev),
+          });
+          vmDriver = {
+            sessionId: session.id,
+            processId: proc.processId,
+            harness: "codex",
+            codex,
+            stdoutBuffer: "",
+            stderr: "",
+            initReady: Promise.resolve(),
+          };
+          // Register driver BEFORE sending initialize so fast responses are never missed
+          this.vmSessions.set(session.id, vmDriver);
+          vmDriver.initReady = codex
+            .initialize({
+              model: session.model,
+              permissionMode: session.permissionMode,
+              cwd: `/sessions/${session.id}`,
+            })
+            .then(() => undefined);
+        } else {
+          const claude = new ClaudeControlProtocol(session.id, {
+            writeLine,
+            emitEvent: (ev) => this.handleIncomingEvent(ev),
+          });
+          vmDriver = {
+            sessionId: session.id,
+            processId: proc.processId,
+            harness: "claude",
+            claude,
+            stdoutBuffer: "",
+            stderr: "",
+            initReady: Promise.resolve(),
+          };
+          // Register driver BEFORE sending initialize so fast responses are never missed
+          this.vmSessions.set(session.id, vmDriver);
+          vmDriver.initReady = claude
+            .sendInitialize({
+              mcpServers,
+              appendSystemPrompt: systemPrompt,
+              skillsPrompt,
+              permissionMode: session.permissionMode,
+            })
+            .then(() => undefined);
+        }
+      }
+
+      await vmDriver.initReady;
+      if (vmDriver.claude) {
+        vmDriver.claude.sendUserMessage(req.text, req.attachments);
+      } else if (vmDriver.codex) {
+        await vmDriver.codex.sendTurn(req.text);
+      }
       return { ok: true };
     }
 
@@ -461,6 +557,7 @@ export class CoworkManager {
         permissionMode: session.permissionMode,
         resumeSessionId: session.cliSessionId,
         env: builtEnv.env,
+        unsetKeys: builtEnv.unsetKeys,
         mcpServers,
         mcpUrl: mcpEndpoint?.url,
         mcpBearerEnvVar: mcpEndpoint ? "NAVIS_MCP_TOKEN" : undefined,
@@ -482,6 +579,12 @@ export class CoworkManager {
   async interruptSession(sessionId: string): Promise<{ ok: boolean }> {
     const session = this.sessions.get(sessionId);
     if (!session) return { ok: false };
+    const vmDriver = this.vmSessions.get(sessionId);
+    if (vmDriver?.claude) {
+      await vmDriver.claude.sendInterrupt().catch(() => undefined);
+    } else if (vmDriver?.codex) {
+      await vmDriver.codex.interrupt().catch(() => undefined);
+    }
     this.deps.cliWorker?.postMessage({ type: "interrupt", sessionId });
     session.status = "idle";
     this.persistSession(session);
@@ -521,6 +624,15 @@ export class CoworkManager {
       }
     }
 
+    const vmDriver = this.vmSessions.get(session.id);
+    if (vmDriver) {
+      if (harnessChanged) {
+        await this.stopVmSession(session.id);
+      } else if (vmDriver.claude && session.model) {
+        await vmDriver.claude.sendSetModel(session.model).catch(() => undefined);
+      }
+    }
+
     this.persistSession(session);
     return { ...session };
   }
@@ -533,6 +645,12 @@ export class CoworkManager {
 
     session.permissionMode = req.mode;
     session.updatedAt = new Date().toISOString();
+    const vmDriver = this.vmSessions.get(session.id);
+    if (vmDriver?.claude) {
+      await vmDriver.claude
+        .sendSetPermissionMode(req.mode)
+        .catch(() => undefined);
+    }
     if (this.runningCliSessions.has(session.id)) {
       this.deps.cliWorker?.postMessage({
         type: "set_permission_mode",
@@ -681,8 +799,34 @@ export class CoworkManager {
       outputsDir,
       req.relativePath,
     );
+    const lstat = fs.lstatSync(safePath);
+    if (lstat.isSymbolicLink()) {
+      const real = fs.realpathSync(safePath);
+      this.native.validatePathWithinRoot(outputsDir, real);
+    }
     const stat = fs.statSync(safePath);
-    const buf = this.native.readSafeFile(outputsDir, req.relativePath, maxBytes);
+
+    let buf: Buffer;
+    if (stat.size <= maxBytes) {
+      buf = this.native.readSafeFile(outputsDir, req.relativePath, maxBytes);
+    } else {
+      // Bounded slice read so files > maxBytes preview cleanly even when
+      // Rust `@navis/native` readSafeFile enforces a hard maxBytes throw.
+      const flags =
+        fs.constants.O_RDONLY |
+        (process.platform !== "win32" && typeof fs.constants.O_NOFOLLOW === "number"
+          ? fs.constants.O_NOFOLLOW
+          : 0);
+      const fd = fs.openSync(safePath, flags);
+      try {
+        const slice = Buffer.alloc(maxBytes);
+        const bytesRead = fs.readSync(fd, slice, 0, maxBytes, 0);
+        buf = slice.subarray(0, bytesRead);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+
     const mimeType = guessMimeType(req.relativePath);
     const asText = isTextMime(mimeType);
 
@@ -803,14 +947,24 @@ export class CoworkManager {
         req.reason,
       );
     } else {
-      this.deps.cliWorker?.postMessage({
-        type: "approval_decision",
-        sessionId: approval.sessionId,
-        approvalId: approval.id,
-        decision: req.decision,
-        reason: req.reason,
-        updatedInput: req.updatedInput,
-      });
+      const vmDriver = this.vmSessions.get(approval.sessionId);
+      if (vmDriver?.claude) {
+        vmDriver.claude.respondToToolApproval(approval.id, req.decision, {
+          updatedInput: req.updatedInput,
+          reason: req.reason,
+        });
+      } else if (vmDriver?.codex) {
+        vmDriver.codex.respondToApproval(approval.id, req.decision);
+      } else {
+        this.deps.cliWorker?.postMessage({
+          type: "approval_decision",
+          sessionId: approval.sessionId,
+          approvalId: approval.id,
+          decision: req.decision,
+          reason: req.reason,
+          updatedInput: req.updatedInput,
+        });
+      }
     }
 
     const session = this.sessions.get(approval.sessionId);
@@ -831,14 +985,23 @@ export class CoworkManager {
     }
     this.pendingDialogs.delete(req.dialogId);
 
-    this.deps.cliWorker?.postMessage({
-      type: "dialog_answer",
-      sessionId: dialog.sessionId,
-      dialogId: dialog.id,
-      selectedValues: req.selectedValues,
-      customText: req.customText,
-      cancelled: req.cancelled,
-    });
+    const vmDriver = this.vmSessions.get(dialog.sessionId);
+    if (vmDriver?.claude) {
+      vmDriver.claude.respondToUserDialog(dialog.id, {
+        selectedValues: req.selectedValues,
+        customText: req.customText,
+        cancelled: req.cancelled,
+      });
+    } else {
+      this.deps.cliWorker?.postMessage({
+        type: "dialog_answer",
+        sessionId: dialog.sessionId,
+        dialogId: dialog.id,
+        selectedValues: req.selectedValues,
+        customText: req.customText,
+        cancelled: req.cancelled,
+      });
+    }
 
     const session = this.sessions.get(dialog.sessionId);
     if (session && session.status === "waiting_dialog") {
@@ -1005,6 +1168,161 @@ export class CoworkManager {
     return { ok: sent.ok, sessionId: session.id };
   }
 
+  /**
+   * Handles real-time `vmproto` notifications pushed by `navis-cowork-svc` /
+   * `navis-guestd` (`stdout`, `stderr`, `exit`, `fs_delete_blocked`).
+   */
+  handleVmEvent(method: string, params: Record<string, unknown>): void {
+    const processId = String(params.processId ?? params.id ?? "");
+    const paramSessionId = String(params.sessionId ?? "");
+
+    const findDriver = () => {
+      if (paramSessionId && this.vmSessions.has(paramSessionId)) {
+        return this.vmSessions.get(paramSessionId);
+      }
+      for (const drv of this.vmSessions.values()) {
+        if (processId && drv.processId === processId) {
+          return drv;
+        }
+      }
+      return undefined;
+    };
+
+    if (method === "stdout") {
+      const drv = findDriver();
+      if (!drv) return;
+      const rawData =
+        typeof params.data === "string"
+          ? params.data
+          : typeof params.chunk === "string"
+            ? params.chunk
+            : "";
+      if (!rawData) return;
+
+      drv.stdoutBuffer += rawData;
+      const lines = drv.stdoutBuffer.split(/\r?\n/);
+      drv.stdoutBuffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        if (drv.claude) {
+          drv.claude.handleLine(line);
+        } else if (drv.codex) {
+          drv.codex.handleLine(line);
+        }
+      }
+      return;
+    }
+
+    if (method === "stderr") {
+      const drv = findDriver();
+      if (!drv) return;
+      const chunk =
+        typeof params.data === "string"
+          ? params.data
+          : typeof params.chunk === "string"
+            ? params.chunk
+            : "";
+      if (chunk) {
+        drv.stderr += chunk;
+      }
+      return;
+    }
+
+    if (method === "exit") {
+      const drv = findDriver();
+      if (!drv) return;
+      if (drv.stdoutBuffer.trim()) {
+        if (drv.claude) drv.claude.handleLine(drv.stdoutBuffer);
+        else if (drv.codex) drv.codex.handleLine(drv.stdoutBuffer);
+      }
+      const exitCode =
+        typeof params.code === "number"
+          ? params.code
+          : typeof params.exitCode === "number"
+            ? params.exitCode
+            : 0;
+      drv.claude?.failAllPending(`VM process exited with code ${exitCode}`);
+      drv.codex?.failAllPending(`VM process exited with code ${exitCode}`);
+      this.vmSessions.delete(drv.sessionId);
+
+      const session = this.sessions.get(drv.sessionId);
+      if (session) {
+        if (exitCode !== 0 && drv.stderr.trim()) {
+          this.handleIncomingEvent({
+            type: "error",
+            sessionId: drv.sessionId,
+            timestamp: new Date().toISOString(),
+            code: `VM_EXIT_${exitCode}`,
+            message: drv.stderr.trim().slice(0, 600),
+          });
+        } else if (session.status === "running") {
+          session.status = exitCode === 0 ? "idle" : "error";
+          this.persistSession(session);
+        }
+      }
+      return;
+    }
+
+    if (method === "fs_delete_blocked") {
+      const targetPath = String(
+        params.path ?? params.targetPath ?? params.relativePath ?? "",
+      );
+      const shareName = String(params.shareName ?? params.mountName ?? "");
+      const session =
+        (paramSessionId ? this.sessions.get(paramSessionId) : undefined) ??
+        Array.from(this.sessions.values()).find((s) =>
+          s.mounts.some(
+            (m) =>
+              (shareName && m.name === shareName) ||
+              (targetPath && targetPath.startsWith(m.vmPath)),
+          ),
+        );
+      if (!session) return;
+
+      const mount = session.mounts.find(
+        (m) =>
+          (shareName && m.name === shareName) ||
+          (targetPath && targetPath.startsWith(m.vmPath)),
+      );
+      const now = new Date().toISOString();
+      const approval: PendingApproval = {
+        id: `apr-rwd-${randomUUID().slice(0, 8)}`,
+        sessionId: session.id,
+        requestId: `fs-delete-blocked-${randomUUID().slice(0, 8)}`,
+        kind: "upgrade_rwd",
+        toolName: "fsguard",
+        title: mount
+          ? `Upgrade folder "${mount.name}" to RWD (Allow Delete)`
+          : "Upgrade folder mount to RWD (Allow Delete)",
+        summary: `VM fsguard blocked deletion of "${targetPath || shareName}" on RW (No Delete) mount.`,
+        input: params,
+        riskLevel: "high",
+        mountId: mount?.id,
+        targetPath: targetPath || undefined,
+        createdAt: now,
+      };
+      this.pendingApprovals.set(approval.id, approval);
+      session.pendingApprovals = this.countPendingForSession(session.id);
+      session.status = "waiting_approval";
+      this.persistSession(session);
+      this.deps.broadcastEvent({
+        type: "approval.requested",
+        sessionId: session.id,
+        timestamp: now,
+        approval,
+      });
+    }
+  }
+
+  private async stopVmSession(sessionId: string): Promise<void> {
+    const drv = this.vmSessions.get(sessionId);
+    if (!drv) return;
+    this.vmSessions.delete(sessionId);
+    drv.claude?.failAllPending("VM session stopped");
+    drv.codex?.failAllPending("VM session stopped");
+    await this.deps.vmClient.killInVm(drv.processId).catch(() => undefined);
+  }
+
   dispose(): void {
     if (this.scheduleTicker) {
       clearInterval(this.scheduleTicker);
@@ -1018,6 +1336,9 @@ export class CoworkManager {
       this.deps.cliWorker?.postMessage({ type: "stop_session", sessionId });
     }
     this.runningCliSessions.clear();
+    for (const sessionId of Array.from(this.vmSessions.keys())) {
+      void this.stopVmSession(sessionId);
+    }
   }
 
   /* ------------------------------------------------------------------------ */

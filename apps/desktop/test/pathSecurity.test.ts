@@ -30,6 +30,12 @@ describe("pathSecurity & symlink escape containment", () => {
     expect(isBlockedSystemPath("C:\\Windows", "win32")).toBe(true);
     expect(isBlockedSystemPath("C:\\Windows\\System32", "win32")).toBe(true);
     expect(isBlockedSystemPath("C:\\Program Files", "win32")).toBe(true);
+    expect(isBlockedSystemPath("C:\\Program Files\\Git", "win32")).toBe(true);
+    expect(isBlockedSystemPath("C:\\Program Files (x86)\\Common Files", "win32")).toBe(true);
+    expect(isBlockedSystemPath("C:\\ProgramData\\Navis", "win32")).toBe(true);
+    expect(isBlockedSystemPath("C:\\Users", "win32")).toBe(true);
+    expect(isBlockedSystemPath("\\\\?\\C:\\Windows", "win32")).toBe(true);
+    expect(isBlockedSystemPath("\\\\fileserver\\share", "win32")).toBe(true);
     expect(isBlockedSystemPath("D:\\", "win32")).toBe(true);
     expect(isBlockedSystemPath("C:\\Users\\alice\\projects\\app", "win32")).toBe(
       false,

@@ -33,6 +33,39 @@ interface ManagedProcess {
 const activeSessions = new Map<string, ManagedProcess>();
 const native = getNativeBridge();
 
+/**
+ * Clones `baseEnv`, deletes every key listed in `unsetKeys` (case-insensitively
+ * on Windows), and then applies explicit `overrides`. Prevents host ambient
+ * credentials (e.g. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) from leaking into
+ * Track 1/2/3 child CLIs.
+ */
+export function buildChildSpawnEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  overrides: Record<string, string>,
+  unsetKeys: string[] = [],
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = { ...baseEnv };
+  if (unsetKeys.length > 0) {
+    if (platform === "win32") {
+      const dropLower = new Set(unsetKeys.map((k) => k.toLowerCase()));
+      for (const existingKey of Object.keys(result)) {
+        if (dropLower.has(existingKey.toLowerCase())) {
+          delete result[existingKey];
+        }
+      }
+    } else {
+      for (const key of unsetKeys) {
+        delete result[key];
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(overrides)) {
+    result[k] = v;
+  }
+  return result;
+}
+
 function post(msg: CliWorkerOutboundMessage): void {
   if (process.parentPort) {
     process.parentPort.postMessage(msg);
@@ -104,7 +137,11 @@ function startSession(
 
     const child = spawn(launch.command, [...launch.prefixArgs, ...cliArgs], {
       cwd: msg.cwd,
-      env: { ...process.env, ENABLE_TOOL_SEARCH: "false", ...msg.env },
+      env: buildChildSpawnEnv(
+        process.env,
+        { ENABLE_TOOL_SEARCH: "false", ...msg.env },
+        msg.unsetKeys,
+      ),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -201,7 +238,7 @@ function startSession(
 
   const child = spawn(launch.command, [...launch.prefixArgs, ...cliArgs], {
     cwd: msg.cwd,
-    env: { ...process.env, ...msg.env },
+    env: buildChildSpawnEnv(process.env, msg.env, msg.unsetKeys),
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });

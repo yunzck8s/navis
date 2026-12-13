@@ -20,6 +20,7 @@ export type CliWorkerInboundMessage =
       permissionMode: PermissionMode;
       resumeSessionId?: string;
       env: Record<string, string>;
+      unsetKeys?: string[];
       mcpServers?: Record<string, unknown>;
       mcpUrl?: string;
       mcpBearerEnvVar?: string;

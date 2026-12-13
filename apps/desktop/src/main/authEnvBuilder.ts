@@ -244,6 +244,15 @@ export interface BuiltHarnessEnv {
   warnings: string[];
 }
 
+const AMBIENT_LLM_ENV_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_MODEL",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+];
+
 /**
  * Pure Three-Track environment builder for child CLI sessions.
  *
@@ -251,8 +260,9 @@ export interface BuiltHarnessEnv {
  * 1. Track 1 (`subscription`) NEVER extracts or injects OAuth tokens; it clears
  *    conflicting API key overrides so official `claude` / `codex` CLI logins work natively.
  * 2. Track 2 (`api-key`) NEVER passes real provider API keys to child CLIs or the VM!
- *    It ONLY injects the ephemeral 256-bit `ephemeralLeaseToken` aimed at the local
- *    `ops-daemon` Bifrost proxy (`127.0.0.1` in local mode or `192.168.127.254` in VM mode).
+ *    It strips ambient host provider keys via `unsetKeys` and ONLY injects the ephemeral
+ *    256-bit `ephemeralLeaseToken` aimed at the local `ops-daemon` Bifrost proxy
+ *    (`127.0.0.1` in local mode or `192.168.127.254` in VM mode).
  * 3. Track 3 (`external-gateway`) routes through the `ops-daemon` proxy when available,
  *    or uses the user's virtual key directly in local mode (never leaking real keys into VM).
  */
@@ -262,7 +272,8 @@ export function buildSessionHarnessEnv(
   const { profile, executionMode, proxyBaseUrl, ephemeralLeaseToken, mcpBearerToken } =
     input;
   const env: Record<string, string> = {};
-  const unsetKeys: string[] = [];
+  // Always strip ambient host LLM credentials first; only explicit track keys are set below.
+  const unsetKeys: string[] = [...AMBIENT_LLM_ENV_KEYS];
   const warnings: string[] = [];
 
   if (mcpBearerToken) {
@@ -271,13 +282,6 @@ export function buildSessionHarnessEnv(
 
   // Track 1: Official CLI Subscription
   if (profile.track === "subscription") {
-    unsetKeys.push(
-      "ANTHROPIC_API_KEY",
-      "ANTHROPIC_AUTH_TOKEN",
-      "ANTHROPIC_BASE_URL",
-      "OPENAI_API_KEY",
-      "OPENAI_BASE_URL",
-    );
     if (executionMode === "vm") {
       warnings.push(
         "Official CLI subscription auth runs best in Local Mode or with an authenticated CLI session inside the VM.",

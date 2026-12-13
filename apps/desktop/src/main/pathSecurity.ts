@@ -19,9 +19,19 @@ const WINDOWS_BLOCKED_EXACT = new Set([
   "c:\\program files",
   "c:\\program files (x86)",
   "c:\\programdata",
+  "c:\\users",
   "c:\\system volume information",
   "c:\\$recycle.bin",
 ]);
+
+const WINDOWS_BLOCKED_PREFIXES = [
+  "c:\\windows\\",
+  "c:\\program files\\",
+  "c:\\program files (x86)\\",
+  "c:\\programdata\\",
+  "c:\\system volume information\\",
+  "c:\\$recycle.bin\\",
+];
 
 const UNIX_BLOCKED_EXACT = new Set([
   "/",
@@ -39,11 +49,14 @@ const UNIX_BLOCKED_EXACT = new Set([
   "/var",
   "/system",
   "/library",
+  "/users",
+  "/home",
 ]);
 
 /**
- * Mirrors `cowork-svc` systemDriveGate: prevents mounting OS root or critical
- * system directories into a Cowork session.
+ * Mirrors `cowork-svc` systemDriveGate: prevents mounting OS root, critical
+ * system directory subtrees, UNC/device paths, or broad user-home roots into
+ * a Cowork session.
  */
 export function isBlockedSystemPath(
   hostPath: string,
@@ -52,8 +65,16 @@ export function isBlockedSystemPath(
   const trimmed = hostPath.trim();
   if (!trimmed) return true;
 
+  // Block Windows extended-length/device/UNC paths (`\\?\`, `\\.\`, `\\server\share`)
+  if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) {
+    return true;
+  }
+
   if (platform === "win32" || /^[a-zA-Z]:[\\/]/.test(trimmed)) {
-    const norm = trimmed.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    const norm = path.win32
+      .normalize(trimmed.replace(/\//g, "\\"))
+      .replace(/\\+$/, "")
+      .toLowerCase();
     // Block drive roots like C:, D:
     if (/^[a-z]:$/.test(norm)) {
       return true;
@@ -61,7 +82,7 @@ export function isBlockedSystemPath(
     if (WINDOWS_BLOCKED_EXACT.has(norm)) {
       return true;
     }
-    if (norm.startsWith("c:\\windows\\") || norm === "c:\\windows") {
+    if (WINDOWS_BLOCKED_PREFIXES.some((prefix) => norm.startsWith(prefix))) {
       return true;
     }
     return false;
@@ -72,7 +93,14 @@ export function isBlockedSystemPath(
   if (UNIX_BLOCKED_EXACT.has(lower)) {
     return true;
   }
-  if (lower.startsWith("/system/") || lower.startsWith("/etc/")) {
+  if (
+    lower.startsWith("/system/") ||
+    lower.startsWith("/etc/") ||
+    lower.startsWith("/library/") ||
+    lower.startsWith("/bin/") ||
+    lower.startsWith("/sbin/") ||
+    lower.startsWith("/usr/")
+  ) {
     return true;
   }
   return false;
