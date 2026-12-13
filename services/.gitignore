@@ -1,0 +1,14 @@
+# Compiled binaries and build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+*.out
+*.test
+bin/
+dist/
+*.db
+*.db-wal
+*.db-shm
+*.vhdx
+*.img

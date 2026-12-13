@@ -1,0 +1,109 @@
+//go:build linux
+
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+
+	"github.com/yunzck8s/navis/services/fsguard"
+	"github.com/yunzck8s/navis/services/pkg/vmproto"
+)
+
+const defaultPlan9BaseDir = "/run/navis/9p"
+
+type linuxMountState struct {
+	backingDir string
+	guestPath  string
+	mounted9p  bool
+	fuseSrv    *fsguard.FUSEServer
+}
+
+type linuxMounter struct {
+	mu      sync.Mutex
+	baseDir string
+	mounts  map[string]*linuxMountState
+}
+
+func newDefaultMounter() Mounter {
+	return &linuxMounter{
+		baseDir: defaultPlan9BaseDir,
+		mounts:  make(map[string]*linuxMountState),
+	}
+}
+
+func (m *linuxMounter) Mount(_ context.Context, req MountRequest) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	backingDir := req.BackingDir
+	mounted9p := false
+	if backingDir == "" {
+		backingDir = filepath.Join(m.baseDir, req.ShareName)
+		if err := os.MkdirAll(backingDir, 0o755); err != nil {
+			return fmt.Errorf("create 9p backing dir %q: %w", backingDir, err)
+		}
+
+		var flags uintptr
+		if req.Mode == vmproto.MountModeRO {
+			flags |= syscall.MS_RDONLY
+		}
+		if err := syscall.Mount(req.ShareName, backingDir, "9p", flags, "trans=virtio,version=9p2000.L,cache=none"); err != nil {
+			return fmt.Errorf("mount 9p share %q at %q: %w", req.ShareName, backingDir, err)
+		}
+		mounted9p = true
+	}
+
+	if err := os.MkdirAll(req.GuestPath, 0o755); err != nil {
+		if mounted9p {
+			_ = syscall.Unmount(backingDir, 0)
+		}
+		return fmt.Errorf("create guest mountpoint %q: %w", req.GuestPath, err)
+	}
+
+	fuseSrv, err := fsguard.MountFUSE(backingDir, req.GuestPath, req.Engine, false)
+	if err != nil {
+		if mounted9p {
+			_ = syscall.Unmount(backingDir, 0)
+		}
+		return fmt.Errorf("mount fsguard FUSE at %q: %w", req.GuestPath, err)
+	}
+
+	m.mounts[req.ShareName] = &linuxMountState{
+		backingDir: backingDir,
+		guestPath:  req.GuestPath,
+		mounted9p:  mounted9p,
+		fuseSrv:    fuseSrv,
+	}
+	return nil
+}
+
+func (m *linuxMounter) Unmount(_ context.Context, shareName, _ string) error {
+	m.mu.Lock()
+	st, ok := m.mounts[shareName]
+	if ok {
+		delete(m.mounts, shareName)
+	}
+	m.mu.Unlock()
+
+	if !ok {
+		return nil
+	}
+
+	var firstErr error
+	if st.fuseSrv != nil {
+		if err := st.fuseSrv.Unmount(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if st.mounted9p && st.backingDir != "" {
+		if err := syscall.Unmount(st.backingDir, 0); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
