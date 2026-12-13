@@ -2,9 +2,10 @@
   "name": "navis-workspace",
   "private": true,
   "version": "0.2.0",
-  "description": "Navis Cowork AI Desktop monorepo (Electron + React 19 + Typed EIPC)",
+  "description": "Navis Cowork AI Desktop monorepo (Electron + React 19 + Rust napi-rs + Go Services)",
   "workspaces": [
     "packages/ipc-contract",
+    "packages/navis-native",
     "apps/desktop"
   ],
   "engines": {
@@ -13,8 +14,12 @@
   },
   "scripts": {
     "dev": "npm run dev --workspace=@navis/desktop",
-    "build": "npm run build --workspace=@navis/ipc-contract && npm run build --workspace=@navis/desktop",
-    "typecheck": "npm run typecheck --workspace=@navis/ipc-contract && npm run typecheck --workspace=@navis/desktop",
-    "test": "npm run test --workspace=@navis/ipc-contract && npm run test --workspace=@navis/desktop"
+    "build:native": "npm run build --workspace=@navis/native",
+    "build:go": "node scripts/build-go.mjs",
+    "build": "node scripts/run-workspaces.mjs build",
+    "typecheck": "node scripts/run-workspaces.mjs typecheck",
+    "test": "node scripts/run-workspaces.mjs test",
+    "test:native": "npm run test --workspace=@navis/native",
+    "test:go": "node scripts/build-go.mjs --test-only"
   }
 }

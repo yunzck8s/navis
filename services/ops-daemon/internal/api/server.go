@@ -446,12 +446,17 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Decision string `json:"decision"`
 		Note     string `json:"note"`
+		Reason   string `json:"reason"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	updated, err := s.gate.Decide(r.Context(), r.PathValue("id"), req.Decision, req.Note)
+	note := req.Note
+	if note == "" {
+		note = req.Reason
+	}
+	updated, err := s.gate.Decide(r.Context(), r.PathValue("id"), req.Decision, note)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, policy.ErrApprovalNotFound) {

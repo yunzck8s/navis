@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { SkillInfo } from "@navis/ipc-contract";
+
+const skillLoaderDir = path.dirname(fileURLToPath(import.meta.url));
 
 interface RawSkillManifestEntry {
   id?: string;
@@ -81,6 +84,8 @@ export class SkillLoader {
     this.skillsDirs = opts.skillsDirs ?? [
       path.resolve(process.cwd(), "skills"),
       path.resolve(process.cwd(), "../../skills"),
+      path.resolve(skillLoaderDir, "../../../../skills"),
+      path.resolve(skillLoaderDir, "../../../skills"),
       ...(process.resourcesPath ? [path.join(process.resourcesPath, "skills")] : []),
     ];
     this.toggleStatePath = opts.toggleStatePath;

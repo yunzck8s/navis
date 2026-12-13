@@ -1,0 +1,425 @@
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocketServer } from "ws";
+import { OpsDaemonClient } from "../src/main/opsDaemonClient.js";
+import {
+  encodeVmProtoFrame,
+  VmClient,
+  VmProtoFrameDecoder,
+} from "../src/main/vmClient.js";
+
+const tmpDirs: string[] = [];
+
+function mkTemp(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tmpDirs.length > 0) {
+    fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)", () => {
+  it("unwraps Go ops-daemon /api/profiles, /api/usage, /api/leases, /api/approvals/:id/decide, and /ws events", async () => {
+    const dataDir = mkTemp("navis-ops-wire-");
+    const token = "test-daemon-token-123";
+    const receivedDecideBodies: Array<Record<string, unknown>> = [];
+    const receivedSaveBodies: Array<Record<string, unknown>> = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.url === "/healthz") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", service: "navis-ops-daemon" }));
+        return;
+      }
+      if (req.headers.authorization !== `Bearer ${token}`) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const bodyText = Buffer.concat(chunks).toString("utf8");
+        const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+
+        if (req.method === "GET" && req.url === "/api/profiles") {
+          // Exact Go server.go wire format: { profiles: [...] } with coding-plan & native-cli
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              profiles: [
+                {
+                  id: "claude-subscription",
+                  name: "Claude Subscription (Official CLI /login)",
+                  track: "subscription",
+                  provider: "anthropic",
+                  protocol: "native-cli",
+                  baseUrl: "",
+                  model: "claude-sonnet-4-20250514",
+                  authHeader: "none",
+                  hasApiKey: false,
+                  enabled: true,
+                  metadata: { cli: "claude" },
+                },
+                {
+                  id: "kimi",
+                  name: "Kimi (Moonshot)",
+                  track: "coding-plan",
+                  provider: "kimi",
+                  protocol: "anthropic",
+                  baseUrl: "https://api.moonshot.cn/anthropic",
+                  model: "kimi-k2-thinking",
+                  authHeader: "bearer",
+                  hasApiKey: true,
+                  enabled: true,
+                },
+                {
+                  id: "deepseek",
+                  name: "DeepSeek",
+                  track: "coding-plan",
+                  provider: "deepseek",
+                  protocol: "anthropic",
+                  baseUrl: "https://api.deepseek.com/anthropic",
+                  model: "deepseek-chat",
+                  authHeader: "bearer",
+                  hasApiKey: true,
+                  enabled: true,
+                },
+              ],
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "POST" && req.url === "/api/profiles") {
+          receivedSaveBodies.push(body);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ...body,
+              apiKey: undefined,
+              hasApiKey: Boolean(body.apiKey),
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "POST" && req.url === "/api/profiles/deepseek/test") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              track: "coding-plan",
+              protocol: "anthropic",
+              status: 200,
+              latencyMs: 18,
+              message: "HTTP 200 from api.deepseek.com",
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "POST" && req.url === "/api/leases") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              token: "ephemeral-256bit-lease-hex",
+              profileId: body.profileId,
+              sessionId: body.sessionId,
+              proxyPath: `/proxy/${String(body.profileId)}`,
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "GET" && req.url === "/api/usage") {
+          // Exact Go store.go wire format: totalCostUsd & requestCount
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              totalRequests: 4,
+              totalInputTokens: 1200,
+              totalOutputTokens: 350,
+              totalCostUsd: 0.0142,
+              byProfile: [
+                {
+                  profileId: "deepseek",
+                  provider: "deepseek",
+                  model: "deepseek-chat",
+                  requestCount: 4,
+                  inputTokens: 1200,
+                  outputTokens: 350,
+                  estimatedCostUsd: 0.0142,
+                },
+              ],
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "POST" && req.url === "/api/approvals/apr_42/decide") {
+          receivedDecideBodies.push(body);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: "apr_42", status: body.decision }));
+          return;
+        }
+
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    const wss = new WebSocketServer({ server, path: "/ws" });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    const addrStr =
+      typeof address === "object" && address
+        ? `127.0.0.1:${address.port}`
+        : "127.0.0.1:0";
+
+    const approvalsReceived: Array<{ id: string; toolName: string; riskLevel: string }> = [];
+    const client = new OpsDaemonClient(dataDir, {
+      onMcpApprovalRequested: (a) =>
+        approvalsReceived.push({
+          id: a.id,
+          toolName: a.toolName,
+          riskLevel: a.riskLevel,
+        }),
+    });
+
+    // Attach client internals to our mock Go server cleanly
+    const internal = client as unknown as {
+      addr: string | null;
+      token: string;
+      mcpUrl: string | null;
+      connected: boolean;
+      connectWebSocket: () => void;
+    };
+    internal.addr = addrStr;
+    internal.token = token;
+    internal.mcpUrl = `http://${addrStr}/mcp`;
+    internal.connected = true;
+    internal.connectWebSocket();
+
+    try {
+      const wsConn = await new Promise<import("ws").WebSocket>((resolve) => {
+        wss.once("connection", (ws) => resolve(ws));
+      });
+
+      const health = await client.healthz();
+      expect(health?.status).toBe("ok");
+
+      // 1. GET /api/profiles unwrapping & normalization
+      const profiles = await client.listProfiles();
+      expect(profiles).toHaveLength(3);
+      const claudeSub = profiles.find((p) => p.id === "claude-subscription");
+      expect(claudeSub?.protocol).toBe("cli-native");
+      expect(claudeSub?.hasApiKey).toBe(true);
+      const kimi = profiles.find((p) => p.id === "kimi");
+      expect(kimi?.track).toBe("api-key");
+      expect(kimi?.codingPlanTag).toBe("Coding Plan");
+      const ds = profiles.find((p) => p.id === "deepseek");
+      expect(ds?.track).toBe("api-key");
+      expect(ds?.codingPlanTag).toBe("Anthropic-Compatible");
+      expect(ds?.hasApiKey).toBe(true);
+
+      // 2. POST /api/profiles sends Go-compatible payload
+      await client.saveProfile({
+        id: "custom-glm",
+        name: "Custom GLM",
+        track: "api-key",
+        provider: "zhipu",
+        harness: "claude",
+        protocol: "anthropic",
+        baseUrl: "https://open.bigmodel.cn/api/anthropic",
+        model: "glm-4.5",
+        authHeader: "bearer",
+        apiKey: "sk-secret-test",
+      });
+      expect(receivedSaveBodies).toHaveLength(1);
+      expect(receivedSaveBodies[0].apiKey).toBe("sk-secret-test");
+
+      // 3. POST /api/profiles/:id/test maps Go `status` -> `statusCode`
+      const testRes = await client.testProfile("deepseek");
+      expect(testRes.ok).toBe(true);
+      expect(testRes.statusCode).toBe(200);
+
+      // 4. POST /api/leases maps `token` + `proxyPath`
+      const lease = await client.createProxyLease("sess-1", "deepseek", "local");
+      expect(lease?.leaseToken).toBe("ephemeral-256bit-lease-hex");
+      expect(lease?.proxyBaseUrl).toBe(`http://${addrStr}/proxy/deepseek`);
+      expect(lease?.mcpUrl).toBe(`http://${addrStr}/mcp`);
+
+      // 5. GET /api/usage maps `totalCostUsd` + `requestCount`
+      const usage = await client.getUsageSummary();
+      expect(usage.totalRequests).toBe(4);
+      expect(usage.totalEstimatedCostUsd).toBeCloseTo(0.0142, 6);
+      expect(usage.byProfile).toHaveLength(1);
+      expect(usage.byProfile[0].requests).toBe(4);
+      expect(usage.byProfile[0].profileName).toBe("DeepSeek");
+
+      // 6. WS approval.requested -> decideMcpApproval preserves allow_always + note
+      wsConn.send(
+        JSON.stringify({
+          type: "approval.requested",
+          sessionId: "sess-1",
+          payload: {
+            id: "apr_42",
+            sessionId: "sess-1",
+            toolName: "ops_apply_manifest",
+            riskLevel: "mutating",
+            summary: "Apply test manifest",
+            input: { cluster: "dev" },
+          },
+        }),
+      );
+
+      await new Promise((r) => setTimeout(r, 80));
+      expect(approvalsReceived).toHaveLength(1);
+      expect(approvalsReceived[0]).toEqual({
+        id: "apr_42",
+        toolName: "ops_apply_manifest",
+        riskLevel: "high",
+      });
+
+      const decided = await client.decideMcpApproval(
+        "apr_42",
+        "allow_always",
+        "approved by operator",
+      );
+      expect(decided).toBe(true);
+      expect(receivedDecideBodies[0]).toMatchObject({
+        decision: "allow_always",
+        note: "approved by operator",
+      });
+    } finally {
+      client.stop();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("auto-subscribes to vmproto events, sends shareName+name on mountPath, and reads diagnostics", async () => {
+    const dir = mkTemp("navis-vm-wire-");
+    const pipePath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\navis-test-wire-${process.pid}-${Date.now()}`
+        : path.join(dir, "vm-wire.sock");
+
+    const receivedCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const serverSockets: net.Socket[] = [];
+
+    const srv = net.createServer((sock) => {
+      serverSockets.push(sock);
+      const decoder = new VmProtoFrameDecoder();
+      sock.on("data", (chunk: Buffer) => {
+        for (const msg of decoder.push(chunk)) {
+          if (!msg.method || msg.id === undefined || msg.id === null) continue;
+          const params = msg.params ?? {};
+          receivedCalls.push({ method: msg.method, params });
+
+          let result: unknown = {};
+          if (msg.method === "subscribeEvents") {
+            result = { subscribed: true };
+          } else if (msg.method === "diagnostics") {
+            result = {
+              serviceVersion: "0.1.0",
+              platform: "windows/amd64",
+              hyperVAvailable: true,
+              vmComputeRunning: true,
+              vmmsRunning: true,
+              bundleReady: false,
+              bundleDir: dir,
+              vmState: "stopped",
+              guestConnected: false,
+              actionableHint: "Bundle missing in test",
+            };
+          } else if (msg.method === "getHostMemory") {
+            result = { totalMb: 32768, availableMb: 16384, recommendedVmMb: 4096 };
+          } else if (msg.method === "mountPath") {
+            result = {
+              mounted: true,
+              shareName: params.shareName,
+              hostPath: params.hostPath,
+              guestPath: params.guestPath,
+              mode: params.mode,
+            };
+          }
+
+          sock.write(
+            encodeVmProtoFrame({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result,
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => srv.listen(pipePath, () => resolve()));
+
+    const receivedEvents: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const client = new VmClient({
+      pipePath,
+      bundleDir: dir,
+      stateFilePath: path.join(dir, "vm-state.json"),
+      onEvent: (method, params) => receivedEvents.push({ method, params }),
+    });
+
+    try {
+      const status = await client.getStatus();
+      expect(status.serviceConnected).toBe(true);
+      expect(status.hypervisorAvailable).toBe(true);
+      expect(status.hypervisorDetail).toContain("vmcompute: Running");
+      expect(status.hypervisorDetail).toContain("vmms: Running");
+      expect(status.hostMemoryMb).toBe(32768);
+      expect(client.isEventsSubscribed).toBe(true);
+
+      // Verify subscribeEvents was the VERY FIRST RPC sent after connecting
+      expect(receivedCalls[0].method).toBe("subscribeEvents");
+
+      // Verify mountPath sends BOTH shareName and name
+      await client.mountPath("cw-1", {
+        id: "mnt-1",
+        name: "my-repo",
+        hostPath: dir,
+        vmPath: "/sessions/cw-1/mnt/my-repo",
+        mode: "rw",
+        addedAt: new Date().toISOString(),
+      });
+      const mountCall = receivedCalls.find((c) => c.method === "mountPath");
+      expect(mountCall?.params.shareName).toBe("my-repo");
+      expect(mountCall?.params.name).toBe("my-repo");
+
+      // Verify server-pushed notification (no id) reaches onEvent
+      serverSockets[0]?.write(
+        encodeVmProtoFrame({
+          jsonrpc: "2.0",
+          method: "fs_delete_blocked",
+          params: {
+            sessionId: "cw-1",
+            shareName: "my-repo",
+            path: "/sessions/cw-1/mnt/my-repo/README.md",
+          },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      expect(receivedEvents).toHaveLength(1);
+      expect(receivedEvents[0].method).toBe("fs_delete_blocked");
+      expect(receivedEvents[0].params.shareName).toBe("my-repo");
+    } finally {
+      client.dispose();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+});

@@ -1125,6 +1125,7 @@ export class CoworkManager {
     };
     this.schedules.set(item.id, item);
     this.saveSchedules();
+    void this.deps.opsDaemon.syncSchedule(item).catch(() => undefined);
     return { ...item };
   }
 
@@ -1133,12 +1134,14 @@ export class CoworkManager {
     if (!item) throw new Error(`Schedule not found: ${scheduleId}`);
     item.enabled = enabled;
     this.saveSchedules();
+    void this.deps.opsDaemon.syncSchedule(item).catch(() => undefined);
     return { ...item };
   }
 
   deleteSchedule(scheduleId: string): { ok: boolean } {
     this.schedules.delete(scheduleId);
     this.saveSchedules();
+    void this.deps.opsDaemon.deleteDaemonSchedule(scheduleId).catch(() => undefined);
     return { ok: true };
   }
 

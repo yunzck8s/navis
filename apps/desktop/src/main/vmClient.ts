@@ -22,11 +22,28 @@ export interface VmProtoRpcRequest {
 
 export interface VmProtoRpcResponse {
   jsonrpc: "2.0";
-  id?: number;
+  id?: number | null;
   method?: string;
   params?: Record<string, unknown>;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
+}
+
+export interface VmDiagnostics {
+  serviceVersion?: string;
+  platform?: string;
+  hyperVAvailable?: boolean;
+  vmComputeRunning?: boolean;
+  vmmsRunning?: boolean;
+  bundleReady?: boolean;
+  bundleDir?: string;
+  missingArtifacts?: string[];
+  vmState?: string;
+  guestConnected?: boolean;
+  activeShares?: number;
+  activeProcesses?: number;
+  errorCode?: string;
+  actionableHint?: string;
 }
 
 /**
@@ -136,6 +153,8 @@ export class VmClient {
   private readonly stateFilePath?: string;
   private readonly onEvent?: (method: string, params: Record<string, unknown>) => void;
   private socket: net.Socket | null = null;
+  private connectPromise: Promise<void> | null = null;
+  private eventsSubscribed = false;
   private decoder = new VmProtoFrameDecoder();
   private rpcId = 0;
   private readonly pending = new Map<
@@ -153,6 +172,10 @@ export class VmClient {
     this.stateFilePath = opts.stateFilePath;
     this.onEvent = opts.onEvent;
     this.loadPersistedState();
+  }
+
+  get isEventsSubscribed(): boolean {
+    return this.eventsSubscribed;
   }
 
   getExecutionMode(): { mode: ExecutionMode; localExecConsented: boolean } {
@@ -189,39 +212,36 @@ export class VmClient {
     timeoutMs = 5000,
   ): Promise<unknown> {
     await this.ensureConnected(timeoutMs);
-    const id = ++this.rpcId;
-    const frame = encodeVmProtoFrame({
-      jsonrpc: "2.0",
-      id,
-      method,
-      params: params ?? {},
-    } satisfies VmProtoRpcRequest);
+    return this.sendRpc(method, params, timeoutMs);
+  }
 
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`vmproto RPC "${method}" timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+  async subscribeEvents(
+    events?: string[],
+    timeoutMs = 3000,
+  ): Promise<{ subscribed: boolean }> {
+    await this.ensureConnected(timeoutMs);
+    const params = events && events.length > 0 ? { events } : {};
+    const res = (await this.sendRpc("subscribeEvents", params, timeoutMs)) as {
+      subscribed?: boolean;
+    };
+    const subscribed = Boolean(res?.subscribed ?? true);
+    this.eventsSubscribed = subscribed;
+    return { subscribed };
+  }
 
-      this.pending.set(id, {
-        resolve: (val) => {
-          clearTimeout(timer);
-          resolve(val);
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-
-      this.socket?.write(frame, (err) => {
-        if (err) {
-          clearTimeout(timer);
-          this.pending.delete(id);
-          reject(err);
-        }
-      });
-    });
+  async getDiagnostics(timeoutMs = 2000): Promise<VmDiagnostics> {
+    try {
+      const res = (await this.call("diagnostics", {}, timeoutMs)) as VmDiagnostics;
+      if (res && typeof res === "object") {
+        return res;
+      }
+    } catch {
+      const res = (await this.call("status", {}, timeoutMs)) as VmDiagnostics;
+      if (res && typeof res === "object") {
+        return res;
+      }
+    }
+    return {};
   }
 
   async getStatus(): Promise<VmStatus> {
@@ -230,9 +250,10 @@ export class VmClient {
         ? process.platform
         : "linux";
 
-    const hypervisor = this.probeHypervisor();
-    const bundleDisks = this.inspectBundleDisks();
-    const bundleReady = bundleDisks.every((d) => d.exists);
+    let hypervisor = this.probeHypervisor();
+    let effectiveBundleDir = this.bundleDir;
+    let bundleDisks = this.inspectBundleDisks(effectiveBundleDir);
+    let bundleReady = bundleDisks.every((d) => d.exists);
 
     let serviceConnected = false;
     let serviceDetail = `Pipe not reachable at ${this.pipePath}`;
@@ -241,25 +262,54 @@ export class VmClient {
     let hostMemoryMb: number | undefined = Math.round(
       os.totalmem() / (1024 * 1024),
     );
+    let diagHint: string | undefined;
 
     try {
-      const runningRes = (await this.call("isRunning", {}, 1500)) as
-        | { running?: boolean }
-        | boolean;
-      serviceConnected = true;
-      serviceDetail = `Connected to ${this.pipePath}`;
-      vmRunning =
-        typeof runningRes === "boolean"
-          ? runningRes
-          : Boolean(runningRes?.running);
+      const diag = await this.getDiagnostics(1500).catch(() => null);
+      if (diag && (diag.vmState !== undefined || diag.serviceVersion !== undefined)) {
+        serviceConnected = true;
+        serviceDetail = `Connected to ${this.pipePath}${diag.serviceVersion ? ` (v${diag.serviceVersion})` : ""}`;
+        vmRunning = diag.vmState === "running";
+        guestConnected = Boolean(diag.guestConnected);
 
-      const guestRes = (await this.call("isGuestConnected", {}, 1500).catch(
-        () => false,
-      )) as { connected?: boolean } | boolean;
-      guestConnected =
-        typeof guestRes === "boolean"
-          ? guestRes
-          : Boolean(guestRes?.connected);
+        if (typeof diag.hyperVAvailable === "boolean") {
+          const vmcomputeState = diag.vmComputeRunning ? "Running" : "Stopped";
+          const vmmsState = diag.vmmsRunning ? "Running" : "Stopped";
+          hypervisor = {
+            available: diag.hyperVAvailable && Boolean(diag.vmComputeRunning),
+            detail: `Hyper-V (vmcompute: ${vmcomputeState}, vmms: ${vmmsState})`,
+          };
+        }
+
+        if (diag.bundleDir) {
+          effectiveBundleDir = diag.bundleDir;
+          bundleDisks = this.inspectBundleDisks(effectiveBundleDir);
+        }
+        if (typeof diag.bundleReady === "boolean") {
+          bundleReady = diag.bundleReady;
+        }
+        if (diag.actionableHint) {
+          diagHint = diag.actionableHint;
+        }
+      } else {
+        const runningRes = (await this.call("isRunning", {}, 1500)) as
+          | { running?: boolean }
+          | boolean;
+        serviceConnected = true;
+        serviceDetail = `Connected to ${this.pipePath}`;
+        vmRunning =
+          typeof runningRes === "boolean"
+            ? runningRes
+            : Boolean(runningRes?.running);
+
+        const guestRes = (await this.call("isGuestConnected", {}, 1500).catch(
+          () => false,
+        )) as { connected?: boolean } | boolean;
+        guestConnected =
+          typeof guestRes === "boolean"
+            ? guestRes
+            : Boolean(guestRes?.connected);
+      }
 
       const memRes = (await this.call("getHostMemory", {}, 1500).catch(
         () => null,
@@ -276,6 +326,8 @@ export class VmClient {
     let actionableHint: string;
     if (vmRunning && guestConnected) {
       actionableHint = "Linux Micro-VM Sandbox is running and ready for isolated Cowork sessions.";
+    } else if (diagHint) {
+      actionableHint = diagHint;
     } else if (!hypervisor.available) {
       actionableHint =
         platform === "win32"
@@ -302,7 +354,7 @@ export class VmClient {
       serviceConnected,
       serviceDetail,
       bundleReady,
-      bundleDir: this.bundleDir,
+      bundleDir: effectiveBundleDir,
       bundleDisks,
       vmRunning,
       guestConnected,
@@ -312,7 +364,14 @@ export class VmClient {
   }
 
   async startVM(): Promise<VmStatus> {
-    await this.call("startVM", { bundleDir: this.bundleDir }, 30000);
+    await this.call("configure", { bundleDir: this.bundleDir }, 5000).catch(
+      () => undefined,
+    );
+    await this.call(
+      "startVM",
+      { waitForGuest: true, timeoutMs: 25000 },
+      30000,
+    );
     return this.getStatus();
   }
 
@@ -324,6 +383,7 @@ export class VmClient {
   async mountPath(sessionId: string, mount: FolderMount): Promise<unknown> {
     return this.call("mountPath", {
       sessionId,
+      shareName: mount.name,
       name: mount.name,
       hostPath: mount.hostPath,
       guestPath: mount.vmPath,
@@ -333,6 +393,7 @@ export class VmClient {
 
   async spawnInVm(params: {
     sessionId: string;
+    processId?: string;
     command: string;
     args: string[];
     cwd: string;
@@ -345,15 +406,37 @@ export class VmClient {
     return { processId: res?.processId || res?.id || params.sessionId };
   }
 
-  async writeStdinToVm(processId: string, data: string): Promise<void> {
-    await this.call("writeStdin", { processId, data }, 5000);
+  async writeStdinToVm(
+    processId: string,
+    data: string,
+    opts?: { encoding?: "utf8" | "base64"; eof?: boolean },
+  ): Promise<void> {
+    await this.call(
+      "writeStdin",
+      {
+        processId,
+        data,
+        ...(opts?.encoding ? { encoding: opts.encoding } : {}),
+        ...(opts?.eof !== undefined ? { eof: opts.eof } : {}),
+      },
+      5000,
+    );
   }
 
-  async killInVm(processId: string): Promise<void> {
-    await this.call("kill", { processId }, 5000);
+  async killInVm(processId: string, signal?: string): Promise<void> {
+    await this.call(
+      "kill",
+      {
+        processId,
+        ...(signal ? { signal } : {}),
+      },
+      5000,
+    );
   }
 
   dispose(): void {
+    this.eventsSubscribed = false;
+    this.connectPromise = null;
     if (this.socket) {
       this.socket.destroy();
       this.socket = null;
@@ -364,12 +447,60 @@ export class VmClient {
     this.pending.clear();
   }
 
+  private sendRpc(
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs = 5000,
+  ): Promise<unknown> {
+    const sock = this.socket;
+    if (!sock || sock.destroyed) {
+      return Promise.reject(new Error("VM service pipe is not connected"));
+    }
+
+    const id = ++this.rpcId;
+    const frame = encodeVmProtoFrame({
+      jsonrpc: "2.0",
+      id,
+      method,
+      params: params ?? {},
+    } satisfies VmProtoRpcRequest);
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`vmproto RPC "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      sock.write(frame, (err) => {
+        if (err) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          reject(err);
+        }
+      });
+    });
+  }
+
   private ensureConnected(timeoutMs: number): Promise<void> {
     if (this.socket && !this.socket.destroyed) {
       return Promise.resolve();
     }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
 
-    return new Promise((resolve, reject) => {
+    const p = new Promise<void>((resolve, reject) => {
       const sock = net.createConnection(this.pipePath);
       const timer = setTimeout(() => {
         sock.destroy();
@@ -380,7 +511,21 @@ export class VmClient {
         clearTimeout(timer);
         this.socket = sock;
         this.decoder = new VmProtoFrameDecoder();
-        resolve();
+        this.eventsSubscribed = false;
+
+        // Subscribe to server-pushed vmproto events (`stdout`, `stderr`, `exit`,
+        // `fs_delete_blocked`, `vm_state_changed`) immediately upon connecting.
+        this.sendRpc("subscribeEvents", {}, Math.min(timeoutMs, 2000))
+          .then((res) => {
+            const r = res as { subscribed?: boolean } | null;
+            this.eventsSubscribed = Boolean(r?.subscribed ?? true);
+            resolve();
+          })
+          .catch(() => {
+            // Minimal mock servers or older peers may not implement subscribeEvents;
+            // keep the connection open cleanly.
+            resolve();
+          });
       });
 
       sock.on("data", (chunk: Buffer) => {
@@ -398,6 +543,7 @@ export class VmClient {
         clearTimeout(timer);
         if (this.socket === sock) {
           this.socket = null;
+          this.eventsSubscribed = false;
         }
         reject(err);
       });
@@ -405,17 +551,25 @@ export class VmClient {
       sock.on("close", () => {
         if (this.socket === sock) {
           this.socket = null;
+          this.eventsSubscribed = false;
         }
-        for (const p of this.pending.values()) {
-          p.reject(new Error("VM service pipe disconnected"));
+        for (const pending of this.pending.values()) {
+          pending.reject(new Error("VM service pipe disconnected"));
         }
         this.pending.clear();
       });
+    }).finally(() => {
+      if (this.connectPromise === p) {
+        this.connectPromise = null;
+      }
     });
+
+    this.connectPromise = p;
+    return p;
   }
 
   private handleFrame(msg: VmProtoRpcResponse): void {
-    if (msg.id !== undefined) {
+    if (msg.id !== undefined && msg.id !== null) {
       const pending = this.pending.get(msg.id);
       if (!pending) return;
       this.pending.delete(msg.id);
@@ -434,13 +588,13 @@ export class VmClient {
     }
   }
 
-  private inspectBundleDisks(): VmBundleDiskStatus[] {
+  private inspectBundleDisks(dir = this.bundleDir): VmBundleDiskStatus[] {
     const names =
       process.platform === "win32"
         ? REQUIRED_BUNDLE_DISKS_WIN
         : REQUIRED_BUNDLE_DISKS_UNIX;
     return names.map((name) => {
-      const fullPath = path.join(this.bundleDir, name);
+      const fullPath = path.join(dir, name);
       if (fs.existsSync(fullPath)) {
         try {
           const st = fs.statSync(fullPath);

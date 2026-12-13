@@ -446,7 +446,7 @@ FROM model_profiles ORDER BY is_default DESC, created_at ASC, id ASC`)
 	}
 	defer rows.Close()
 
-	var out []ModelProfile
+	out := make([]ModelProfile, 0)
 	for rows.Next() {
 		p, err := scanProfile(rows)
 		if err != nil {
@@ -563,7 +563,7 @@ FROM sessions ORDER BY updated_at DESC`)
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Session
+	out := make([]Session, 0)
 	for rows.Next() {
 		sess, err := scanSession(rows)
 		if err != nil {
@@ -634,7 +634,7 @@ FROM messages WHERE session_id = ? ORDER BY created_at ASC`, sessionID)
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Message
+	out := make([]Message, 0)
 	for rows.Next() {
 		var m Message
 		var tc, meta, created string
@@ -709,7 +709,7 @@ FROM approvals ORDER BY created_at DESC LIMIT 200`)
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Approval
+	out := make([]Approval, 0)
 	for rows.Next() {
 		a, err := scanApproval(rows)
 		if err != nil {
@@ -781,7 +781,7 @@ FROM audit_logs ORDER BY id DESC LIMIT ?`, limit)
 		return nil, err
 	}
 	defer rows.Close()
-	var out []AuditLog
+	out := make([]AuditLog, 0)
 	for rows.Next() {
 		var l AuditLog
 		var created string
@@ -818,7 +818,9 @@ INSERT INTO token_usage (
 }
 
 func (s *Store) GetUsageSummary(ctx context.Context) (UsageSummary, error) {
-	var summary UsageSummary
+	summary := UsageSummary{
+		ByProfile: make([]UsageByProfile, 0),
+	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT profile_id, provider, model, COUNT(*), COALESCE(SUM(input_tokens),0),
        COALESCE(SUM(output_tokens),0), COALESCE(SUM(estimated_cost_usd),0)
@@ -905,7 +907,7 @@ FROM schedules ORDER BY created_at DESC`)
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Schedule
+	out := make([]Schedule, 0)
 	for rows.Next() {
 		sc, err := scanSchedule(rows)
 		if err != nil {

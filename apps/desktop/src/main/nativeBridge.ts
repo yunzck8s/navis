@@ -2,6 +2,9 @@ import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const nativeBridgeDir = path.dirname(fileURLToPath(import.meta.url));
 
 export interface SystemProxyConfig {
   enabled: boolean;
@@ -364,11 +367,17 @@ export function getNativeBridge(): NavisNativeAddon {
     "@navis/native",
     path.resolve(process.cwd(), "packages/navis-native/index.js"),
     path.resolve(process.cwd(), "../../packages/navis-native/index.js"),
+    path.resolve(nativeBridgeDir, "../../../../packages/navis-native/index.js"),
+    path.resolve(nativeBridgeDir, "../../../../../packages/navis-native/index.js"),
+    path.resolve(nativeBridgeDir, "../../../packages/navis-native/index.js"),
+    ...(process.resourcesPath
+      ? [path.join(process.resourcesPath, "app.asar.unpacked", "node_modules", "@navis", "native", "index.js")]
+      : []),
   ];
 
   for (const spec of candidateSpecifiers) {
     try {
-      if (spec.includes("packages") && !fs.existsSync(spec)) {
+      if (spec !== "@navis/native" && !fs.existsSync(spec)) {
         continue;
       }
       const loaded = req(spec) as Record<string, unknown>;

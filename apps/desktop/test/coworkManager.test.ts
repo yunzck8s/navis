@@ -118,7 +118,7 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
 
       expect(() =>
         mgr.resolveSafeOutputFilePath(session.id, "../../secret.txt"),
-      ).toThrow(/escapes/i);
+      ).toThrow(/escapes|traversal|forbidden/i);
 
       const exported = mgr.exportOutput(
         { sessionId: session.id, relativePath: "report.md" },

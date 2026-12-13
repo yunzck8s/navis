@@ -3,3 +3,11 @@
 bin
 frontend/dist
 frontend/node_modules
+node_modules/
+apps/desktop/out/
+apps/desktop/dist/
+apps/desktop/release/
+packages/navis-native/target/
+packages/navis-native/*.node
+services/bin/
+services/**/*.exe

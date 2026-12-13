@@ -276,7 +276,7 @@ navis/
 #### 4) `services/ops-daemon`（Electron 托管 Go AI & 运维 Sidecar）
 - **生命周期与鉴权**：由 Electron Main 拉起（`--addr=127.0.0.1:0`、`--gateway-addr=` 可选虚拟网关监听、`--data-dir=`、`--token=`），启动后向 stdout 输出单行 JSON 握手 `{"addr":"...","token":"..."}`；所有 `/api/*`、`/ws`、`/mcp` 端点强制校验 Bearer Token 与 Origin。
 - **内嵌多协议 LLM 网关（`internal/gateway`）**：
-  - 优先直接嵌入 **`github.com/maximhq/bifrost/core`**（纯 Go、Apache-2.0、零 Python 依赖）；若特定 Go/Windows 工具链版本存在构建不兼容，则提供完全同接口的纯 Go 生产级多协议网关实现（原生 Anthropic `/v1/messages` 零损耗直通 + OpenAI `/v1/responses` 与 `/v1/chat/completions` 双向 SSE 协议垫片 + Fallback + 用量统计）；
+  - 评估了 `github.com/maximhq/bifrost/core`（`v1.15.2`–`v1.20.0` 在 `go.mod` 中声明了 `go 1.27.3`/`go 1.27.4`，高于本工作区 Go `1.26.0` 工具链，且引入 `bytedance/sonic` 与多云 SDK 依赖树）；因此 `services/ops-daemon/internal/gateway` 当前提供完全同接口、零 CGo 的纯 Go 生产级多协议网关实现（原生 Anthropic `/v1/messages` 零损耗直通 + OpenAI `/v1/responses` 与 `/v1/chat/completions` 双向 JSON/SSE 协议垫片含 `tool_use`/`tool_calls` + 自动 Fallback 链 + 用量与费用归因），后续工具链升级至 Go 1.27+ 后可平滑对接或替换；
   - 为每个会话签发独立 256-bit 短效 Lease Token（`/proxy/<profileId>/...`），收到请求后仅在宿主机内存中替换真实上游 API Key 转发，会话结束立即吊销。
 - **内置本地 MCP Server（`internal/mcp`）**：
   - 基于 `github.com/modelcontextprotocol/go-sdk` 暴露 Streamable HTTP 端点 `/mcp`（校验 Bearer Token + `X-Navis-Session-Id`）；
@@ -391,5 +391,5 @@ navis/
 
 - **Electron & 前端侧**：`Electron` + `@electron/fuses` + `electron-vite` (Vite/Rolldown) + `electron-builder`、`React 19` + `TypeScript 5` + `Tailwind CSS v4` + `lucide-react` + `Zustand` + `Zod` + `Vitest`（Phase 1-Ops 合入 `dockview`、`@xterm/xterm` WebGL 池、`monaco-editor`、`@tanstack/react-virtual`）。
 - **Rust 侧（`packages/navis-native`）**：`napi` + `napi-derive`、`windows` crate（File/JobObject/DPAPI/WinINet/CryptoAPI）。
-- **Go 侧（`services/`，以零 CGo 为第一原则）**：`github.com/maximhq/bifrost/core`（多协议 LLM 网关）、`github.com/modelcontextprotocol/go-sdk`（MCP Server）、`modernc.org/sqlite`（纯 Go SQLite WAL）、`github.com/coder/websocket`、`github.com/Microsoft/go-winio`（Windows Named Pipe）、`github.com/containers/gvisor-tap-vsock`（用户态网络栈）、`github.com/hanwen/go-fuse/v2`（Linux FUSE）；Phase 1-Ops 合入 `k8s.io/client-go`、`helm.sh/helm/v4`、`sigs.k8s.io/kustomize/api`、`golang.org/x/crypto/ssh`、`github.com/pkg/sftp/v2`。
+- **Go 侧（`services/`，以零 CGo 为第一原则）**：零 CGo 纯 Go 多协议 LLM 网关（Bifrost 同接口实现；因 `github.com/maximhq/bifrost/core@v1.15+` 声明 `go 1.27`，当前以零外部依赖纯 Go 实现覆盖原生直通、双向 SSE 转换、Fallback 与 Lease Token）、`github.com/modelcontextprotocol/go-sdk`（MCP Server）、`modernc.org/sqlite`（纯 Go SQLite WAL）、`github.com/coder/websocket`、`github.com/Microsoft/go-winio`（Windows Named Pipe）、`github.com/containers/gvisor-tap-vsock`（用户态网络栈）、`github.com/hanwen/go-fuse/v2`（Linux FUSE）；Phase 1-Ops 合入 `k8s.io/client-go`、`helm.sh/helm/v4`、`sigs.k8s.io/kustomize/api`、`golang.org/x/crypto/ssh`、`github.com/pkg/sftp/v2`。
 - **Swift 侧（`packages/navis-swift`）**：Apple `Virtualization.framework`（Swift Package Manager，macOS 13+）。

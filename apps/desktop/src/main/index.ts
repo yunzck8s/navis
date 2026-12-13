@@ -26,8 +26,7 @@ import type {
   StallWorkerOutboundMessage,
 } from "../workers/workerMessages.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const mainDir = path.dirname(fileURLToPath(import.meta.url));
 
 // Must be called before app.whenReady() so `navis-file://` works inside sandboxed renderer.
 protocol.registerSchemesAsPrivileged([
@@ -53,7 +52,7 @@ function wrapUtilityProcess<TIn, TOut>(
   workerRelPath: string,
   serviceName: string,
 ): WorkerPortLike<TIn, TOut> | undefined {
-  const fullPath = path.join(__dirname, workerRelPath);
+  const fullPath = path.join(mainDir, workerRelPath);
   if (!fs.existsSync(fullPath)) {
     console.warn(`[navis:main] Worker script not found: ${fullPath}`);
     return undefined;
@@ -124,7 +123,7 @@ function createMainWindow(): { win: BrowserWindow; material: "mica" | "vibrancy"
     ...(isWin ? { backgroundMaterial: "mica" as const } : {}),
     ...(isMac ? { vibrancy: "sidebar" as const } : {}),
     webPreferences: {
-      preload: path.join(__dirname, "../preload/index.cjs"),
+      preload: path.join(mainDir, "../preload/index.cjs"),
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
@@ -156,7 +155,7 @@ function createMainWindow(): { win: BrowserWindow; material: "mica" | "vibrancy"
   if (process.env.ELECTRON_RENDERER_URL) {
     void win.loadURL(process.env.ELECTRON_RENDERER_URL);
   } else {
-    void win.loadFile(path.join(__dirname, "../renderer/index.html"));
+    void win.loadFile(path.join(mainDir, "../renderer/index.html"));
   }
 
   return { win, material };

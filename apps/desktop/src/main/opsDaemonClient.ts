@@ -3,19 +3,26 @@ import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import type {
   ApprovalDecision,
+  AuthHeaderMode,
   ExecutionMode,
+  HarnessKind,
   ModelProfile,
+  ModelTrack,
   PendingApproval,
   SaveModelProfileRequest,
+  ScheduleItem,
   TestModelProfileResult,
   UsageLedgerEntry,
   UsageSummary,
 } from "@navis/ipc-contract";
 import { getDefaultModelProfiles } from "./authEnvBuilder.js";
 import { getNativeBridge } from "./nativeBridge.js";
+
+const opsDaemonClientDir = path.dirname(fileURLToPath(import.meta.url));
 
 export interface OpsDaemonCallbacks {
   onMcpApprovalRequested?: (approval: PendingApproval) => void;
@@ -39,22 +46,157 @@ export interface ProxyLease {
   mcpToken?: string;
 }
 
+interface RawRemoteProfile {
+  id: string;
+  name?: string;
+  track?: string;
+  provider?: string;
+  harness?: string;
+  protocol?: string;
+  baseUrl?: string;
+  model?: string;
+  availableModels?: string[];
+  authHeader?: string;
+  hasApiKey?: boolean;
+  isPreset?: boolean;
+  description?: string;
+  codingPlanTag?: string;
+  metadata?: Record<string, string>;
+}
+
+interface RawRemoteUsageRow {
+  profileId?: string;
+  profileName?: string;
+  provider?: string;
+  model?: string;
+  requests?: number;
+  requestCount?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  estimatedCostUsd?: number;
+}
+
+interface RawRemoteUsageSummary {
+  totalRequests?: number;
+  totalInputTokens?: number;
+  totalOutputTokens?: number;
+  totalEstimatedCostUsd?: number;
+  totalCostUsd?: number;
+  byProfile?: RawRemoteUsageRow[] | null;
+}
+
+export interface DaemonScheduleRecord {
+  id: string;
+  name: string;
+  cronExpr: string;
+  prompt: string;
+  profileId: string;
+  workspaceDir?: string;
+  readOnly: boolean;
+  enabled: boolean;
+  lastRunAt?: string;
+  nextRunAt?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+const BUILTIN_GO_PRESET_IDS = new Set([
+  "claude-subscription",
+  "chatgpt-codex-subscription",
+  "anthropic-api",
+  "openai-api",
+  "deepseek",
+  "kimi",
+  "zhipu-glm",
+  "qwen",
+  "minimax",
+  "openrouter",
+  "ollama-local",
+  "external-gateway",
+  "external-gateway-default",
+]);
+
+function normalizeProtocolToClient(
+  raw?: string,
+): ModelProfile["protocol"] {
+  switch (raw) {
+    case "native-cli":
+    case "cli-native":
+      return "cli-native";
+    case "openai-chat":
+      return "openai-chat";
+    case "openai-responses":
+      return "openai-responses";
+    default:
+      return "anthropic";
+  }
+}
+
+function normalizeProtocolToDaemon(
+  protocol: ModelProfile["protocol"],
+): string {
+  return protocol === "cli-native" ? "native-cli" : protocol;
+}
+
+function normalizeAuthHeader(raw?: string): AuthHeaderMode {
+  if (raw === "x-api-key" || raw === "none" || raw === "bearer") {
+    return raw;
+  }
+  return "bearer";
+}
+
+function parseAvailableModelsMeta(
+  rawList: string[] | undefined,
+  metaValue: string | undefined,
+  presetModels: string[] | undefined,
+  model: string,
+): string[] {
+  if (Array.isArray(rawList) && rawList.length > 0) {
+    return rawList;
+  }
+  if (metaValue) {
+    try {
+      const parsed = JSON.parse(metaValue) as unknown;
+      if (Array.isArray(parsed)) {
+        const strs = parsed.filter((v): v is string => typeof v === "string" && v.length > 0);
+        if (strs.length > 0) return strs;
+      }
+    } catch {
+      // ignore invalid JSON metadata
+    }
+  }
+  if (presetModels && presetModels.length > 0) {
+    return presetModels;
+  }
+  return model ? [model] : [];
+}
+
+function mapRiskLevel(raw: unknown): PendingApproval["riskLevel"] {
+  const s = String(raw ?? "").toLowerCase();
+  if (s === "low" || s === "read_only") return "low";
+  if (s === "medium") return "medium";
+  return "high";
+}
+
 /**
- * Connects to the Go `navis-ops-daemon` sidecar (Bifrost LLM gateway + built-in
- * MCP server + SQLite audit + Cron scheduler) when its binary is present, and
- * falls back cleanly to a persistent encrypted local store otherwise so dev &
- * unit tests always work seamlessly.
+ * Connects to the Go `navis-ops-daemon` sidecar (multi-protocol LLM gateway +
+ * built-in MCP server + SQLite audit + Cron scheduler) when its binary is
+ * present, and falls back cleanly to a persistent encrypted local store
+ * otherwise so dev & unit tests always work seamlessly.
  */
 export class OpsDaemonClient {
   private readonly dataDir: string;
   private readonly storePath: string;
   private readonly callbacks: OpsDaemonCallbacks;
   private readonly native = getNativeBridge();
+  private readonly presetById = new Map<string, ModelProfile>();
 
   private child: ChildProcess | null = null;
   private jobId?: string;
   private ws: WebSocket | null = null;
   private addr: string | null = null;
+  private gatewayAddr: string | null = null;
+  private mcpUrl: string | null = null;
   private token: string = randomBytes(24).toString("hex");
   private connected = false;
 
@@ -65,6 +207,9 @@ export class OpsDaemonClient {
     this.dataDir = dataDir;
     this.storePath = path.join(dataDir, "ops-fallback-store.json");
     this.callbacks = callbacks;
+    for (const preset of getDefaultModelProfiles()) {
+      this.presetById.set(preset.id, preset);
+    }
     this.loadLocalStore();
   }
 
@@ -76,14 +221,33 @@ export class OpsDaemonClient {
     return this.addr ?? undefined;
   }
 
+  get daemonToken(): string {
+    return this.token;
+  }
+
   getBuiltInMcpEndpoint(): { url: string; token: string } | null {
     if (!this.connected || !this.addr) {
       return null;
     }
     return {
-      url: `http://${this.addr}/mcp`,
+      url: this.mcpUrl || `http://${this.addr}/mcp`,
       token: this.token,
     };
+  }
+
+  async healthz(): Promise<{ status: string; service?: string } | null> {
+    if (!this.connected || !this.addr) {
+      return null;
+    }
+    try {
+      const res = await fetch(`http://${this.addr}/healthz`, {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as { status: string; service?: string };
+    } catch {
+      return null;
+    }
   }
 
   async start(): Promise<boolean> {
@@ -94,7 +258,9 @@ export class OpsDaemonClient {
 
     fs.mkdirSync(this.dataDir, { recursive: true });
     const daemonDataDir = path.join(this.dataDir, "ops-daemon");
+    const sessionsDir = path.join(this.dataDir, "sessions");
     fs.mkdirSync(daemonDataDir, { recursive: true });
+    fs.mkdirSync(sessionsDir, { recursive: true });
 
     try {
       const child = spawn(
@@ -102,6 +268,7 @@ export class OpsDaemonClient {
         [
           "--addr=127.0.0.1:0",
           `--data-dir=${daemonDataDir}`,
+          `--workspace-dir=${sessionsDir}`,
           `--token=${this.token}`,
         ],
         {
@@ -114,35 +281,54 @@ export class OpsDaemonClient {
         this.jobId = this.native.createProcessJob(child.pid, true);
       }
 
-      const started = await new Promise<{ addr: string; token: string } | null>(
-        (resolve) => {
-          const timer = setTimeout(() => resolve(null), 5000);
-          const rl = readline.createInterface({ input: child.stdout });
-          rl.once("line", (line) => {
-            clearTimeout(timer);
-            try {
-              const parsed = JSON.parse(line) as {
-                addr?: string;
-                token?: string;
-              };
-              if (parsed.addr) {
-                resolve({
-                  addr: parsed.addr,
-                  token: parsed.token || this.token,
-                });
-                return;
-              }
-            } catch {
-              // ignore non-json line
+      const started = await new Promise<{
+        addr: string;
+        token: string;
+        gatewayAddr?: string;
+        mcpUrl?: string;
+      } | null>((resolve) => {
+        let settled = false;
+        const finish = (
+          val: {
+            addr: string;
+            token: string;
+            gatewayAddr?: string;
+            mcpUrl?: string;
+          } | null,
+        ) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          rl.close();
+          resolve(val);
+        };
+
+        const timer = setTimeout(() => finish(null), 5000);
+        const rl = readline.createInterface({ input: child.stdout });
+        rl.once("line", (line) => {
+          try {
+            const parsed = JSON.parse(line) as {
+              addr?: string;
+              token?: string;
+              gatewayAddr?: string;
+              mcpUrl?: string;
+            };
+            if (parsed.addr) {
+              finish({
+                addr: parsed.addr,
+                token: parsed.token || this.token,
+                gatewayAddr: parsed.gatewayAddr || undefined,
+                mcpUrl: parsed.mcpUrl || undefined,
+              });
+              return;
             }
-            resolve(null);
-          });
-          child.once("exit", () => {
-            clearTimeout(timer);
-            resolve(null);
-          });
-        },
-      );
+          } catch {
+            // ignore non-json line
+          }
+          finish(null);
+        });
+        child.once("exit", () => finish(null));
+      });
 
       if (!started) {
         this.stop();
@@ -151,6 +337,8 @@ export class OpsDaemonClient {
 
       this.addr = started.addr;
       this.token = started.token;
+      this.gatewayAddr = started.gatewayAddr ?? null;
+      this.mcpUrl = started.mcpUrl ?? `http://${started.addr}/mcp`;
       this.connected = true;
       this.connectWebSocket();
       return true;
@@ -178,17 +366,33 @@ export class OpsDaemonClient {
     }
     this.child = null;
     this.addr = null;
+    this.gatewayAddr = null;
+    this.mcpUrl = null;
   }
 
   async listProfiles(): Promise<ModelProfile[]> {
     if (this.connected && this.addr) {
       try {
-        const remote = await this.requestJson<ModelProfile[]>(
-          "GET",
-          "/api/profiles",
-        );
-        if (Array.isArray(remote) && remote.length > 0) {
-          return remote;
+        const remote = await this.requestJson<
+          RawRemoteProfile[] | { profiles?: RawRemoteProfile[] }
+        >("GET", "/api/profiles");
+        const rawList = Array.isArray(remote)
+          ? remote
+          : Array.isArray(remote?.profiles)
+            ? remote.profiles
+            : null;
+        if (rawList && rawList.length > 0) {
+          const normalized = rawList.map((raw) =>
+            this.normalizeRemoteProfile(raw),
+          );
+          for (const profile of normalized) {
+            const existing = this.localProfiles.get(profile.id);
+            this.localProfiles.set(profile.id, {
+              profile,
+              encryptedApiKey: existing?.encryptedApiKey,
+            });
+          }
+          return normalized;
         }
       } catch {
         // fall through to local store
@@ -202,10 +406,12 @@ export class OpsDaemonClient {
   async saveProfile(req: SaveModelProfileRequest): Promise<ModelProfile> {
     const id = req.id || `custom-${randomUUID().slice(0, 8)}`;
     const existing = this.localProfiles.get(id);
+    const preset = this.presetById.get(id);
+    const trimmedKey = req.apiKey?.trim();
 
     const encryptedApiKey =
-      req.apiKey && req.apiKey.trim().length > 0
-        ? this.native.encryptSecret(req.apiKey.trim())
+      trimmedKey && trimmedKey.length > 0
+        ? this.native.encryptSecret(trimmedKey)
         : existing?.encryptedApiKey;
 
     const hasApiKey =
@@ -227,24 +433,61 @@ export class OpsDaemonClient {
           ? req.availableModels
           : existing?.profile.availableModels?.length
             ? existing.profile.availableModels
-            : req.model
-              ? [req.model]
-              : [],
+            : preset?.availableModels?.length
+              ? preset.availableModels
+              : req.model
+                ? [req.model]
+                : [],
       authHeader: req.authHeader,
       hasApiKey,
-      isPreset: existing?.profile.isPreset ?? false,
-      description: req.description ?? existing?.profile.description,
-      codingPlanTag: req.codingPlanTag ?? existing?.profile.codingPlanTag,
+      isPreset:
+        existing?.profile.isPreset ??
+        preset?.isPreset ??
+        BUILTIN_GO_PRESET_IDS.has(id),
+      description:
+        req.description ?? existing?.profile.description ?? preset?.description,
+      codingPlanTag:
+        req.codingPlanTag ??
+        existing?.profile.codingPlanTag ??
+        preset?.codingPlanTag,
     };
 
     this.localProfiles.set(id, { profile, encryptedApiKey });
     this.saveLocalStore();
 
     if (this.connected && this.addr) {
-      await this.requestJson("POST", "/api/profiles", {
-        ...profile,
-        ...(req.apiKey ? { apiKey: req.apiKey } : {}),
-      }).catch(() => undefined);
+      const metadata: Record<string, string> = {
+        harness: profile.harness,
+        availableModels: JSON.stringify(profile.availableModels),
+        isPreset: String(profile.isPreset),
+      };
+      if (profile.description) metadata.description = profile.description;
+      if (profile.codingPlanTag) metadata.codingPlanTag = profile.codingPlanTag;
+
+      const remoteSaved = await this.requestJson<RawRemoteProfile>(
+        "POST",
+        "/api/profiles",
+        {
+          id: profile.id,
+          name: profile.name,
+          track: profile.track,
+          provider: profile.provider,
+          protocol: normalizeProtocolToDaemon(profile.protocol),
+          baseUrl: profile.baseUrl,
+          model: profile.model,
+          authHeader: profile.authHeader,
+          enabled: true,
+          metadata,
+          ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+        },
+      ).catch(() => null);
+
+      if (remoteSaved && remoteSaved.id) {
+        const normalized = this.normalizeRemoteProfile(remoteSaved);
+        this.localProfiles.set(id, { profile: normalized, encryptedApiKey });
+        this.saveLocalStore();
+        return normalized;
+      }
     }
 
     return profile;
@@ -254,18 +497,48 @@ export class OpsDaemonClient {
     const existing = this.localProfiles.get(id);
     if (existing?.profile.isPreset) {
       // Clear stored key rather than removing built-in preset
+      const cleared: ModelProfile = {
+        ...existing.profile,
+        hasApiKey:
+          existing.profile.track === "subscription" ||
+          existing.profile.authHeader === "none",
+      };
       this.localProfiles.set(id, {
-        profile: {
-          ...existing.profile,
-          hasApiKey:
-            existing.profile.track === "subscription" ||
-            existing.profile.authHeader === "none",
-        },
+        profile: cleared,
         encryptedApiKey: undefined,
       });
-    } else {
-      this.localProfiles.delete(id);
+      this.saveLocalStore();
+
+      if (this.connected && this.addr) {
+        await this.requestJson(
+          "DELETE",
+          `/api/profiles/${encodeURIComponent(id)}`,
+        ).catch(() => undefined);
+        await this.requestJson("POST", "/api/profiles", {
+          id: cleared.id,
+          name: cleared.name,
+          track: cleared.track,
+          provider: cleared.provider,
+          protocol: normalizeProtocolToDaemon(cleared.protocol),
+          baseUrl: cleared.baseUrl,
+          model: cleared.model,
+          authHeader: cleared.authHeader,
+          enabled: true,
+          metadata: {
+            harness: cleared.harness,
+            availableModels: JSON.stringify(cleared.availableModels),
+            isPreset: "true",
+            ...(cleared.description ? { description: cleared.description } : {}),
+            ...(cleared.codingPlanTag
+              ? { codingPlanTag: cleared.codingPlanTag }
+              : {}),
+          },
+        }).catch(() => undefined);
+      }
+      return { ok: true };
     }
+
+    this.localProfiles.delete(id);
     this.saveLocalStore();
 
     if (this.connected && this.addr) {
@@ -279,6 +552,32 @@ export class OpsDaemonClient {
 
   async testProfile(id: string): Promise<TestModelProfileResult> {
     const start = Date.now();
+
+    if (this.connected && this.addr) {
+      try {
+        const res = await this.requestJson<{
+          ok?: boolean;
+          latencyMs?: number;
+          statusCode?: number;
+          status?: number;
+          message?: string;
+        }>("POST", `/api/profiles/${encodeURIComponent(id)}/test`);
+        if (res && typeof res.ok === "boolean") {
+          return {
+            ok: res.ok,
+            latencyMs:
+              typeof res.latencyMs === "number"
+                ? res.latencyMs
+                : Date.now() - start,
+            statusCode: res.statusCode ?? res.status,
+            message: res.message ?? (res.ok ? "Connected." : "Probe failed."),
+          };
+        }
+      } catch {
+        // fallback to direct lightweight probe
+      }
+    }
+
     const record = this.localProfiles.get(id);
     if (!record) {
       return {
@@ -294,20 +593,6 @@ export class OpsDaemonClient {
         latencyMs: Date.now() - start,
         message: "Official CLI subscription profile uses local CLI authentication.",
       };
-    }
-
-    if (this.connected && this.addr) {
-      try {
-        const res = await this.requestJson<TestModelProfileResult>(
-          "POST",
-          `/api/profiles/${encodeURIComponent(id)}/test`,
-        );
-        if (res && typeof res.ok === "boolean") {
-          return res;
-        }
-      } catch {
-        // fallback to direct lightweight probe
-      }
     }
 
     if (!record.profile.baseUrl) {
@@ -340,7 +625,6 @@ export class OpsDaemonClient {
         signal: AbortSignal.timeout(5000),
       });
       const latencyMs = Date.now() - start;
-      // 200, 401/403/404/405 still tell us whether endpoint is reachable vs auth failed
       if (response.ok) {
         return {
           ok: true,
@@ -388,23 +672,49 @@ export class OpsDaemonClient {
       const res = await this.requestJson<{
         token?: string;
         leaseToken?: string;
+        proxyPath?: string;
         proxyUrl?: string;
       }>("POST", "/api/leases", { sessionId, profileId });
       const leaseToken = res.leaseToken || res.token;
       if (!leaseToken) return null;
 
-      const port = this.addr.split(":").pop() || "8080";
+      const targetAddr =
+        executionMode === "vm" && this.gatewayAddr
+          ? this.gatewayAddr
+          : this.addr;
+      const port = targetAddr.split(":").pop() || "8080";
       const host = executionMode === "vm" ? "192.168.127.254" : "127.0.0.1";
+      const proxyPath =
+        res.proxyPath && res.proxyPath.startsWith("/")
+          ? res.proxyPath
+          : `/proxy/${encodeURIComponent(profileId)}`;
+
       return {
         leaseToken,
-        proxyBaseUrl:
-          res.proxyUrl ||
-          `http://${host}:${port}/proxy/${encodeURIComponent(profileId)}`,
-        mcpUrl: `http://${host}:${port}/mcp`,
+        proxyBaseUrl: res.proxyUrl || `http://${host}:${port}${proxyPath}`,
+        mcpUrl:
+          executionMode === "vm"
+            ? `http://${host}:${port}/mcp`
+            : this.mcpUrl || `http://${host}:${port}/mcp`,
         mcpToken: this.token,
       };
     } catch {
       return null;
+    }
+  }
+
+  async revokeLease(leaseToken: string): Promise<boolean> {
+    if (!this.connected || !this.addr || !leaseToken) {
+      return false;
+    }
+    try {
+      const res = await this.requestJson<{ revoked?: boolean }>(
+        "DELETE",
+        `/api/leases/${encodeURIComponent(leaseToken)}`,
+      );
+      return Boolean(res?.revoked);
+    } catch {
+      return false;
     }
   }
 
@@ -428,18 +738,94 @@ export class OpsDaemonClient {
     if (!this.connected || !this.addr) {
       return false;
     }
+    const wireDecision =
+      decision === "deny"
+        ? "deny"
+        : decision === "allow_always"
+          ? "allow_always"
+          : "allow";
     try {
       await this.requestJson(
         "POST",
         `/api/approvals/${encodeURIComponent(approvalId)}/decide`,
         {
-          decision: decision === "deny" ? "deny" : "allow",
+          decision: wireDecision,
+          note: reason ?? "",
           reason,
         },
       );
       return true;
     } catch {
       return false;
+    }
+  }
+
+  async listDaemonSchedules(): Promise<DaemonScheduleRecord[]> {
+    if (!this.connected || !this.addr) {
+      return [];
+    }
+    try {
+      const res = await this.requestJson<{ schedules?: DaemonScheduleRecord[] }>(
+        "GET",
+        "/api/schedules",
+      );
+      return Array.isArray(res?.schedules) ? res.schedules : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async syncSchedule(item: ScheduleItem): Promise<DaemonScheduleRecord | null> {
+    if (!this.connected || !this.addr) {
+      return null;
+    }
+    try {
+      return await this.requestJson<DaemonScheduleRecord>(
+        "POST",
+        "/api/schedules",
+        {
+          id: item.id,
+          name: item.name,
+          cronExpr: item.cron,
+          prompt: item.prompt,
+          profileId: item.profileId,
+          readOnly: true,
+          enabled: item.enabled,
+        },
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  async deleteDaemonSchedule(scheduleId: string): Promise<boolean> {
+    if (!this.connected || !this.addr) {
+      return false;
+    }
+    try {
+      await this.requestJson(
+        "DELETE",
+        `/api/schedules/${encodeURIComponent(scheduleId)}`,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async runDaemonSchedule(
+    scheduleId: string,
+  ): Promise<DaemonScheduleRecord | null> {
+    if (!this.connected || !this.addr) {
+      return null;
+    }
+    try {
+      return await this.requestJson<DaemonScheduleRecord>(
+        "POST",
+        `/api/schedules/${encodeURIComponent(scheduleId)}/run`,
+      );
+    } catch {
+      return null;
     }
   }
 
@@ -469,9 +855,48 @@ export class OpsDaemonClient {
   async getUsageSummary(): Promise<UsageSummary> {
     if (this.connected && this.addr) {
       try {
-        const remote = await this.requestJson<UsageSummary>("GET", "/api/usage");
-        if (remote && Array.isArray(remote.byProfile)) {
-          return remote;
+        const remote = await this.requestJson<RawRemoteUsageSummary>(
+          "GET",
+          "/api/usage",
+        );
+        if (remote && typeof remote === "object") {
+          const rows = Array.isArray(remote.byProfile) ? remote.byProfile : [];
+          const byProfile: UsageLedgerEntry[] = rows.map((row) => {
+            const profileId = String(row.profileId ?? "unknown");
+            const localRec = this.localProfiles.get(profileId);
+            const fallbackName =
+              localRec?.profile.name ??
+              this.presetById.get(profileId)?.name ??
+              profileId;
+            return {
+              profileId,
+              profileName: row.profileName || fallbackName,
+              requests: Number(row.requests ?? row.requestCount ?? 0),
+              inputTokens: Number(row.inputTokens ?? 0),
+              outputTokens: Number(row.outputTokens ?? 0),
+              estimatedCostUsd: Number(row.estimatedCostUsd ?? 0),
+            };
+          });
+          return {
+            totalRequests: Number(
+              remote.totalRequests ??
+                byProfile.reduce((s, e) => s + e.requests, 0),
+            ),
+            totalInputTokens: Number(
+              remote.totalInputTokens ??
+                byProfile.reduce((s, e) => s + e.inputTokens, 0),
+            ),
+            totalOutputTokens: Number(
+              remote.totalOutputTokens ??
+                byProfile.reduce((s, e) => s + e.outputTokens, 0),
+            ),
+            totalEstimatedCostUsd: Number(
+              remote.totalEstimatedCostUsd ??
+                remote.totalCostUsd ??
+                byProfile.reduce((s, e) => s + e.estimatedCostUsd, 0),
+            ),
+            byProfile,
+          };
         }
       } catch {
         // fall through
@@ -491,6 +916,87 @@ export class OpsDaemonClient {
     };
   }
 
+  private normalizeRemoteProfile(raw: RawRemoteProfile): ModelProfile {
+    const id = String(raw.id);
+    const meta = raw.metadata ?? {};
+    const preset = this.presetById.get(id);
+    const localRec = this.localProfiles.get(id)?.profile;
+
+    let track: ModelTrack = "api-key";
+    let inferredCodingPlanTag: string | undefined;
+    if (raw.track === "subscription") {
+      track = "subscription";
+    } else if (raw.track === "external-gateway") {
+      track = "external-gateway";
+    } else if (raw.track === "coding-plan") {
+      track = "api-key";
+      inferredCodingPlanTag = "Coding Plan";
+    } else {
+      track = "api-key";
+    }
+
+    const protocol = normalizeProtocolToClient(raw.protocol ?? preset?.protocol);
+    const authHeader = normalizeAuthHeader(raw.authHeader ?? preset?.authHeader);
+
+    let harness: HarnessKind = "claude";
+    const metaHarness = raw.harness || meta.harness || meta.cli;
+    if (metaHarness === "codex" || metaHarness === "claude") {
+      harness = metaHarness;
+    } else if (preset?.harness) {
+      harness = preset.harness;
+    } else if (localRec?.harness) {
+      harness = localRec.harness;
+    } else if (protocol === "openai-responses") {
+      harness = "codex";
+    }
+
+    const model = raw.model ?? preset?.model ?? "";
+    const availableModels = parseAvailableModelsMeta(
+      raw.availableModels,
+      meta.availableModels,
+      preset?.availableModels ?? localRec?.availableModels,
+      model,
+    );
+
+    const hasApiKey =
+      track === "subscription" ||
+      authHeader === "none" ||
+      Boolean(raw.hasApiKey);
+
+    const isPreset =
+      typeof raw.isPreset === "boolean"
+        ? raw.isPreset
+        : meta.isPreset !== undefined
+          ? meta.isPreset === "true"
+          : Boolean(preset?.isPreset || BUILTIN_GO_PRESET_IDS.has(id));
+
+    return {
+      id,
+      name: raw.name || preset?.name || id,
+      track,
+      provider: raw.provider || preset?.provider || "custom",
+      harness,
+      protocol,
+      baseUrl: raw.baseUrl ?? preset?.baseUrl ?? "",
+      model,
+      availableModels,
+      authHeader,
+      hasApiKey,
+      isPreset,
+      description:
+        raw.description ??
+        meta.description ??
+        meta.note ??
+        preset?.description ??
+        localRec?.description,
+      codingPlanTag:
+        raw.codingPlanTag ??
+        meta.codingPlanTag ??
+        preset?.codingPlanTag ??
+        inferredCodingPlanTag,
+    };
+  }
+
   private discoverDaemonBinary(): string | null {
     const binName =
       process.platform === "win32" ? "navis-ops-daemon.exe" : "navis-ops-daemon";
@@ -498,6 +1004,8 @@ export class OpsDaemonClient {
       process.env.NAVIS_OPS_DAEMON_BIN,
       path.resolve(process.cwd(), "services/bin", binName),
       path.resolve(process.cwd(), "../../services/bin", binName),
+      path.resolve(opsDaemonClientDir, "../../../../services/bin", binName),
+      path.resolve(opsDaemonClientDir, "../../../services/bin", binName),
       path.resolve(process.cwd(), "../../services/ops-daemon", binName),
       ...(process.resourcesPath
         ? [path.join(process.resourcesPath, "bin", binName)]
@@ -524,6 +1032,7 @@ export class OpsDaemonClient {
           const parsed = JSON.parse(data.toString("utf8")) as {
             type?: string;
             event?: string;
+            sessionId?: string;
             approval?: PendingApproval;
             payload?: Record<string, unknown>;
           };
@@ -535,18 +1044,21 @@ export class OpsDaemonClient {
             if (raw && this.callbacks.onMcpApprovalRequested) {
               this.callbacks.onMcpApprovalRequested({
                 id: String(raw.id ?? randomUUID()),
-                sessionId: String(raw.sessionId ?? ""),
+                sessionId: String(raw.sessionId ?? parsed.sessionId ?? ""),
                 requestId: String(raw.requestId ?? raw.id ?? ""),
                 kind: "mcp_mutating",
                 toolName: String(raw.toolName ?? raw.tool ?? "mcp_tool"),
-                title: String(raw.title ?? "Approve Mutating MCP Operation"),
+                title: String(
+                  raw.title ??
+                    `Approve Mutating MCP Tool (${String(raw.toolName ?? raw.tool ?? "mcp_tool")})`,
+                ),
                 summary: String(raw.summary ?? raw.description ?? ""),
                 input: raw.input ?? {},
                 diffPreview:
                   typeof raw.diffPreview === "string"
                     ? raw.diffPreview
                     : undefined,
-                riskLevel: "high",
+                riskLevel: mapRiskLevel(raw.riskLevel),
                 createdAt:
                   typeof raw.createdAt === "string"
                     ? raw.createdAt
