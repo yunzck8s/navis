@@ -2,6 +2,8 @@ import { useState } from "react";
 import {
   Check,
   CheckCheck,
+  ChevronDown,
+  ChevronRight,
   HelpCircle,
   ShieldAlert,
   ShieldOff,
@@ -12,158 +14,208 @@ import type {
   PendingApproval,
   PendingDialog,
 } from "@navis/ipc-contract";
+import { formatToolAction } from "../lib/modelConfig";
 
 interface ApprovalCardProps {
   approval: PendingApproval;
-  onDecide: (approvalId: string, decision: ApprovalDecision, reason?: string) => void;
+  onDecide: (
+    approvalId: string,
+    decision: ApprovalDecision,
+    reason?: string,
+  ) => void;
 }
 
 export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
   const [denyReason, setDenyReason] = useState("");
+  const [detailsOpen, setDetailsOpen] = useState(Boolean(approval.diffPreview));
   const isRwdUpgrade = approval.kind === "upgrade_rwd";
+  const isHigh = approval.riskLevel === "high";
+
+  const riskLabel =
+    approval.riskLevel === "high"
+      ? "高风险"
+      : approval.riskLevel === "medium"
+        ? "中风险"
+        : "低风险";
+
+  const kindLabel =
+    approval.kind === "mcp_mutating"
+      ? "MCP 写入操作"
+      : isRwdUpgrade
+        ? "目录权限升级"
+        : formatToolAction(approval.toolName, approval.input).label;
 
   return (
     <div
       data-testid={`approval-card-${approval.id}`}
-      className="rounded-xl border p-4 shadow-sm"
+      className="rounded-2xl border p-4 transition-all"
       style={{
-        backgroundColor: "var(--bg-surface)",
-        borderColor:
-          approval.riskLevel === "high" ? "var(--danger)" : "var(--warning)",
+        backgroundColor: "var(--bg-elevated)",
+        borderColor: isHigh
+          ? "rgba(224, 108, 101, 0.42)"
+          : "rgba(229, 169, 59, 0.36)",
+        boxShadow: "var(--shadow-composer)",
       }}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-start gap-2.5">
-          <div
-            className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg"
-            style={{
-              backgroundColor:
-                approval.riskLevel === "high"
-                  ? "rgba(229, 100, 100, 0.14)"
-                  : "rgba(230, 162, 60, 0.16)",
-              color:
-                approval.riskLevel === "high"
-                  ? "var(--danger)"
-                  : "var(--warning)",
-            }}
-          >
-            {approval.riskLevel === "high" ? (
-              <TriangleAlert className="size-4" />
-            ) : (
-              <ShieldAlert className="size-4" />
-            )}
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h4 className="text-[13px] font-semibold">{approval.title}</h4>
-              <span
-                className="rounded px-1.5 py-0.5 font-mono text-[10px] uppercase"
-                style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  color: "var(--fg-secondary)",
-                }}
-              >
-                {approval.kind === "mcp_mutating"
-                  ? "MCP Mutating"
-                  : isRwdUpgrade
-                    ? "RW → RWD Upgrade"
-                    : approval.toolName}
-              </span>
-            </div>
-            <p
-              className="mt-1 text-xs select-text"
-              style={{ color: "var(--fg-secondary)" }}
-            >
-              {approval.summary}
-            </p>
-          </div>
+      <div className="flex items-start gap-3">
+        <div
+          className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg"
+          style={{
+            backgroundColor: isHigh
+              ? "var(--danger-soft)"
+              : "var(--warning-soft)",
+            color: isHigh ? "var(--danger)" : "var(--warning)",
+          }}
+        >
+          {isHigh ? (
+            <TriangleAlert className="size-4" />
+          ) : (
+            <ShieldAlert className="size-4" />
+          )}
         </div>
-      </div>
 
-      {approval.diffPreview ? (
-        <pre
-          className="mt-3 max-h-44 overflow-auto rounded-lg border p-2.5 font-mono text-[11px] select-text"
-          style={{
-            backgroundColor: "var(--bg-canvas)",
-            borderColor: "var(--border-subtle)",
-          }}
-        >
-          {approval.diffPreview}
-        </pre>
-      ) : (
-        <pre
-          className="mt-3 max-h-36 overflow-auto rounded-lg border p-2.5 font-mono text-[11px] select-text"
-          style={{
-            backgroundColor: "var(--bg-canvas)",
-            borderColor: "var(--border-subtle)",
-            color: "var(--fg-secondary)",
-          }}
-        >
-          {JSON.stringify(approval.input, null, 2)}
-        </pre>
-      )}
-
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        {isRwdUpgrade ? (
-          <button
-            type="button"
-            onClick={() => onDecide(approval.id, "upgrade_rwd")}
-            className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white"
-            style={{ backgroundColor: "var(--warning)" }}
-          >
-            <Check className="size-3.5" />
-            Upgrade Folder to RWD &amp; Allow
-          </button>
-        ) : (
-          <>
-            <button
-              type="button"
-              onClick={() => onDecide(approval.id, "allow")}
-              className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white"
-              style={{ backgroundColor: "var(--accent)" }}
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h4
+              className="text-[13.5px] font-semibold"
+              style={{ color: "var(--text-primary)" }}
             >
-              <Check className="size-3.5" />
-              Approve Once
-            </button>
-            <button
-              type="button"
-              onClick={() => onDecide(approval.id, "allow_always")}
-              className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
+              {approval.title}
+            </h4>
+            <span
+              className="rounded-md px-1.5 py-0.5 text-[10.5px] font-medium"
               style={{
-                borderColor: "var(--border-strong)",
-                backgroundColor: "var(--bg-elevated)",
+                backgroundColor: isHigh
+                  ? "var(--danger-soft)"
+                  : "var(--warning-soft)",
+                color: isHigh ? "var(--danger)" : "var(--warning)",
               }}
             >
-              <CheckCheck className="size-3.5" />
-              Allow for Session
+              {riskLabel}
+            </span>
+            <span
+              className="rounded-md px-1.5 py-0.5 text-[10.5px]"
+              style={{
+                backgroundColor: "var(--bg-hover)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              {kindLabel}
+            </span>
+          </div>
+
+          <p
+            className="mt-1 text-[12.5px] leading-relaxed select-text"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            {approval.summary}
+          </p>
+
+          {/* Collapsible Diff / Input Preview */}
+          <div className="mt-2.5">
+            <button
+              type="button"
+              onClick={() => setDetailsOpen((v) => !v)}
+              className="flex items-center gap-1 text-[11.5px] font-medium transition-opacity hover:opacity-80"
+              style={{ color: "var(--text-muted)" }}
+            >
+              {detailsOpen ? (
+                <ChevronDown className="size-3.5" />
+              ) : (
+                <ChevronRight className="size-3.5" />
+              )}
+              <span>
+                {approval.diffPreview
+                  ? detailsOpen
+                    ? "收起变更预览"
+                    : "查看变更预览"
+                  : detailsOpen
+                    ? "收起调用参数"
+                    : "查看调用参数"}
+              </span>
             </button>
-          </>
-        )}
 
-        <button
-          type="button"
-          onClick={() => onDecide(approval.id, "deny", denyReason || undefined)}
-          className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium hover:bg-red-500/10"
-          style={{
-            borderColor: "var(--border-strong)",
-            color: "var(--danger)",
-          }}
-        >
-          <ShieldOff className="size-3.5" />
-          Deny
-        </button>
+            {detailsOpen && (
+              <pre
+                className="mt-2 max-h-40 overflow-auto rounded-xl border p-3 font-mono text-[11.5px] leading-relaxed select-text"
+                style={{
+                  backgroundColor: "var(--bg-code)",
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                {approval.diffPreview ??
+                  JSON.stringify(approval.input, null, 2)}
+              </pre>
+            )}
+          </div>
 
-        <input
-          type="text"
-          value={denyReason}
-          onChange={(e) => setDenyReason(e.target.value)}
-          placeholder="Optional note / deny reason…"
-          className="ml-auto min-w-[180px] flex-1 rounded-lg border px-2.5 py-1.5 text-xs outline-none select-text"
-          style={{
-            backgroundColor: "var(--bg-canvas)",
-            borderColor: "var(--border-subtle)",
-          }}
-        />
+          {/* Action bar */}
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {isRwdUpgrade ? (
+              <button
+                type="button"
+                onClick={() => onDecide(approval.id, "upgrade_rwd")}
+                className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90"
+                style={{ backgroundColor: "var(--warning)" }}
+              >
+                <Check className="size-3.5" />
+                升级为可写可删并允许
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onDecide(approval.id, "allow")}
+                  className="navis-accent-btn flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium"
+                >
+                  <Check className="size-3.5" />
+                  允许本次
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDecide(approval.id, "allow_always")}
+                  className="navis-row-hover flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
+                  style={{
+                    borderColor: "var(--border-default)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  <CheckCheck className="size-3.5" />
+                  本会话允许
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() =>
+                onDecide(approval.id, "deny", denyReason.trim() || undefined)
+              }
+              className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors hover:bg-red-500/10"
+              style={{
+                borderColor: "var(--border-default)",
+                color: "var(--danger)",
+              }}
+            >
+              <ShieldOff className="size-3.5" />
+              拒绝
+            </button>
+
+            <input
+              type="text"
+              value={denyReason}
+              onChange={(e) => setDenyReason(e.target.value)}
+              placeholder="可选：填写备注或拒绝原因…"
+              className="ml-auto min-w-[160px] flex-1 rounded-lg border px-2.5 py-1.5 text-[12px] outline-none select-text"
+              style={{
+                backgroundColor: "var(--bg-canvas)",
+                borderColor: "var(--border-subtle)",
+                color: "var(--text-primary)",
+              }}
+            />
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -173,7 +225,11 @@ interface ElicitationCardProps {
   dialog: PendingDialog;
   onAnswer: (
     dialogId: string,
-    answer: { selectedValues?: string[]; customText?: string; cancelled?: boolean },
+    answer: {
+      selectedValues?: string[];
+      customText?: string;
+      cancelled?: boolean;
+    },
   ) => void;
 }
 
@@ -194,13 +250,14 @@ export function ElicitationCard({ dialog, onAnswer }: ElicitationCardProps) {
   return (
     <div
       data-testid={`dialog-card-${dialog.id}`}
-      className="rounded-xl border p-4 shadow-sm"
+      className="rounded-2xl border p-4"
       style={{
-        backgroundColor: "var(--bg-surface)",
-        borderColor: "var(--accent)",
+        backgroundColor: "var(--bg-elevated)",
+        borderColor: "rgba(91, 141, 239, 0.35)",
+        boxShadow: "var(--shadow-composer)",
       }}
     >
-      <div className="flex items-start gap-2.5">
+      <div className="flex items-start gap-3">
         <div
           className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg"
           style={{
@@ -210,11 +267,17 @@ export function ElicitationCard({ dialog, onAnswer }: ElicitationCardProps) {
         >
           <HelpCircle className="size-4" />
         </div>
-        <div className="flex-1">
-          <h4 className="text-[13px] font-semibold">{dialog.title}</h4>
+
+        <div className="min-w-0 flex-1">
+          <h4
+            className="text-[13.5px] font-semibold"
+            style={{ color: "var(--text-primary)" }}
+          >
+            {dialog.title}
+          </h4>
           <p
-            className="mt-1 text-xs select-text"
-            style={{ color: "var(--fg-secondary)" }}
+            className="mt-1 text-[12.5px] leading-relaxed select-text"
+            style={{ color: "var(--text-secondary)" }}
           >
             {dialog.prompt}
           </p>
@@ -228,7 +291,7 @@ export function ElicitationCard({ dialog, onAnswer }: ElicitationCardProps) {
                     key={opt.value}
                     type="button"
                     onClick={() => toggleOption(opt.value)}
-                    className="rounded-lg border px-3 py-1.5 text-left text-xs transition-colors"
+                    className="rounded-xl border px-3 py-1.5 text-left text-[12.5px] transition-colors"
                     style={
                       isSelected
                         ? {
@@ -237,16 +300,17 @@ export function ElicitationCard({ dialog, onAnswer }: ElicitationCardProps) {
                             color: "var(--accent)",
                           }
                         : {
-                            borderColor: "var(--border-subtle)",
+                            borderColor: "var(--border-default)",
                             backgroundColor: "var(--bg-canvas)",
+                            color: "var(--text-primary)",
                           }
                     }
                   >
                     <div className="font-medium">{opt.label}</div>
                     {opt.description && (
                       <div
-                        className="text-[11px]"
-                        style={{ color: "var(--fg-muted)" }}
+                        className="mt-0.5 text-[11px]"
+                        style={{ color: "var(--text-muted)" }}
                       >
                         {opt.description}
                       </div>
@@ -262,11 +326,12 @@ export function ElicitationCard({ dialog, onAnswer }: ElicitationCardProps) {
               type="text"
               value={customText}
               onChange={(e) => setCustomText(e.target.value)}
-              placeholder="Or type a custom response…"
-              className="mt-3 w-full rounded-lg border px-3 py-1.5 text-xs outline-none select-text"
+              placeholder="或输入自定义回复…"
+              className="mt-3 w-full rounded-xl border px-3 py-2 text-[12.5px] outline-none select-text"
               style={{
                 backgroundColor: "var(--bg-canvas)",
-                borderColor: "var(--border-subtle)",
+                borderColor: "var(--border-default)",
+                color: "var(--text-primary)",
               }}
             />
           )}
@@ -281,21 +346,20 @@ export function ElicitationCard({ dialog, onAnswer }: ElicitationCardProps) {
                 })
               }
               disabled={selected.length === 0 && !customText.trim()}
-              className="rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
-              style={{ backgroundColor: "var(--accent)" }}
+              className="navis-accent-btn rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
             >
-              Submit Answer
+              提交回复
             </button>
             <button
               type="button"
               onClick={() => onAnswer(dialog.id, { cancelled: true })}
-              className="rounded-lg border px-3 py-1.5 text-xs"
+              className="navis-row-hover rounded-lg border px-3 py-1.5 text-[12px]"
               style={{
-                borderColor: "var(--border-subtle)",
-                color: "var(--fg-secondary)",
+                borderColor: "var(--border-default)",
+                color: "var(--text-secondary)",
               }}
             >
-              Cancel
+              取消
             </button>
           </div>
         </div>

@@ -1,210 +1,327 @@
-import { useRef, useState, type DragEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
-  Bot,
-  Brain,
-  CheckCircle2,
+  AlertCircle,
+  ArrowRight,
+  ChevronDown,
   ChevronRight,
-  CircleStop,
-  FileSpreadsheet,
-  FolderPlus,
   GitBranch,
-  Loader2,
   Paperclip,
-  Send,
   Sparkles,
-  Terminal,
-  Wrench,
-  XCircle,
 } from "lucide-react";
-import type { PermissionMode, TimelineEntry } from "@navis/ipc-contract";
-import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
-import { MarkdownView } from "./MarkdownView";
+import type { TimelineEntry } from "@navis/ipc-contract";
+import { formatToolAction, getTimeGreeting } from "../lib/modelConfig";
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
+import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
+import { ComposerCard } from "./ComposerCard";
+import { MarkdownView } from "./MarkdownView";
+import { NavisLogo } from "./NavisLogo";
 
-const QUICK_STARTS = [
+const SUGGESTION_PILLS = [
   {
-    title: "Incident Postmortem Report",
-    subtitle: "Analyze uploaded logs and draft a structured .md / .docx report in outputs/",
+    label: "分析报错日志",
     prompt:
-      "Inspect the files in uploads/ and generate a concise incident postmortem report with root cause, timeline, and action items in outputs/postmortem.md.",
-    icon: FileSpreadsheet,
+      "请分析我上传的日志文件，梳理异常时间线与根因，并在 outputs/ 中输出一份结构化复盘报告。",
   },
   {
-    title: "Audit Mounted Repository (RO)",
-    subtitle: "Review configuration files safely without modifying source code",
+    label: "只读审计项目",
     prompt:
-      "Perform a read-only architecture and security audit of the mounted folder and summarize findings with file references.",
-    icon: Sparkles,
+      "请以只读方式审计当前挂载的项目目录，梳理整体架构、潜在风险与优化建议，并附上文件路径说明。",
   },
   {
-    title: "Organize & Transform Data",
-    subtitle: "Clean CSV/JSON datasets and produce a summary spreadsheet in outputs/",
+    label: "整理数据表格",
     prompt:
-      "Analyze the uploaded dataset in uploads/, detect anomalies, and export a clean summary table to outputs/summary.csv.",
-    icon: Terminal,
+      "请分析上传的 CSV/JSON 数据，清洗异常记录并汇总关键指标，生成整理后的表格输出至 outputs/。",
   },
   {
-    title: "K8s & Host Diagnostics SOP",
-    subtitle: "Run structured read-only triage via Navis MCP tools",
+    label: "排查服务异常",
     prompt:
-      "Use Navis MCP workspace tools to inspect cluster health and summarize any degraded workloads before suggesting changes.",
-    icon: Bot,
+      "请优先执行只读诊断，排查当前服务或集群的异常现象并给出可验证的修复方案。",
   },
 ];
 
-const PERMISSION_MODES: Array<{ id: PermissionMode; label: string; hint: string }> = [
-  { id: "ask", label: "Ask", hint: "Approve mutating actions via HITL gate" },
-  { id: "auto-edit", label: "Auto-Edit", hint: "Auto-allow file edits in mounted folders" },
-  { id: "plan", label: "Plan", hint: "Read-only analysis & planning mode" },
-];
+function ThinkingCapsule({
+  entry,
+}: {
+  entry: Extract<TimelineEntry, { kind: "thinking" }>;
+}) {
+  const [expanded, setExpanded] = useState(Boolean(entry.streaming));
 
-function ThinkingBlock({ entry }: { entry: Extract<TimelineEntry, { kind: "thinking" }> }) {
+  useEffect(() => {
+    if (entry.streaming) {
+      setExpanded(true);
+    }
+  }, [entry.streaming]);
+
   return (
-    <details
-      className="group rounded-lg border text-xs"
-      style={{
-        borderColor: "var(--border-subtle)",
-        backgroundColor: "var(--bg-surface)",
-      }}
-      open={entry.streaming}
-    >
-      <summary
-        className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 font-medium"
-        style={{ color: "var(--fg-secondary)" }}
-      >
-        <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-        <Brain
-          className={cn("size-3.5", entry.streaming && "animate-pulse")}
-          style={{ color: "var(--accent)" }}
-        />
-        <span>{entry.streaming ? "Thinking…" : "Thought process"}</span>
-      </summary>
-      <div
-        className="border-t px-3 py-2.5 whitespace-pre-wrap italic select-text"
+    <div className="my-1">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="navis-row-hover inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px]"
         style={{
           borderColor: "var(--border-subtle)",
-          color: "var(--fg-muted)",
+          color: "var(--text-secondary)",
         }}
       >
-        {entry.text}
-      </div>
-    </details>
+        <Sparkles
+          className={cn("size-3", entry.streaming && "animate-pulse")}
+          style={{ color: "var(--accent)" }}
+        />
+        <span>
+          {entry.streaming
+            ? "正在思考…"
+            : expanded
+              ? "已思考 · 收起推理过程"
+              : "已思考 · 展开推理过程"}
+        </span>
+        {expanded ? (
+          <ChevronDown className="size-3 opacity-70" />
+        ) : (
+          <ChevronRight className="size-3 opacity-70" />
+        )}
+      </button>
+
+      {expanded && entry.text && (
+        <div
+          className="mt-2 border-l-[1.5px] pl-3.5 text-[12.5px] leading-relaxed whitespace-pre-wrap select-text"
+          style={{
+            borderColor: "var(--border-default)",
+            color: "var(--text-muted)",
+          }}
+        >
+          {entry.text}
+        </div>
+      )}
+    </div>
   );
 }
 
-function ToolCallBlock({ entry }: { entry: Extract<TimelineEntry, { kind: "tool" }> }) {
+function ToolTimelineStep({
+  entry,
+  hasNextTool,
+}: {
+  entry: Extract<TimelineEntry, { kind: "tool" }>;
+  hasNextTool: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const { label, detail } = formatToolAction(entry.toolName, entry.input);
+
+  const dotColor =
+    entry.status === "running"
+      ? "var(--accent)"
+      : entry.status === "awaiting_approval"
+        ? "var(--warning)"
+        : entry.status === "error" || entry.status === "denied"
+          ? "var(--danger)"
+          : "var(--success)";
+
+  const statusText =
+    entry.status === "running"
+      ? "执行中"
+      : entry.status === "awaiting_approval"
+        ? "等待审批"
+        : entry.status === "denied"
+          ? "已拒绝"
+          : entry.status === "error"
+            ? "失败"
+            : "完成";
+
   return (
-    <details
-      className="group rounded-lg border text-xs"
-      style={{
-        borderColor: "var(--border-subtle)",
-        backgroundColor: "var(--bg-surface)",
-      }}
-    >
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2">
-        <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-        <Wrench className="size-3.5" style={{ color: "var(--fg-muted)" }} />
-        <span className="font-mono font-medium">
-          {entry.toolName.replace(/^mcp__navis__/, "navis · ")}
-        </span>
+    <div className="relative flex gap-3">
+      {/* Vertical micro-timeline rail */}
+      <div className="flex w-4 shrink-0 flex-col items-center">
         <span
-          className="ml-auto flex items-center gap-1 text-[11px]"
-          style={{
-            color:
-              entry.status === "running"
-                ? "var(--accent)"
-                : entry.status === "error" || entry.status === "denied"
-                  ? "var(--danger)"
-                  : "var(--success)",
-          }}
-        >
-          {entry.status === "running" && <Loader2 className="size-3 animate-spin" />}
-          {entry.status === "done" && <CheckCircle2 className="size-3" />}
-          {(entry.status === "error" || entry.status === "denied") && (
-            <XCircle className="size-3" />
+          className={cn(
+            "mt-[7px] size-2 shrink-0 rounded-full",
+            entry.status === "running" && "animate-pulse",
           )}
-          <span>{entry.status}</span>
-        </span>
-      </summary>
-      <div
-        className="space-y-2 border-t px-3 py-2.5 font-mono text-[11px] select-text"
-        style={{ borderColor: "var(--border-subtle)" }}
-      >
-        <div>
-          <div className="mb-1 text-[10px] uppercase" style={{ color: "var(--fg-muted)" }}>
-            Input
-          </div>
-          <pre
-            className="max-h-44 overflow-auto rounded p-2 whitespace-pre-wrap"
-            style={{ backgroundColor: "var(--bg-canvas)" }}
+          style={{ backgroundColor: dotColor }}
+        />
+        {hasNextTool && (
+          <span
+            className="mt-1 w-[1.5px] flex-1"
+            style={{ backgroundColor: "var(--border-default)" }}
+          />
+        )}
+      </div>
+
+      {/* Step body */}
+      <div className={cn("min-w-0 flex-1", hasNextTool ? "pb-3" : "pb-1")}>
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="navis-row-hover flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[12.5px]"
+        >
+          <span
+            className="shrink-0 font-medium"
+            style={{ color: "var(--text-primary)" }}
           >
-            {JSON.stringify(entry.input, null, 2)}
-          </pre>
-        </div>
-        {entry.output !== undefined && (
-          <div>
-            <div className="mb-1 text-[10px] uppercase" style={{ color: "var(--fg-muted)" }}>
-              Output
-            </div>
-            <pre
-              className="max-h-56 overflow-auto rounded p-2 whitespace-pre-wrap"
-              style={{ backgroundColor: "var(--bg-canvas)" }}
+            {label}
+          </span>
+          {detail && (
+            <span
+              className="min-w-0 flex-1 truncate font-mono text-[11.5px]"
+              style={{ color: "var(--text-muted)" }}
             >
-              {entry.output}
-            </pre>
+              {detail}
+            </span>
+          )}
+          <span
+            className="ml-auto shrink-0 text-[11px]"
+            style={{ color: dotColor }}
+          >
+            {statusText}
+          </span>
+          {expanded ? (
+            <ChevronDown
+              className="size-3.5 shrink-0"
+              style={{ color: "var(--text-muted)" }}
+            />
+          ) : (
+            <ChevronRight
+              className="size-3.5 shrink-0"
+              style={{ color: "var(--text-muted)" }}
+            />
+          )}
+        </button>
+
+        {expanded && (
+          <div
+            className="mt-1.5 space-y-2 rounded-xl border p-3 font-mono text-[11.5px] select-text"
+            style={{
+              backgroundColor: "var(--bg-code)",
+              borderColor: "var(--border-subtle)",
+            }}
+          >
+            <div>
+              <div
+                className="mb-1 font-sans text-[10.5px] font-medium"
+                style={{ color: "var(--text-muted)" }}
+              >
+                输入参数
+              </div>
+              <pre
+                className="max-h-44 overflow-auto whitespace-pre-wrap"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {JSON.stringify(entry.input, null, 2)}
+              </pre>
+            </div>
+            {entry.output !== undefined && (
+              <div
+                className="border-t pt-2"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <div
+                  className="mb-1 font-sans text-[10.5px] font-medium"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  返回结果
+                </div>
+                <pre
+                  className="max-h-56 overflow-auto whitespace-pre-wrap"
+                  style={{
+                    color: entry.isError
+                      ? "var(--danger)"
+                      : "var(--text-secondary)",
+                  }}
+                >
+                  {entry.output}
+                </pre>
+              </div>
+            )}
           </div>
         )}
       </div>
-    </details>
+    </div>
   );
 }
 
-function SubagentBlock({ entry }: { entry: Extract<TimelineEntry, { kind: "subagent" }> }) {
+function SubagentProgressStrip({
+  entry,
+}: {
+  entry: Extract<TimelineEntry, { kind: "subagent" }>;
+}) {
+  const [expanded, setExpanded] = useState(entry.status === "running");
+
+  const statusLabel =
+    entry.status === "running"
+      ? "运行中"
+      : entry.status === "error"
+        ? "异常"
+        : "已完成";
+  const statusColor =
+    entry.status === "running"
+      ? "var(--accent)"
+      : entry.status === "error"
+        ? "var(--danger)"
+        : "var(--success)";
+
   return (
     <div
-      className="rounded-lg border px-3 py-2.5 text-xs"
+      className="rounded-xl border px-3.5 py-2.5 text-[12.5px]"
       style={{
+        backgroundColor: "var(--bg-elevated)",
         borderColor: "var(--border-subtle)",
-        backgroundColor: "var(--bg-surface)",
       }}
     >
-      <div className="flex items-center gap-2">
-        <GitBranch className="size-3.5" style={{ color: "var(--accent)" }} />
-        <span className="font-semibold">{entry.title}</span>
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-2 text-left"
+      >
+        <GitBranch
+          className="size-3.5 shrink-0"
+          style={{ color: "var(--accent)" }}
+        />
         <span
-          className="ml-auto rounded px-1.5 py-0.5 text-[10px] uppercase"
-          style={{
-            backgroundColor: "var(--bg-elevated)",
-            color:
-              entry.status === "running"
-                ? "var(--accent)"
-                : entry.status === "error"
-                  ? "var(--danger)"
-                  : "var(--success)",
-          }}
+          className="min-w-0 flex-1 truncate font-medium"
+          style={{ color: "var(--text-primary)" }}
         >
-          {entry.status}
+          后台子任务 · {entry.title}
         </span>
-      </div>
-      {entry.progress.length > 0 && (
-        <ul className="mt-2 space-y-1 pl-5 text-[11px]" style={{ color: "var(--fg-secondary)" }}>
-          {entry.progress.map((step, idx) => (
-            <li key={idx} className="list-disc">
-              {step}
-            </li>
-          ))}
-        </ul>
-      )}
-      {entry.summary && (
-        <div
-          className="mt-2 border-t pt-1.5 text-[11px] select-text"
-          style={{
-            borderColor: "var(--border-subtle)",
-            color: "var(--fg-secondary)",
-          }}
-        >
-          {entry.summary}
+        <span className="shrink-0 text-[11px]" style={{ color: statusColor }}>
+          {statusLabel}
+        </span>
+        {expanded ? (
+          <ChevronDown
+            className="size-3.5 shrink-0"
+            style={{ color: "var(--text-muted)" }}
+          />
+        ) : (
+          <ChevronRight
+            className="size-3.5 shrink-0"
+            style={{ color: "var(--text-muted)" }}
+          />
+        )}
+      </button>
+
+      {expanded && (
+        <div className="mt-2 space-y-1.5 pl-5">
+          {entry.progress.length > 0 && (
+            <ul
+              className="space-y-1 text-[12px]"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {entry.progress.map((step, idx) => (
+                <li key={idx} className="list-disc">
+                  {step}
+                </li>
+              ))}
+            </ul>
+          )}
+          {entry.summary && (
+            <div
+              className="border-t pt-2 text-[12px] leading-relaxed select-text"
+              style={{
+                borderColor: "var(--border-subtle)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              {entry.summary}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -213,22 +330,21 @@ function SubagentBlock({ entry }: { entry: Extract<TimelineEntry, { kind: "subag
 
 export function CoworkWorkspace() {
   const activeSession = useAppStore((s) => s.activeSession);
-  const profiles = useAppStore((s) => s.profiles);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
   const pendingDialogs = useAppStore((s) => s.pendingDialogs);
 
   const sendMessage = useAppStore((s) => s.sendMessage);
-  const interruptActiveSession = useAppStore((s) => s.interruptActiveSession);
-  const setSessionModel = useAppStore((s) => s.setSessionModel);
-  const setSessionPermissionMode = useAppStore((s) => s.setSessionPermissionMode);
-  const addFolderMount = useAppStore((s) => s.addFolderMount);
   const uploadFiles = useAppStore((s) => s.uploadFiles);
   const decideApproval = useAppStore((s) => s.decideApproval);
   const answerDialog = useAppStore((s) => s.answerDialog);
+  const openSettings = useAppStore((s) => s.openSettings);
 
   const [draft, setDraft] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const greeting = useMemo(() => getTimeGreeting(), []);
 
   const sessionApprovals = pendingApprovals.filter(
     (a) => !activeSession || a.sessionId === activeSession.id,
@@ -238,22 +354,28 @@ export function CoworkWorkspace() {
   );
 
   const isRunning = activeSession?.status === "running";
-  const selectedProfileId =
-    activeSession?.profileId ?? profiles[0]?.id ?? "claude-subscription";
-  const permissionMode = activeSession?.permissionMode ?? "ask";
+  const timeline = activeSession?.timeline ?? [];
+  const showEmptyState = timeline.length === 0;
 
-  const handleSend = async (customPrompt?: string) => {
-    const text = (customPrompt ?? draft).trim();
+  useEffect(() => {
+    if (!showEmptyState && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [timeline.length, showEmptyState]);
+
+  const handleSend = () => {
+    const text = draft.trim();
     if (!text || isRunning) return;
-    if (!customPrompt) setDraft("");
+    setDraft("");
     const attachmentNames = activeSession?.uploads.map((u) => u.relativePath);
-    await sendMessage(text, attachmentNames);
-    setTimeout(() => {
-      scrollRef.current?.scrollTo({
-        top: scrollRef.current.scrollHeight,
-        behavior: "smooth",
-      });
-    }, 50);
+    void sendMessage(text, attachmentNames).then(() => {
+      setTimeout(() => {
+        scrollRef.current?.scrollTo({
+          top: scrollRef.current.scrollHeight,
+          behavior: "smooth",
+        });
+      }, 40);
+    });
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -271,12 +393,15 @@ export function CoworkWorkspace() {
     }
   };
 
-  const showEmptyState = !activeSession || activeSession.timeline.length === 0;
+  const handleSelectSuggestion = (prompt: string) => {
+    setDraft(prompt);
+    requestAnimationFrame(() => composerInputRef.current?.focus());
+  };
 
   return (
     <main
       className={cn(
-        "relative flex min-w-0 flex-1 flex-col",
+        "relative flex min-h-0 min-w-0 flex-1 flex-col",
         dragOver && "ring-2 ring-inset",
       )}
       style={{ backgroundColor: "var(--bg-canvas)" }}
@@ -287,360 +412,296 @@ export function CoworkWorkspace() {
       onDragLeave={() => setDragOver(false)}
       onDrop={handleDrop}
     >
-      {/* Timeline or Empty State */}
-      <div
-        ref={scrollRef}
-        className="min-h-0 flex-1 overflow-y-auto px-6 py-6"
-        data-testid="cowork-timeline"
-      >
-        <div className="mx-auto max-w-3xl space-y-4">
-          {showEmptyState ? (
-            <div className="py-10">
-              <div className="mb-8 text-center">
-                <div
-                  className="mx-auto mb-4 flex size-12 items-center justify-center rounded-2xl text-lg font-bold text-white shadow-md"
+      {showEmptyState ? (
+        /* Claude Desktop–style Centered Empty Stage */
+        <div
+          className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 pb-14"
+          data-testid="cowork-empty-stage"
+        >
+          <div className="flex w-full max-w-[720px] flex-col items-center">
+            <NavisLogo size="lg" className="mb-5" />
+            <h1
+              data-testid="empty-greeting"
+              className="mb-7 text-center text-[26px] font-semibold tracking-tight"
+              style={{ color: "var(--text-primary)" }}
+            >
+              {greeting}
+            </h1>
+
+            {/* Live HITL / Dialogs if emitted before first message */}
+            {(sessionApprovals.length > 0 || sessionDialogs.length > 0) && (
+              <div className="mb-4 w-full space-y-3">
+                {sessionApprovals.map((approval) => (
+                  <ApprovalCard
+                    key={approval.id}
+                    approval={approval}
+                    onDecide={(id, decision, reason) =>
+                      void decideApproval(id, decision, reason)
+                    }
+                  />
+                ))}
+                {sessionDialogs.map((dialog) => (
+                  <ElicitationCard
+                    key={dialog.id}
+                    dialog={dialog}
+                    onAnswer={(id, answer) => void answerDialog(id, answer)}
+                  />
+                ))}
+              </div>
+            )}
+
+            {/* Centered Floating Unified Composer */}
+            <ComposerCard
+              draft={draft}
+              onDraftChange={setDraft}
+              onSend={handleSend}
+              dragOver={dragOver}
+              centered
+              textareaRef={composerInputRef}
+            />
+
+            {/* Single Subtle Row of Suggestion Pills */}
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {SUGGESTION_PILLS.map((pill) => (
+                <button
+                  key={pill.label}
+                  type="button"
+                  onClick={() => handleSelectSuggestion(pill.prompt)}
+                  className="navis-elevated-hover rounded-full border px-3.5 py-1.5 text-[12.5px] transition-colors"
                   style={{
-                    background:
-                      "linear-gradient(135deg, #df7d5b 0%, #b85838 100%)",
+                    backgroundColor: "var(--bg-elevated)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-secondary)",
                   }}
                 >
-                  N
-                </div>
-                <h1 className="text-2xl font-semibold tracking-tight">
-                  What shall we work on together?
-                </h1>
-                <p
-                  className="mt-2 text-sm"
-                  style={{ color: "var(--fg-secondary)" }}
-                >
-                  Mount local folders with RO / RW / RWD guards, drop files into{" "}
-                  <code className="font-mono text-xs">uploads/</code>, and inspect live
-                  deliverables in <code className="font-mono text-xs">outputs/</code>.
-                </p>
-                <div className="mt-4 flex items-center justify-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => void addFolderMount()}
-                    className="flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors hover:opacity-90"
-                    style={{
-                      backgroundColor: "var(--bg-surface)",
-                      borderColor: "var(--border-strong)",
-                    }}
-                  >
-                    <FolderPlus className="size-3.5" style={{ color: "var(--accent)" }} />
-                    Mount Workspace Folder
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void uploadFiles()}
-                    className="flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors hover:opacity-90"
-                    style={{
-                      backgroundColor: "var(--bg-surface)",
-                      borderColor: "var(--border-strong)",
-                    }}
-                  >
-                    <Paperclip className="size-3.5" style={{ color: "var(--fg-secondary)" }} />
-                    Upload Files
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {QUICK_STARTS.map((card) => {
-                  const Icon = card.icon;
-                  return (
-                    <button
-                      key={card.title}
-                      type="button"
-                      onClick={() => void handleSend(card.prompt)}
-                      className="group rounded-xl border p-4 text-left transition-all hover:shadow-sm"
-                      style={{
-                        backgroundColor: "var(--bg-surface)",
-                        borderColor: "var(--border-subtle)",
-                      }}
-                    >
-                      <div className="flex items-center gap-2">
-                        <Icon
-                          className="size-4"
-                          style={{ color: "var(--accent)" }}
-                        />
-                        <span className="text-[13px] font-semibold">
-                          {card.title}
-                        </span>
-                      </div>
-                      <p
-                        className="mt-1.5 text-xs leading-relaxed"
-                        style={{ color: "var(--fg-secondary)" }}
-                      >
-                        {card.subtitle}
-                      </p>
-                    </button>
-                  );
-                })}
-              </div>
+                  {pill.label}
+                </button>
+              ))}
             </div>
-          ) : (
-            activeSession.timeline.map((entry) => {
-              switch (entry.kind) {
-                case "user":
-                  return (
-                    <div key={entry.id} className="flex justify-end">
-                      <div
-                        className="max-w-[82%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed select-text"
-                        style={{
-                          backgroundColor: "var(--bg-elevated)",
-                          color: "var(--fg-primary)",
-                        }}
-                      >
-                        <div className="whitespace-pre-wrap">{entry.text}</div>
-                        {entry.attachments && entry.attachments.length > 0 && (
-                          <div className="mt-2 flex flex-wrap gap-1.5">
-                            {entry.attachments.map((att) => (
-                              <span
-                                key={att}
-                                className="rounded-md px-2 py-0.5 font-mono text-[11px]"
-                                style={{
-                                  backgroundColor: "var(--bg-surface)",
-                                  color: "var(--fg-secondary)",
-                                }}
-                              >
-                                📎 {att}
-                              </span>
-                            ))}
-                          </div>
-                        )}
+          </div>
+        </div>
+      ) : (
+        /* Active Conversation Stage */
+        <>
+          <div
+            ref={scrollRef}
+            className="min-h-0 flex-1 overflow-y-auto px-6 pt-3 pb-8"
+            data-testid="cowork-timeline"
+          >
+            <div className="mx-auto max-w-[760px] space-y-5">
+              {timeline.map((entry, idx) => {
+                switch (entry.kind) {
+                  case "user":
+                    return (
+                      <div key={entry.id} className="flex justify-end pt-1">
+                        <div
+                          className="max-w-[82%] rounded-2xl rounded-br-md px-4 py-2.5 text-[14.5px] leading-[1.7] select-text"
+                          style={{
+                            backgroundColor: "var(--bg-user-bubble)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          <div className="whitespace-pre-wrap">{entry.text}</div>
+                          {entry.attachments && entry.attachments.length > 0 && (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {entry.attachments.map((att) => (
+                                <span
+                                  key={att}
+                                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px]"
+                                  style={{
+                                    backgroundColor: "var(--bg-elevated)",
+                                    color: "var(--text-secondary)",
+                                  }}
+                                >
+                                  <Paperclip className="size-3" />
+                                  <span>{att}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  );
-                case "session_init":
-                  return (
-                    <div
-                      key={entry.id}
-                      className="flex items-center gap-2 text-[11px]"
-                      style={{ color: "var(--fg-muted)" }}
-                    >
-                      <span className="font-mono uppercase">{entry.harness}</span>
-                      <span>·</span>
-                      <span>{entry.model || "default"}</span>
-                      <span>·</span>
-                      <span>
-                        Navis MCP:{" "}
+                    );
+
+                  case "session_init":
+                    return (
+                      <div
+                        key={entry.id}
+                        className="flex items-center gap-2 text-[11.5px]"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        <span>{entry.harness === "claude" ? "Claude" : "Codex"}</span>
+                        <span>·</span>
+                        <span className="font-mono">{entry.model || "默认模型"}</span>
+                        <span>·</span>
                         <span
                           style={{
                             color:
                               entry.mcpStatus === "connected"
                                 ? "var(--success)"
-                                : "var(--fg-secondary)",
+                                : "var(--text-muted)",
                           }}
                         >
-                          {entry.mcpStatus}
+                          {entry.mcpStatus === "connected"
+                            ? "MCP 已连接"
+                            : entry.mcpStatus === "standby"
+                              ? "MCP 待机"
+                              : entry.mcpStatus === "error"
+                                ? "MCP 连接异常"
+                                : "MCP 未连接"}
                         </span>
-                      </span>
-                    </div>
-                  );
-                case "thinking":
-                  return <ThinkingBlock key={entry.id} entry={entry} />;
-                case "text":
-                  return (
-                    <div key={entry.id} className="py-1">
-                      <MarkdownView content={entry.text} />
-                    </div>
-                  );
-                case "tool":
-                  return <ToolCallBlock key={entry.id} entry={entry} />;
-                case "subagent":
-                  return <SubagentBlock key={entry.id} entry={entry} />;
-                case "turn_done":
-                  return (
-                    <div
-                      key={entry.id}
-                      className="flex items-center gap-2 pt-1 text-[11px]"
-                      style={{ color: "var(--fg-muted)" }}
-                    >
-                      <span>{entry.isError ? "Completed with error" : "Completed"}</span>
-                      {entry.durationMs !== undefined && (
-                        <span>· {(entry.durationMs / 1000).toFixed(1)}s</span>
-                      )}
-                      {entry.costUsd !== undefined && entry.costUsd > 0 && (
-                        <span>· ${entry.costUsd.toFixed(4)}</span>
-                      )}
-                    </div>
-                  );
-                case "error":
-                  return (
-                    <div
-                      key={entry.id}
-                      className="rounded-xl border px-3.5 py-2.5 text-xs select-text"
-                      style={{
-                        borderColor: "rgba(229, 100, 100, 0.35)",
-                        backgroundColor: "rgba(229, 100, 100, 0.08)",
-                        color: "var(--danger)",
-                      }}
-                    >
-                      <span className="font-semibold">
-                        {entry.code ? `[${entry.code}] ` : "Error: "}
-                      </span>
-                      {entry.message}
-                    </div>
-                  );
-              }
-            })
-          )}
+                      </div>
+                    );
 
-          {/* Inline HITL Approval Cards */}
-          {sessionApprovals.map((approval) => (
-            <ApprovalCard
-              key={approval.id}
-              approval={approval}
-              onDecide={(id, decision, reason) =>
-                void decideApproval(id, decision, reason)
-              }
-            />
-          ))}
+                  case "thinking":
+                    return <ThinkingCapsule key={entry.id} entry={entry} />;
 
-          {/* Inline Interactive Elicitation Dialog Cards */}
-          {sessionDialogs.map((dialog) => (
-            <ElicitationCard
-              key={dialog.id}
-              dialog={dialog}
-              onAnswer={(id, answer) => void answerDialog(id, answer)}
-            />
-          ))}
-        </div>
-      </div>
+                  case "text":
+                    return (
+                      <div key={entry.id} className="py-0.5">
+                        <MarkdownView content={entry.text} />
+                      </div>
+                    );
 
-      {/* Composer Bar */}
-      <div className="shrink-0 px-6 pb-5 pt-2">
+                  case "tool": {
+                    const nextEntry = timeline[idx + 1];
+                    const hasNextTool = nextEntry?.kind === "tool";
+                    return (
+                      <ToolTimelineStep
+                        key={entry.id}
+                        entry={entry}
+                        hasNextTool={hasNextTool}
+                      />
+                    );
+                  }
+
+                  case "subagent":
+                    return (
+                      <SubagentProgressStrip key={entry.id} entry={entry} />
+                    );
+
+                  case "turn_done":
+                    return (
+                      <div
+                        key={entry.id}
+                        className="flex items-center gap-2 pt-1 text-[11.5px]"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        <span>
+                          {entry.isError ? "执行中止" : "已完成"}
+                        </span>
+                        {entry.durationMs !== undefined && (
+                          <span>· {(entry.durationMs / 1000).toFixed(1)} 秒</span>
+                        )}
+                        {entry.costUsd !== undefined && entry.costUsd > 0 && (
+                          <span>· 约 ${entry.costUsd.toFixed(4)}</span>
+                        )}
+                      </div>
+                    );
+
+                  case "error": {
+                    const isModelHint =
+                      entry.message.includes("模型") ||
+                      entry.message.includes("密钥") ||
+                      entry.message.includes("订阅");
+                    return (
+                      <div
+                        key={entry.id}
+                        className="flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-[13px] select-text"
+                        style={{
+                          borderColor: "rgba(224, 108, 101, 0.32)",
+                          backgroundColor: "var(--danger-soft)",
+                          color: "var(--danger)",
+                        }}
+                      >
+                        <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <div>
+                            {entry.code ? `[${entry.code}] ` : ""}
+                            {entry.message}
+                          </div>
+                          {isModelHint && (
+                            <button
+                              type="button"
+                              onClick={() => openSettings("models")}
+                              className="mt-2 inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium underline-offset-2 hover:underline"
+                              style={{ color: "var(--text-primary)" }}
+                            >
+                              <span>前往配置模型</span>
+                              <ArrowRight className="size-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+                }
+              })}
+            </div>
+          </div>
+
+          {/* Bottom Docked Tray: Inline HITL Approval/Elicitation + Floating Composer */}
+          <div className="navis-composer-mask shrink-0 px-6 pt-3 pb-5">
+            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-3">
+              {sessionApprovals.length > 0 && (
+                <div className="max-h-[42vh] space-y-2.5 overflow-y-auto">
+                  {sessionApprovals.map((approval) => (
+                    <ApprovalCard
+                      key={approval.id}
+                      approval={approval}
+                      onDecide={(id, decision, reason) =>
+                        void decideApproval(id, decision, reason)
+                      }
+                    />
+                  ))}
+                </div>
+              )}
+
+              {sessionDialogs.length > 0 && (
+                <div className="max-h-[42vh] space-y-2.5 overflow-y-auto">
+                  {sessionDialogs.map((dialog) => (
+                    <ElicitationCard
+                      key={dialog.id}
+                      dialog={dialog}
+                      onAnswer={(id, answer) => void answerDialog(id, answer)}
+                    />
+                  ))}
+                </div>
+              )}
+
+              <ComposerCard
+                draft={draft}
+                onDraftChange={setDraft}
+                onSend={handleSend}
+                dragOver={dragOver}
+                textareaRef={composerInputRef}
+              />
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Subtle Drag-Over Overlay */}
+      {dragOver && (
         <div
-          className="mx-auto max-w-3xl rounded-2xl border p-3 shadow-sm"
+          className="pointer-events-none absolute inset-3 z-20 flex items-center justify-center rounded-2xl border-2 border-dashed"
           style={{
-            backgroundColor: "var(--bg-surface)",
-            borderColor: dragOver ? "var(--accent)" : "var(--border-strong)",
+            borderColor: "var(--accent)",
+            backgroundColor: "var(--accent-soft)",
           }}
         >
-          {activeSession && activeSession.uploads.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-1.5">
-              {activeSession.uploads.map((u) => (
-                <span
-                  key={u.id}
-                  className="rounded-md border px-2 py-0.5 text-[11px]"
-                  style={{
-                    backgroundColor: "var(--bg-elevated)",
-                    borderColor: "var(--border-subtle)",
-                    color: "var(--fg-secondary)",
-                  }}
-                >
-                  📎 {u.name}
-                </span>
-              ))}
-            </div>
-          )}
-
-          <textarea
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void handleSend();
-              }
+          <span
+            className="rounded-xl px-4 py-2 text-[13.5px] font-medium"
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              color: "var(--text-primary)",
+              boxShadow: "var(--shadow-popover)",
             }}
-            rows={2}
-            placeholder="Describe a task for Cowork… (Enter to send, Shift+Enter for newline, or drop files here)"
-            data-testid="cowork-composer"
-            className="w-full resize-none bg-transparent text-sm outline-none select-text"
-            style={{ color: "var(--fg-primary)" }}
-          />
-
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 pt-2 border-t" style={{ borderColor: "var(--border-subtle)" }}>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void uploadFiles()}
-                className="flex items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors hover:bg-black/5 dark:hover:bg-white/10"
-                style={{ color: "var(--fg-secondary)" }}
-                title="Upload files to session uploads/"
-              >
-                <Paperclip className="size-3.5" />
-                <span>Attach</span>
-              </button>
-
-              <select
-                value={selectedProfileId}
-                onChange={(e) => void setSessionModel(e.target.value)}
-                aria-label="Composer model selector"
-                className="max-w-[200px] rounded-md border px-2 py-1 text-xs outline-none"
-                style={{
-                  backgroundColor: "var(--bg-canvas)",
-                  borderColor: "var(--border-subtle)",
-                  color: "var(--fg-primary)",
-                }}
-              >
-                {profiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-
-              <div
-                className="flex items-center rounded-md border p-0.5 text-[11px]"
-                style={{
-                  borderColor: "var(--border-subtle)",
-                  backgroundColor: "var(--bg-canvas)",
-                }}
-              >
-                {PERMISSION_MODES.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    title={m.hint}
-                    onClick={() => void setSessionPermissionMode(m.id)}
-                    className="rounded px-2 py-0.5 font-medium transition-colors"
-                    style={
-                      permissionMode === m.id
-                        ? {
-                            backgroundColor: "var(--accent-soft)",
-                            color: "var(--accent)",
-                          }
-                        : { color: "var(--fg-muted)" }
-                    }
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {isRunning ? (
-              <button
-                type="button"
-                onClick={() => void interruptActiveSession()}
-                className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
-                style={{
-                  borderColor: "var(--danger)",
-                  color: "var(--danger)",
-                }}
-              >
-                <CircleStop className="size-3.5" />
-                Interrupt
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void handleSend()}
-                disabled={!draft.trim()}
-                data-testid="cowork-send-btn"
-                className="flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium text-white transition-opacity disabled:opacity-40"
-                style={{ backgroundColor: "var(--accent)" }}
-              >
-                <Send className="size-3.5" />
-                Send
-              </button>
-            )}
-          </div>
+          >
+            松开即可上传文件到当前任务
+          </span>
         </div>
-      </div>
+      )}
     </main>
   );
 }

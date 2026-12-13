@@ -1,367 +1,303 @@
 import {
   Blocks,
   CalendarClock,
-  Cpu,
-  KeyRound,
-  Loader2,
-  MessageSquare,
+  Moon,
+  PanelLeftClose,
   Plus,
   Search,
-  Server,
-  Shield,
-  ShieldAlert,
+  Settings,
+  Sun,
   Trash2,
 } from "lucide-react";
-import { cn, formatShortTime } from "../lib/utils";
-import { useAppStore, type NavView } from "../store/useAppStore";
-
-const NAV_ITEMS: Array<{
-  id: NavView;
-  label: string;
-  icon: typeof MessageSquare;
-}> = [
-  { id: "cowork", label: "Cowork", icon: MessageSquare },
-  { id: "models", label: "Models & Auth", icon: KeyRound },
-  { id: "vm", label: "VM Sandbox", icon: Shield },
-  { id: "skills-mcp", label: "Skills & MCP", icon: Blocks },
-  { id: "schedules", label: "Schedules", icon: CalendarClock },
-];
+import { NavisLogo } from "./NavisLogo";
+import { cn } from "../lib/utils";
+import { useAppStore } from "../store/useAppStore";
 
 export function Sidebar() {
+  const sidebarOpen = useAppStore((s) => s.sidebarOpen);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const activeView = useAppStore((s) => s.activeView);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const sessions = useAppStore((s) => s.sessions);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
-  const activeSession = useAppStore((s) => s.activeSession);
   const createSession = useAppStore((s) => s.createSession);
   const selectSession = useAppStore((s) => s.selectSession);
   const deleteSession = useAppStore((s) => s.deleteSession);
-  const profiles = useAppStore((s) => s.profiles);
-  const setSessionModel = useAppStore((s) => s.setSessionModel);
-  const vmStatus = useAppStore((s) => s.vmStatus);
-  const searchQuery = useAppStore((s) => s.searchQuery);
-  const searchHits = useAppStore((s) => s.searchHits);
-  const searchTranscripts = useAppStore((s) => s.searchTranscripts);
+  const openCommandPalette = useAppStore((s) => s.openCommandPalette);
+  const openSettings = useAppStore((s) => s.openSettings);
+  const theme = useAppStore((s) => s.theme);
+  const toggleTheme = useAppStore((s) => s.toggleTheme);
+  const platformInfo = useAppStore((s) => s.platformInfo);
 
-  const selectedProfileId =
-    activeSession?.profileId ?? profiles[0]?.id ?? "claude-subscription";
+  if (!sidebarOpen) {
+    return null;
+  }
+
+  const isMac = platformInfo?.platform === "darwin";
 
   return (
     <aside
-      className="flex w-[264px] shrink-0 flex-col border-r"
+      data-testid="app-sidebar"
+      className="flex h-full w-[252px] shrink-0 flex-col border-r"
       style={{
         backgroundColor: "var(--bg-sidebar)",
         borderColor: "var(--border-subtle)",
       }}
     >
-      {/* Top CTA + Search */}
-      <div className="space-y-2.5 p-3">
+      {/* Brand header (aligned with 44px titlebar drag region) */}
+      <div
+        className={cn(
+          "app-drag-region flex h-11 shrink-0 items-center justify-between px-3",
+          isMac && "pl-16",
+        )}
+      >
+        <button
+          type="button"
+          onClick={() => setActiveView("cowork")}
+          className="app-no-drag flex items-center gap-2 rounded-lg px-1 py-1 text-left transition-opacity hover:opacity-85"
+        >
+          <NavisLogo size="sm" />
+          <span
+            className="text-[14px] font-semibold tracking-tight"
+            style={{ color: "var(--text-primary)" }}
+          >
+            Navis
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={toggleSidebar}
+          data-testid="collapse-sidebar-btn"
+          className="app-no-drag navis-row-hover flex size-7 items-center justify-center rounded-md"
+          style={{ color: "var(--text-muted)" }}
+          title="收起侧边栏 (Ctrl+B)"
+          aria-label="收起侧边栏"
+        >
+          <PanelLeftClose className="size-4" />
+        </button>
+      </div>
+
+      {/* Lightweight borderless primary navigation */}
+      <nav className="space-y-0.5 px-2.5 pt-1 pb-3" aria-label="主导航">
         <button
           type="button"
           onClick={() => void createSession()}
           data-testid="new-session-btn"
-          className="flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2 text-[13px] font-medium text-white shadow-sm transition-opacity hover:opacity-95"
-          style={{ backgroundColor: "var(--accent)" }}
+          className="navis-row-hover group flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium"
+          style={{ color: "var(--text-primary)" }}
         >
-          <Plus className="size-4" />
-          New Cowork Session
+          <span className="flex items-center gap-2.5">
+            <span
+              className="flex size-5 items-center justify-center rounded-md"
+              style={{
+                backgroundColor: "var(--accent-soft)",
+                color: "var(--accent)",
+              }}
+            >
+              <Plus className="size-3.5" />
+            </span>
+            <span>新任务</span>
+          </span>
+          <span
+            className="text-[11px] opacity-0 transition-opacity group-hover:opacity-100"
+            style={{ color: "var(--text-muted)" }}
+          >
+            Ctrl+N
+          </span>
         </button>
-
-        <div className="relative">
-          <Search
-            className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2"
-            style={{ color: "var(--fg-muted)" }}
-          />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => void searchTranscripts(e.target.value)}
-            placeholder="Search transcripts…"
-            aria-label="Search transcripts"
-            className="w-full rounded-lg border py-1.5 pr-2.5 pl-8 text-xs outline-none transition-colors select-text focus:ring-1"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              borderColor: "var(--border-subtle)",
-              color: "var(--fg-primary)",
-            }}
-          />
-        </div>
-
-        {searchQuery.trim().length > 0 && (
-          <div
-            className="max-h-44 overflow-y-auto rounded-lg border p-1.5 text-xs shadow-sm"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              borderColor: "var(--border-subtle)",
-            }}
-          >
-            {searchHits.length === 0 ? (
-              <div className="px-2 py-2 text-[11px]" style={{ color: "var(--fg-muted)" }}>
-                No matching transcripts
-              </div>
-            ) : (
-              searchHits.map((hit, idx) => (
-                <button
-                  key={`${hit.sessionId}-${idx}`}
-                  type="button"
-                  onClick={() => {
-                    void selectSession(hit.sessionId);
-                    void searchTranscripts("");
-                  }}
-                  className="block w-full rounded-md px-2 py-1.5 text-left hover:bg-black/5 dark:hover:bg-white/5"
-                >
-                  <div className="truncate font-medium">{hit.sessionTitle}</div>
-                  <div
-                    className="truncate text-[11px]"
-                    style={{ color: "var(--fg-muted)" }}
-                  >
-                    {hit.snippet}
-                  </div>
-                </button>
-              ))
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Session List */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-        <div
-          className="px-2 pb-1.5 text-[10px] font-semibold tracking-wider uppercase"
-          style={{ color: "var(--fg-muted)" }}
-        >
-          Sessions ({sessions.length})
-        </div>
-
-        {sessions.length === 0 ? (
-          <div
-            className="rounded-lg border border-dashed px-3 py-5 text-center text-xs"
-            style={{
-              borderColor: "var(--border-subtle)",
-              color: "var(--fg-muted)",
-            }}
-          >
-            Start a Cowork session to mount folders, run tasks, and inspect outputs.
-          </div>
-        ) : (
-          <div className="space-y-0.5">
-            {sessions.map((sess) => {
-              const active =
-                activeView === "cowork" && sess.id === activeSessionId;
-              return (
-                <div
-                  key={sess.id}
-                  onClick={() => void selectSession(sess.id)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      void selectSession(sess.id);
-                    }
-                  }}
-                  className={cn(
-                    "group flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors",
-                    active
-                      ? "font-medium"
-                      : "hover:bg-black/[0.04] dark:hover:bg-white/[0.05]",
-                  )}
-                  style={
-                    active
-                      ? {
-                          backgroundColor: "var(--bg-elevated)",
-                          color: "var(--fg-primary)",
-                        }
-                      : { color: "var(--fg-secondary)" }
-                  }
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      {sess.status === "running" && (
-                        <Loader2
-                          className="size-3 shrink-0 animate-spin"
-                          style={{ color: "var(--accent)" }}
-                        />
-                      )}
-                      {(sess.status === "waiting_approval" ||
-                        sess.pendingApprovals > 0) && (
-                        <ShieldAlert
-                          className="size-3.5 shrink-0 animate-pulse"
-                          style={{ color: "var(--warning)" }}
-                        />
-                      )}
-                      <span className="truncate">{sess.title}</span>
-                    </div>
-                    <div
-                      className="mt-0.5 flex items-center gap-2 text-[10px]"
-                      style={{ color: "var(--fg-muted)" }}
-                    >
-                      <span className="truncate">{sess.model || sess.harness}</span>
-                      <span>·</span>
-                      <span>{formatShortTime(sess.updatedAt)}</span>
-                      {sess.pendingApprovals > 0 && (
-                        <span
-                          className="rounded px-1 py-0.2 font-semibold"
-                          style={{
-                            backgroundColor: "rgba(230, 162, 60, 0.16)",
-                            color: "var(--warning)",
-                          }}
-                        >
-                          {sess.pendingApprovals} pending
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void deleteSession(sess.id);
-                    }}
-                    className="rounded p-1 opacity-0 transition-opacity hover:bg-red-500/15 hover:text-red-400 group-hover:opacity-100"
-                    title="Delete session"
-                    aria-label={`Delete ${sess.title}`}
-                  >
-                    <Trash2 className="size-3" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Model quick-picker + Sandbox Mode pill */}
-      <div
-        className="space-y-2 border-t p-2.5"
-        style={{ borderColor: "var(--border-subtle)" }}
-      >
-        <div>
-          <label
-            htmlFor="sidebar-model-picker"
-            className="mb-1 block text-[10px] font-semibold tracking-wider uppercase"
-            style={{ color: "var(--fg-muted)" }}
-          >
-            Active Model / Track
-          </label>
-          <select
-            id="sidebar-model-picker"
-            value={selectedProfileId}
-            onChange={(e) => void setSessionModel(e.target.value)}
-            className="w-full rounded-md border px-2 py-1.5 text-xs outline-none"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              borderColor: "var(--border-subtle)",
-              color: "var(--fg-primary)",
-            }}
-          >
-            {profiles.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.track === "subscription"
-                  ? "★ "
-                  : p.track === "external-gateway"
-                    ? "⇄ "
-                    : ""}
-                {p.name}
-              </option>
-            ))}
-          </select>
-        </div>
 
         <button
           type="button"
-          onClick={() => setActiveView("vm")}
-          className="flex w-full items-center justify-between rounded-md border px-2.5 py-1.5 text-[11px] transition-colors hover:opacity-90"
-          style={{
-            backgroundColor: "var(--bg-surface)",
-            borderColor: "var(--border-subtle)",
-            color: "var(--fg-secondary)",
-          }}
+          onClick={openCommandPalette}
+          data-testid="open-search-btn"
+          className="navis-row-hover group flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px]"
+          style={{ color: "var(--text-secondary)" }}
         >
-          <span className="flex items-center gap-1.5">
-            {vmStatus?.executionMode === "local" ? (
-              <Cpu className="size-3.5" style={{ color: "var(--accent)" }} />
-            ) : (
-              <Shield
-                className="size-3.5"
-                style={{
-                  color: vmStatus?.vmRunning ? "var(--success)" : "var(--warning)",
-                }}
-              />
-            )}
-            <span>
-              {vmStatus?.executionMode === "local"
-                ? "Local Mode"
-                : "VM Sandbox"}
-            </span>
+          <span className="flex items-center gap-2.5">
+            <Search className="size-4 shrink-0" />
+            <span>搜索</span>
           </span>
           <span
-            className="text-[10px] font-medium"
-            style={{
-              color:
-                vmStatus?.executionMode === "local"
-                  ? "var(--accent)"
-                  : vmStatus?.vmRunning
-                    ? "var(--success)"
-                    : "var(--fg-muted)",
-            }}
+            className="text-[11px] opacity-70"
+            style={{ color: "var(--text-muted)" }}
           >
-            {vmStatus?.executionMode === "local"
-              ? "Consented"
-              : vmStatus?.vmRunning
-                ? "Running"
-                : "Off"}
+            Ctrl+K
           </span>
         </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveView("skills-mcp")}
+          data-testid="nav-skills-mcp"
+          className="navis-row-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+          style={
+            activeView === "skills-mcp"
+              ? {
+                  backgroundColor: "var(--bg-active)",
+                  color: "var(--text-primary)",
+                  fontWeight: 500,
+                }
+              : { color: "var(--text-secondary)" }
+          }
+        >
+          <Blocks className="size-4 shrink-0" />
+          <span>技能与工具</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveView("schedules")}
+          data-testid="nav-schedules"
+          className="navis-row-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+          style={
+            activeView === "schedules"
+              ? {
+                  backgroundColor: "var(--bg-active)",
+                  color: "var(--text-primary)",
+                  fontWeight: 500,
+                }
+              : { color: "var(--text-secondary)" }
+          }
+        >
+          <CalendarClock className="size-4 shrink-0" />
+          <span>定时任务</span>
+        </button>
+      </nav>
+
+      {/* Recents — minimalist single-line list without box borders */}
+      <div className="flex min-h-0 flex-1 flex-col px-2.5">
+        <div
+          className="px-2.5 pb-1.5 text-[11px] font-medium"
+          style={{ color: "var(--text-muted)" }}
+        >
+          最近任务
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto pb-2">
+          {sessions.length === 0 ? (
+            <div
+              className="px-2.5 py-3 text-[12px]"
+              style={{ color: "var(--text-muted)" }}
+            >
+              暂无历史任务
+            </div>
+          ) : (
+            <div className="space-y-0.5">
+              {sessions.map((sess) => {
+                const active =
+                  activeView === "cowork" && sess.id === activeSessionId;
+                const isRunning = sess.status === "running";
+                const needsAttention =
+                  sess.status === "waiting_approval" ||
+                  sess.status === "waiting_dialog" ||
+                  sess.pendingApprovals > 0;
+
+                return (
+                  <div
+                    key={sess.id}
+                    onClick={() => void selectSession(sess.id)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        void selectSession(sess.id);
+                      }
+                    }}
+                    className="navis-row-hover group flex h-8 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-[13px]"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: "var(--bg-active)",
+                            color: "var(--text-primary)",
+                            fontWeight: 500,
+                          }
+                        : { color: "var(--text-secondary)" }
+                    }
+                    title={sess.title}
+                  >
+                    {isRunning && (
+                      <span
+                        className="size-1.5 shrink-0 animate-pulse rounded-full"
+                        style={{ backgroundColor: "var(--accent)" }}
+                        aria-label="运行中"
+                      />
+                    )}
+                    {!isRunning && needsAttention && (
+                      <span
+                        className="size-1.5 shrink-0 animate-pulse rounded-full"
+                        style={{ backgroundColor: "var(--warning)" }}
+                        aria-label="待审批"
+                      />
+                    )}
+                    <span className="min-w-0 flex-1 truncate">
+                      {sess.title === "New Cowork Session"
+                        ? "新任务"
+                        : sess.title}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void deleteSession(sess.id);
+                      }}
+                      className="flex size-5 shrink-0 items-center justify-center rounded opacity-0 transition-opacity hover:bg-black/10 group-hover:opacity-100 dark:hover:bg-white/10"
+                      style={{ color: "var(--text-muted)" }}
+                      title="删除任务"
+                      aria-label={`删除任务 ${sess.title}`}
+                    >
+                      <Trash2 className="size-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* Bottom Navigation */}
-      <nav
-        className="space-y-0.5 border-t p-2"
+      {/* Footer: Settings + Theme toggle + understated roadmap hint */}
+      <div
+        className="shrink-0 space-y-1 border-t px-2.5 py-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
-        aria-label="Main navigation"
       >
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const active = activeView === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveView(item.id)}
-              data-testid={`nav-${item.id}`}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors"
-              style={
-                active
-                  ? {
-                      backgroundColor: "var(--accent-soft)",
-                      color: "var(--accent)",
-                    }
-                  : { color: "var(--fg-secondary)" }
-              }
-            >
-              <Icon className="size-3.5" />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => openSettings("models")}
+            data-testid="open-settings-btn"
+            className="navis-row-hover flex flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            <Settings className="size-4 shrink-0" />
+            <span>设置</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleTheme}
+            data-testid="toggle-theme-btn"
+            className="navis-row-hover flex size-8 shrink-0 items-center justify-center rounded-lg"
+            style={{ color: "var(--text-secondary)" }}
+            title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
+            aria-label={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
+          >
+            {theme === "dark" ? (
+              <Sun className="size-4" />
+            ) : (
+              <Moon className="size-4" />
+            )}
+          </button>
+        </div>
 
         <div
-          className="mt-1 flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[11px] opacity-60"
-          style={{ color: "var(--fg-muted)" }}
-          title="K8s & SSH Ops Workbench ships in the next milestone after Cowork AI Engine"
+          className="px-2.5 pt-0.5 text-[11px]"
+          style={{ color: "var(--text-muted)", opacity: 0.72 }}
         >
-          <span className="flex items-center gap-2">
-            <Server className="size-3.5" />
-            <span>K8s &amp; SSH</span>
-          </span>
-          <span
-            className="rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase"
-            style={{ backgroundColor: "var(--bg-elevated)" }}
-          >
-            Coming Next
-          </span>
+          K8s · SSH（即将推出）
         </div>
-      </nav>
+      </div>
     </aside>
   );
 }
