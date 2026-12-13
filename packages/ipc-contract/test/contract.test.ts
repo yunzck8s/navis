@@ -1,0 +1,118 @@
+import { describe, expect, it } from "vitest";
+import {
+  ApprovalDecideRequestSchema,
+  CoworkEventSchema,
+  EIPC_CHANNELS,
+  SetExecutionModeRequestSchema,
+  eipcEventChannel,
+  eipcMessageChannel,
+} from "../src/index.js";
+
+describe("@navis/ipc-contract", () => {
+  it("formats Claude Desktop-style namespaced EIPC channels", () => {
+    expect(eipcMessageChannel("cowork", "sendMessage")).toBe(
+      "$eipc_message$_navis.cowork_$_sendMessage",
+    );
+    expect(eipcEventChannel("cowork", "onEvent")).toBe(
+      "$eipc_event$_navis.cowork_$_onEvent",
+    );
+    expect(EIPC_CHANNELS.window.getPlatformInfo).toBe(
+      "$eipc_message$_navis.window_$_getPlatformInfo",
+    );
+    expect(EIPC_CHANNELS.approval.decide).toBe(
+      "$eipc_message$_navis.approval_$_decide",
+    );
+    expect(EIPC_CHANNELS.vm.setExecutionMode).toBe(
+      "$eipc_message$_navis.vm_$_setExecutionMode",
+    );
+  });
+
+  it("validates all 13 discriminated CoworkEvent types", () => {
+    const base = { sessionId: "sess-1", timestamp: "2026-12-13T10:00:00.000Z" };
+    const samples = [
+      { ...base, type: "session.init", harness: "claude", model: "claude-sonnet-4-5", mcpStatus: "connected" },
+      { ...base, type: "text.delta", delta: "hello" },
+      { ...base, type: "thinking.delta", delta: "reasoning..." },
+      { ...base, type: "tool.call", toolId: "tu-1", toolName: "Read", input: { file_path: "/sessions/1/uploads/a.txt" } },
+      { ...base, type: "tool.result", toolId: "tu-1", output: "ok", isError: false },
+      {
+        ...base,
+        type: "approval.requested",
+        approval: {
+          id: "ap-1",
+          sessionId: "sess-1",
+          requestId: "req-1",
+          kind: "can_use_tool",
+          toolName: "Bash",
+          title: "Allow Bash execution",
+          summary: "Run ls -la",
+          input: { command: "ls -la" },
+          riskLevel: "medium",
+          createdAt: base.timestamp,
+        },
+      },
+      {
+        ...base,
+        type: "dialog.requested",
+        dialog: {
+          id: "dlg-1",
+          sessionId: "sess-1",
+          requestId: "req-2",
+          title: "Target output format",
+          prompt: "Choose report format",
+          options: [{ label: "DOCX", value: "docx" }],
+          allowCustomText: true,
+          multiSelect: false,
+          createdAt: base.timestamp,
+        },
+      },
+      { ...base, type: "subagent.started", taskId: "sub-1", title: "Analyze logs" },
+      { ...base, type: "subagent.progress", taskId: "sub-1", message: "Scanned 12 files" },
+      { ...base, type: "subagent.done", taskId: "sub-1", status: "done", summary: "Found 2 errors" },
+      { ...base, type: "output.updated", outputs: [] },
+      { ...base, type: "turn.done", durationMs: 1200, costUsd: 0.004, isError: false },
+      { ...base, type: "error", message: "Network timeout", code: "ETIMEDOUT" },
+    ];
+
+    for (const s of samples) {
+      const parsed = CoworkEventSchema.safeParse(s);
+      expect(parsed.success, `Failed event: ${s.type}`).toBe(true);
+    }
+  });
+
+  it("rejects invalid approval decisions and malformed execution mode consent", () => {
+    expect(
+      ApprovalDecideRequestSchema.safeParse({
+        approvalId: "ap-1",
+        decision: "allow_always",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      ApprovalDecideRequestSchema.safeParse({
+        approvalId: "ap-1",
+        decision: "sudo_bypass",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SetExecutionModeRequestSchema.safeParse({
+        mode: "local",
+        localExecConsent: {
+          accepted: false,
+          acknowledgedRisks: ["host-filesystem"],
+        },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SetExecutionModeRequestSchema.safeParse({
+        mode: "local",
+        localExecConsent: {
+          accepted: true,
+          acknowledgedRisks: ["host-filesystem"],
+        },
+      }).success,
+    ).toBe(true);
+  });
+});

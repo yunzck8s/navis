@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: navis-file:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*;"
+    />
+    <title>Navis Cowork</title>
+    <style>
+      /* Instant zero-JS boot skeleton rendered before React hydrates */
+      html, body, #root {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        width: 100%;
+        overflow: hidden;
+        background: #1a1917;
+        color: #ede9e0;
+        font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      }
+      .boot-shell {
+        display: flex;
+        height: 100%;
+        width: 100%;
+      }
+      .boot-sidebar {
+        width: 264px;
+        border-right: 1px solid rgba(255, 255, 255, 0.08);
+        padding: 18px 14px;
+        box-sizing: border-box;
+        background: rgba(24, 23, 21, 0.9);
+      }
+      .boot-main {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+      }
+      .boot-logo {
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+        background: linear-gradient(135deg, #d97757, #b85639);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 700;
+        color: #fff;
+        font-size: 16px;
+        box-shadow: 0 8px 24px rgba(217, 119, 87, 0.28);
+      }
+      .boot-bar {
+        height: 10px;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.07);
+        margin-bottom: 10px;
+        animation: bootPulse 1.5s ease-in-out infinite;
+      }
+      @keyframes bootPulse {
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 0.85; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="boot-shell" aria-label="Loading Navis Cowork">
+        <div class="boot-sidebar">
+          <div class="boot-bar" style="width: 120px; height: 14px; margin-bottom: 24px"></div>
+          <div class="boot-bar" style="width: 100%; height: 34px; margin-bottom: 18px"></div>
+          <div class="boot-bar" style="width: 82%"></div>
+          <div class="boot-bar" style="width: 68%"></div>
+          <div class="boot-bar" style="width: 76%"></div>
+        </div>
+        <div class="boot-main">
+          <div class="boot-logo">N</div>
+          <div style="font-size: 13px; color: #a7a095; letter-spacing: 0.02em">
+            Initializing Navis Cowork…
+          </div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

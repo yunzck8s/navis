@@ -1,0 +1,127 @@
+import { z } from "zod";
+import {
+  HarnessKindSchema,
+  OutputArtifactSchema,
+  PendingApprovalSchema,
+  PendingDialogSchema,
+} from "./schemas.js";
+
+const BaseEventFields = {
+  sessionId: z.string(),
+  timestamp: z.string(),
+};
+
+export const SessionInitEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("session.init"),
+  harness: HarnessKindSchema,
+  model: z.string(),
+  cliSessionId: z.string().optional(),
+  mcpStatus: z.string(),
+});
+
+export const TextDeltaEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("text.delta"),
+  delta: z.string(),
+});
+
+export const ThinkingDeltaEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("thinking.delta"),
+  delta: z.string(),
+});
+
+export const ToolCallEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("tool.call"),
+  toolId: z.string(),
+  toolName: z.string(),
+  input: z.unknown(),
+});
+
+export const ToolResultEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("tool.result"),
+  toolId: z.string(),
+  output: z.string(),
+  isError: z.boolean(),
+});
+
+export const ApprovalRequestedEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("approval.requested"),
+  approval: PendingApprovalSchema,
+});
+
+export const DialogRequestedEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("dialog.requested"),
+  dialog: PendingDialogSchema,
+});
+
+export const SubagentStartedEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("subagent.started"),
+  taskId: z.string(),
+  title: z.string(),
+  description: z.string().optional(),
+});
+
+export const SubagentProgressEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("subagent.progress"),
+  taskId: z.string(),
+  message: z.string(),
+});
+
+export const SubagentDoneEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("subagent.done"),
+  taskId: z.string(),
+  status: z.enum(["done", "error"]),
+  summary: z.string().optional(),
+});
+
+export const OutputUpdatedEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("output.updated"),
+  outputs: z.array(OutputArtifactSchema),
+});
+
+export const TurnDoneEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("turn.done"),
+  resultText: z.string().optional(),
+  durationMs: z.number().optional(),
+  costUsd: z.number().optional(),
+  inputTokens: z.number().optional(),
+  outputTokens: z.number().optional(),
+  isError: z.boolean().optional(),
+});
+
+export const ErrorEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("error"),
+  message: z.string(),
+  code: z.string().optional(),
+});
+
+export const CoworkEventSchema = z.discriminatedUnion("type", [
+  SessionInitEventSchema,
+  TextDeltaEventSchema,
+  ThinkingDeltaEventSchema,
+  ToolCallEventSchema,
+  ToolResultEventSchema,
+  ApprovalRequestedEventSchema,
+  DialogRequestedEventSchema,
+  SubagentStartedEventSchema,
+  SubagentProgressEventSchema,
+  SubagentDoneEventSchema,
+  OutputUpdatedEventSchema,
+  TurnDoneEventSchema,
+  ErrorEventSchema,
+]);
+
+export type CoworkEvent = z.infer<typeof CoworkEventSchema>;
+export type CoworkEventType = CoworkEvent["type"];
