@@ -101,12 +101,18 @@ STAGING_DIR="${WORK_DIR}/rootfs"
 mkdir -p "${STAGING_DIR}"
 docker export "${CONTAINER_ID}" | tar -xf - -C "${STAGING_DIR}"
 
-# Remove Docker-injected marker file not needed inside Micro-VM
-rm -f "${STAGING_DIR}/.dockerenv"
+# Remove Docker-injected marker file not needed inside Micro-VM and point
+# /etc/resolv.conf at /run/resolv.conf so DNS config works on a read-only rootfs.
+rm -f "${STAGING_DIR}/.dockerenv" "${STAGING_DIR}/etc/resolv.conf"
+ln -s /run/resolv.conf "${STAGING_DIR}/etc/resolv.conf"
 
-# Verify minimal init exists before packing ext4
+# Verify minimal init and pre-linked navis-bin targets exist before packing ext4
 if [ ! -x "${STAGING_DIR}/sbin/navis-init" ]; then
   echo "error: /sbin/navis-init missing or non-executable in exported rootfs" >&2
+  exit 1
+fi
+if [ ! -L "${STAGING_DIR}/usr/local/bin/navis-guestd" ]; then
+  echo "error: /usr/local/bin/navis-guestd symlink missing in exported rootfs" >&2
   exit 1
 fi
 

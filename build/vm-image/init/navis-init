@@ -1,5 +1,6 @@
 #!/bin/bash
 # /sbin/navis-init — Minimal PID 1 init for the Navis 4-disk Linux Micro-VM.
+# Designed to boot cleanly with `/` (`rootfs`) mounted strictly read-only (`ro`).
 #
 # Disk topology (mirrors Claude Cowork Micro-VM layout, built from open-source upstream):
 #   Kernel + initrd : vmlinux + initrd-micro
@@ -10,7 +11,7 @@
 
 set -u
 
-export PATH="/opt/navis/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="/mnt/navis-bin/bin:/opt/navis/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export HOME="/sessions/home"
 export TMPDIR="/sessions/tmp"
 export NAVIS_VM="1"
@@ -27,10 +28,40 @@ mount_if_needed() {
   local src="$2"
   local target="$3"
   local opts="${4:-defaults}"
-  mkdir -p "$target"
+  [ -d "$target" ] || mkdir -p "$target" 2>/dev/null || true
   if ! mountpoint -q "$target" 2>/dev/null; then
     mount -t "$fstype" -o "$opts" "$src" "$target" 2>/dev/null || \
       log "warn: failed to mount $fstype $src -> $target"
+  fi
+}
+
+# Mount a writable overlay (or tmpfs copy fallback) over a directory on a read-only rootfs.
+mount_writable_overlay() {
+  local target="$1"
+  local tag="$2"
+  local base="/run/navis-overlay/${tag}"
+  local upper="${base}/upper"
+  local work="${base}/work"
+
+  [ -d "$target" ] || return 0
+  mountpoint -q "$target" 2>/dev/null && return 0
+
+  mkdir -p "$upper" "$work"
+  if grep -qw overlay /proc/filesystems 2>/dev/null || modprobe overlay 2>/dev/null; then
+    if mount -t overlay overlay -o "lowerdir=${target},upperdir=${upper},workdir=${work}" "$target" 2>/dev/null; then
+      log "mounted writable overlay on ${target}"
+      return 0
+    fi
+  fi
+
+  # Fallback when overlayfs is unavailable in kernel: copy lower dir into tmpfs and bind-mount
+  local copy_dir="${base}/copy"
+  mkdir -p "$copy_dir"
+  cp -a "${target}/." "${copy_dir}/" 2>/dev/null || true
+  if mount --bind "$copy_dir" "$target" 2>/dev/null; then
+    log "mounted writable tmpfs bind-overlay on ${target}"
+  else
+    log "warn: failed to make ${target} writable on read-only rootfs"
   fi
 }
 
@@ -80,6 +111,10 @@ setup_base_fs() {
   if [ -d /sys/fs/fuse/connections ]; then
     mount_if_needed fusectl fusectl /sys/fs/fuse/connections "defaults"
   fi
+
+  # Make CA trust directories writable (both for boot-time import and runtime installCACerts RPC)
+  mount_writable_overlay /usr/local/share/ca-certificates ca-local
+  mount_writable_overlay /etc/ssl/certs ssl-certs
 }
 
 setup_hostname_and_network() {
@@ -106,8 +141,13 @@ setup_hostname_and_network() {
     fi
   fi
 
-  if [ ! -s /etc/resolv.conf ]; then
-    printf "nameserver %s\noptions timeout:2 attempts:2\n" "$NAVIS_GATEWAY_IP" > /etc/resolv.conf 2>/dev/null || true
+  # Write DNS resolver configuration into writable /run/resolv.conf.
+  # /etc/resolv.conf is pre-symlinked to /run/resolv.conf in rootfs; bind-mount as fallback.
+  if [ ! -s /run/resolv.conf ]; then
+    printf "nameserver %s\noptions timeout:2 attempts:2\n" "$NAVIS_GATEWAY_IP" > /run/resolv.conf 2>/dev/null || true
+  fi
+  if [ ! -L /etc/resolv.conf ] && [ -e /etc/resolv.conf ]; then
+    mount --bind /run/resolv.conf /etc/resolv.conf 2>/dev/null || true
   fi
 }
 
@@ -115,22 +155,14 @@ mount_navis_bin() {
   local dev
   dev="$(find_block_dev "navis-bin" /dev/vdb /dev/sdb || true)"
   if [ -z "$dev" ]; then
-    log "warn: navis-bin disk not found; falling back to rootfs binaries"
+    log "warn: navis-bin disk not found; checking pre-installed rootfs binaries"
     return 0
   fi
 
-  mkdir -p /mnt/navis-bin /opt/navis /usr/local/bin
+  # /mnt/navis-bin and /usr/local/bin/navis-{guestd,fsguard} symlinks are pre-created in rootfs
+  # so mounting navis-bin works cleanly on a strictly read-only `/`.
   if mount -t ext4 -o ro,noatime "$dev" /mnt/navis-bin 2>/dev/null; then
     log "mounted navis-bin ($dev) read-only at /mnt/navis-bin"
-    if [ -x /mnt/navis-bin/bin/navis-guestd ]; then
-      ln -sfn /mnt/navis-bin/bin/navis-guestd /usr/local/bin/navis-guestd
-    fi
-    if [ -x /mnt/navis-bin/bin/navis-fsguard ]; then
-      ln -sfn /mnt/navis-bin/bin/navis-fsguard /usr/local/bin/navis-fsguard
-    fi
-    if [ -x /mnt/navis-bin/opt/navis/cli-wrapper ]; then
-      ln -sfn /mnt/navis-bin/opt/navis/cli-wrapper /opt/navis/cli-wrapper
-    fi
   else
     log "warn: failed to mount navis-bin disk $dev"
   fi
@@ -139,7 +171,6 @@ mount_navis_bin() {
 mount_session_disk() {
   local dev
   dev="$(find_block_dev "navis-session" /dev/vdc /dev/sdc || true)"
-  mkdir -p /sessions
   if [ -n "$dev" ]; then
     if mount -t ext4 -o rw,noatime "$dev" /sessions 2>/dev/null; then
       log "mounted sessiondata ($dev) read-write at /sessions"
@@ -159,7 +190,6 @@ mount_session_disk() {
 mount_host_shares() {
   local tag="${NAVIS_HOST_TAG:-navis-host}"
   local fs_hint="${NAVIS_HOST_FS:-auto}"
-  mkdir -p /mnt/host
 
   if [ "$fs_hint" = "virtiofs" ] || [ "$fs_hint" = "auto" ]; then
     if grep -q virtiofs /proc/filesystems 2>/dev/null; then
@@ -185,7 +215,7 @@ mount_host_shares() {
 install_ca_certificates() {
   local ca_target="/usr/local/share/ca-certificates/navis"
   local updated=0
-  mkdir -p "$ca_target"
+  mkdir -p "$ca_target" 2>/dev/null || true
 
   for src_dir in /sessions/.navis/ca-certificates /etc/navis/ca-certificates; do
     if [ -d "$src_dir" ]; then
@@ -204,6 +234,16 @@ install_ca_certificates() {
     log "updating system CA trust store from host-injected certificates"
     update-ca-certificates --fresh >/dev/null 2>&1 || log "warn: update-ca-certificates failed"
   fi
+}
+
+resolve_guestd_bin() {
+  for candidate in /mnt/navis-bin/bin/navis-guestd /usr/local/bin/navis-guestd; do
+    if [ -x "$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
 }
 
 cleanup_and_poweroff() {
@@ -229,8 +269,9 @@ mount_session_disk
 mount_host_shares
 install_ca_certificates
 
-if [ ! -x /usr/local/bin/navis-guestd ]; then
-  log "error: /usr/local/bin/navis-guestd not found or not executable"
+GUESTD_BIN="$(resolve_guestd_bin || true)"
+if [ -z "$GUESTD_BIN" ]; then
+  log "error: navis-guestd not found or not executable in /mnt/navis-bin/bin or /usr/local/bin"
   if [ -t 0 ]; then
     exec /bin/bash
   fi
@@ -238,9 +279,9 @@ if [ ! -x /usr/local/bin/navis-guestd ]; then
   cleanup_and_poweroff
 fi
 
-log "starting /usr/local/bin/navis-guestd (vsock port ${NAVIS_GUESTD_PORT})"
+log "starting ${GUESTD_BIN} (vsock port ${NAVIS_GUESTD_PORT})"
 if command -v tini >/dev/null 2>&1 && [ "$$" -eq 1 ]; then
-  exec /usr/bin/tini -s -- /usr/local/bin/navis-guestd --vsock-port "${NAVIS_GUESTD_PORT}"
+  exec /usr/bin/tini -s -- "${GUESTD_BIN}" --vsock-port "${NAVIS_GUESTD_PORT}"
 else
-  exec /usr/local/bin/navis-guestd --vsock-port "${NAVIS_GUESTD_PORT}"
+  exec "${GUESTD_BIN}" --vsock-port "${NAVIS_GUESTD_PORT}"
 fi

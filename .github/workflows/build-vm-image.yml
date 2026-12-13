@@ -166,7 +166,7 @@ jobs:
           mount -t proc proc /proc
           mount -t sysfs sysfs /sys
           mount -t devtmpfs devtmpfs /dev
-          for mod in virtio_pci virtio_blk virtio_scsi scsi_mod sd_mod ext4 9pnet_virtio 9p virtiofs vsock vmw_vsock_virtio_transport; do
+          for mod in hv_vmbus hv_storvsc hv_netvsc hv_sock virtio_pci virtio_blk virtio_scsi scsi_mod sd_mod ext4 overlay 9pnet_virtio 9p virtiofs vsock vmw_vsock_virtio_transport; do
             /bin/busybox modprobe "${mod}" 2>/dev/null || true
           done
           ROOTDEV="$(/bin/busybox blkid | /bin/busybox grep "navis-rootfs" | /bin/busybox cut -d: -f1 | /bin/busybox head -n 1)"
@@ -249,6 +249,8 @@ jobs:
           e2fsck -fn "${SMOKE_DIR}/sessiondata.raw"
 
           debugfs -R "stat /sbin/navis-init" "${SMOKE_DIR}/rootfs.raw" >/dev/null
+          debugfs -R "stat /usr/local/bin/navis-guestd" "${SMOKE_DIR}/rootfs.raw" >/dev/null
+          debugfs -R "stat /etc/resolv.conf" "${SMOKE_DIR}/rootfs.raw" >/dev/null
           debugfs -R "stat /bin/navis-guestd" "${SMOKE_DIR}/navis-bin.raw" >/dev/null
           debugfs -R "stat /bin/navis-fsguard" "${SMOKE_DIR}/navis-bin.raw" >/dev/null
           debugfs -R "stat /opt/navis/cli-wrapper" "${SMOKE_DIR}/navis-bin.raw" >/dev/null

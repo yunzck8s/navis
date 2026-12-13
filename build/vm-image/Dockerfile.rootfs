@@ -98,7 +98,13 @@ RUN if [ "${FULL_OFFICE}" = "1" ]; then \
     fi
 
 # 5. Micro-VM directory layout, FUSE configuration, non-root cowork user, and release metadata
+#    Pre-create all mountpoints and symlinks required when rootfs is mounted strictly read-only.
 RUN mkdir -p \
+        /proc \
+        /sys \
+        /dev \
+        /run \
+        /tmp \
         /sessions \
         /mnt/navis-bin \
         /mnt/host \
@@ -111,10 +117,14 @@ RUN mkdir -p \
         "${NAVIS_ROOTFS_VERSION}" "${FULL_OFFICE}" "${NODE_MAJOR}" > /etc/navis/rootfs-release \
     && rm -rf /tmp/* /var/tmp/* /var/cache/apt/archives/*
 
-# 6. Install minimal PID 1 init script and fallback cli-wrapper
+# 6. Install minimal PID 1 init script, fallback cli-wrapper, and pre-linked navis-bin paths
+#    so a read-only rootfs never attempts to create symlinks on `/` at boot.
 COPY init/navis-init /sbin/navis-init
-COPY cli-wrapper/cli-wrapper.sh /opt/navis/cli-wrapper
-RUN chmod 0755 /sbin/navis-init /opt/navis/cli-wrapper
+COPY cli-wrapper/cli-wrapper.sh /opt/navis/cli-wrapper-fallback
+RUN chmod 0755 /sbin/navis-init /opt/navis/cli-wrapper-fallback \
+    && ln -sfn /mnt/navis-bin/bin/navis-guestd /usr/local/bin/navis-guestd \
+    && ln -sfn /mnt/navis-bin/bin/navis-fsguard /usr/local/bin/navis-fsguard \
+    && ln -sfn /mnt/navis-bin/opt/navis/cli-wrapper /opt/navis/cli-wrapper
 
 ENV PATH="/opt/navis/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     LANG="C.UTF-8" \
