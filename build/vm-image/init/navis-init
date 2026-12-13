@@ -1,0 +1,246 @@
+#!/bin/bash
+# /sbin/navis-init — Minimal PID 1 init for the Navis 4-disk Linux Micro-VM.
+#
+# Disk topology (mirrors Claude Cowork Micro-VM layout, built from open-source upstream):
+#   Kernel + initrd : vmlinux + initrd-micro
+#   Disk 1 (ro)     : rootfs        (LABEL=navis-rootfs,   /dev/vda or /dev/sda)
+#   Disk 2 (ro)     : navis-bin     (LABEL=navis-bin,      /dev/vdb or /dev/sdb)
+#   Disk 3 (rw)     : sessiondata   (LABEL=navis-session,  /dev/vdc or /dev/sdc)
+#   Host shares     : Plan9 (Windows HCS) or VirtioFS (macOS Virtualization.framework)
+
+set -u
+
+export PATH="/opt/navis/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="/sessions/home"
+export TMPDIR="/sessions/tmp"
+export NAVIS_VM="1"
+export NAVIS_GATEWAY_IP="${NAVIS_GATEWAY_IP:-192.168.127.254}"
+export NAVIS_VM_IP="${NAVIS_VM_IP:-192.168.127.2/24}"
+export NAVIS_GUESTD_PORT="${NAVIS_GUESTD_PORT:-49152}"
+
+log() {
+  echo "[navis-init] $(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo 'boot') $*" >&2
+}
+
+mount_if_needed() {
+  local fstype="$1"
+  local src="$2"
+  local target="$3"
+  local opts="${4:-defaults}"
+  mkdir -p "$target"
+  if ! mountpoint -q "$target" 2>/dev/null; then
+    mount -t "$fstype" -o "$opts" "$src" "$target" 2>/dev/null || \
+      log "warn: failed to mount $fstype $src -> $target"
+  fi
+}
+
+parse_cmdline() {
+  local token
+  [ -r /proc/cmdline ] || return 0
+  for token in $(cat /proc/cmdline); do
+    case "$token" in
+      navis.vsock_port=*) NAVIS_GUESTD_PORT="${token#navis.vsock_port=}" ;;
+      navis.gateway_ip=*) NAVIS_GATEWAY_IP="${token#navis.gateway_ip=}" ;;
+      navis.vm_ip=*)      NAVIS_VM_IP="${token#navis.vm_ip=}" ;;
+      navis.host_tag=*)   NAVIS_HOST_TAG="${token#navis.host_tag=}" ;;
+      navis.host_fs=*)    NAVIS_HOST_FS="${token#navis.host_fs=}" ;;
+    esac
+  done
+}
+
+find_block_dev() {
+  local label="$1"
+  shift
+  local dev=""
+  if command -v blkid >/dev/null 2>&1; then
+    dev="$(blkid -L "$label" 2>/dev/null || true)"
+  fi
+  if [ -n "$dev" ] && [ -b "$dev" ]; then
+    echo "$dev"
+    return 0
+  fi
+  for candidate in "$@"; do
+    if [ -b "$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+setup_base_fs() {
+  mount_if_needed proc proc /proc "nosuid,nodev,noexec"
+  mount_if_needed sysfs sysfs /sys "nosuid,nodev,noexec"
+  mount_if_needed devtmpfs devtmpfs /dev "mode=0755,nosuid"
+  mount_if_needed devpts devpts /dev/pts "gid=5,mode=0620,nosuid,noexec"
+  mount_if_needed tmpfs tmpfs /dev/shm "mode=1777,nosuid,nodev"
+  mount_if_needed tmpfs tmpfs /run "mode=0755,nosuid,nodev"
+  mount_if_needed tmpfs tmpfs /tmp "mode=1777,nosuid,nodev"
+
+  if [ -d /sys/fs/fuse/connections ]; then
+    mount_if_needed fusectl fusectl /sys/fs/fuse/connections "defaults"
+  fi
+}
+
+setup_hostname_and_network() {
+  hostname navis-vm 2>/dev/null || true
+
+  if command -v ip >/dev/null 2>&1; then
+    ip link set lo up 2>/dev/null || true
+
+    local iface=""
+    for candidate in eth0 enp0s1 ens3 tap0; do
+      if [ -d "/sys/class/net/$candidate" ]; then
+        iface="$candidate"
+        break
+      fi
+    done
+
+    if [ -n "$iface" ]; then
+      ip link set "$iface" up 2>/dev/null || true
+      if ! ip -4 addr show dev "$iface" | grep -q "inet "; then
+        ip addr add "$NAVIS_VM_IP" dev "$iface" 2>/dev/null || true
+        ip route replace default via "$NAVIS_GATEWAY_IP" dev "$iface" 2>/dev/null || true
+      fi
+      log "network configured on $iface ($NAVIS_VM_IP via $NAVIS_GATEWAY_IP)"
+    fi
+  fi
+
+  if [ ! -s /etc/resolv.conf ]; then
+    printf "nameserver %s\noptions timeout:2 attempts:2\n" "$NAVIS_GATEWAY_IP" > /etc/resolv.conf 2>/dev/null || true
+  fi
+}
+
+mount_navis_bin() {
+  local dev
+  dev="$(find_block_dev "navis-bin" /dev/vdb /dev/sdb || true)"
+  if [ -z "$dev" ]; then
+    log "warn: navis-bin disk not found; falling back to rootfs binaries"
+    return 0
+  fi
+
+  mkdir -p /mnt/navis-bin /opt/navis /usr/local/bin
+  if mount -t ext4 -o ro,noatime "$dev" /mnt/navis-bin 2>/dev/null; then
+    log "mounted navis-bin ($dev) read-only at /mnt/navis-bin"
+    if [ -x /mnt/navis-bin/bin/navis-guestd ]; then
+      ln -sfn /mnt/navis-bin/bin/navis-guestd /usr/local/bin/navis-guestd
+    fi
+    if [ -x /mnt/navis-bin/bin/navis-fsguard ]; then
+      ln -sfn /mnt/navis-bin/bin/navis-fsguard /usr/local/bin/navis-fsguard
+    fi
+    if [ -x /mnt/navis-bin/opt/navis/cli-wrapper ]; then
+      ln -sfn /mnt/navis-bin/opt/navis/cli-wrapper /opt/navis/cli-wrapper
+    fi
+  else
+    log "warn: failed to mount navis-bin disk $dev"
+  fi
+}
+
+mount_session_disk() {
+  local dev
+  dev="$(find_block_dev "navis-session" /dev/vdc /dev/sdc || true)"
+  mkdir -p /sessions
+  if [ -n "$dev" ]; then
+    if mount -t ext4 -o rw,noatime "$dev" /sessions 2>/dev/null; then
+      log "mounted sessiondata ($dev) read-write at /sessions"
+    else
+      log "warn: failed to mount sessiondata ($dev); using tmpfs fallback"
+      mount_if_needed tmpfs tmpfs /sessions "mode=0755"
+    fi
+  else
+    log "warn: sessiondata disk not found; using tmpfs at /sessions"
+    mount_if_needed tmpfs tmpfs /sessions "mode=0755"
+  fi
+
+  mkdir -p /sessions/uploads /sessions/outputs /sessions/mnt /sessions/home /sessions/tmp /sessions/.navis/ca-certificates
+  chmod 1777 /sessions/tmp 2>/dev/null || true
+}
+
+mount_host_shares() {
+  local tag="${NAVIS_HOST_TAG:-navis-host}"
+  local fs_hint="${NAVIS_HOST_FS:-auto}"
+  mkdir -p /mnt/host
+
+  if [ "$fs_hint" = "virtiofs" ] || [ "$fs_hint" = "auto" ]; then
+    if grep -q virtiofs /proc/filesystems 2>/dev/null; then
+      if mount -t virtiofs "$tag" /mnt/host 2>/dev/null; then
+        log "mounted VirtioFS share '$tag' at /mnt/host"
+        return 0
+      fi
+    fi
+  fi
+
+  if [ "$fs_hint" = "9p" ] || [ "$fs_hint" = "auto" ]; then
+    if grep -q 9p /proc/filesystems 2>/dev/null; then
+      if mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=loose "$tag" /mnt/host 2>/dev/null; then
+        log "mounted Plan9 (9p) share '$tag' at /mnt/host"
+        return 0
+      fi
+    fi
+  fi
+
+  log "info: no boot-time host share mounted for tag '$tag' (dynamic mountPath RPC ready)"
+}
+
+install_ca_certificates() {
+  local ca_target="/usr/local/share/ca-certificates/navis"
+  local updated=0
+  mkdir -p "$ca_target"
+
+  for src_dir in /sessions/.navis/ca-certificates /etc/navis/ca-certificates; do
+    if [ -d "$src_dir" ]; then
+      for cert in "$src_dir"/*.crt "$src_dir"/*.pem; do
+        [ -f "$cert" ] || continue
+        local base
+        base="$(basename "$cert")"
+        base="${base%.pem}.crt"
+        cp -f "$cert" "$ca_target/$base"
+        updated=1
+      done
+    fi
+  done
+
+  if [ "$updated" -eq 1 ] && command -v update-ca-certificates >/dev/null 2>&1; then
+    log "updating system CA trust store from host-injected certificates"
+    update-ca-certificates --fresh >/dev/null 2>&1 || log "warn: update-ca-certificates failed"
+  fi
+}
+
+cleanup_and_poweroff() {
+  log "shutting down cleanly..."
+  sync
+  umount /mnt/host 2>/dev/null || true
+  umount /sessions 2>/dev/null || true
+  umount /mnt/navis-bin 2>/dev/null || true
+  sync
+  if [ "$$" -eq 1 ]; then
+    poweroff -f 2>/dev/null || true
+  fi
+  exit 0
+}
+
+trap cleanup_and_poweroff TERM INT
+
+setup_base_fs
+parse_cmdline
+setup_hostname_and_network
+mount_navis_bin
+mount_session_disk
+mount_host_shares
+install_ca_certificates
+
+if [ ! -x /usr/local/bin/navis-guestd ]; then
+  log "error: /usr/local/bin/navis-guestd not found or not executable"
+  if [ -t 0 ]; then
+    exec /bin/bash
+  fi
+  sleep 5
+  cleanup_and_poweroff
+fi
+
+log "starting /usr/local/bin/navis-guestd (vsock port ${NAVIS_GUESTD_PORT})"
+if command -v tini >/dev/null 2>&1 && [ "$$" -eq 1 ]; then
+  exec /usr/bin/tini -s -- /usr/local/bin/navis-guestd --vsock-port "${NAVIS_GUESTD_PORT}"
+else
+  exec /usr/local/bin/navis-guestd --vsock-port "${NAVIS_GUESTD_PORT}"
+fi

@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "skills": [
+    {
+      "name": "cowork-workspace",
+      "description": "Navigate the Navis Cowork session workspace (uploads/, outputs/, mnt/), respect ro/rw/rwd folder mount guards, handle delete-block approvals, and produce clean user-viewable deliverables.",
+      "tier": "core",
+      "category": "workspace",
+      "entry": "cowork-workspace/SKILL.md",
+      "defaultEnabled": true
+    },
+    {
+      "name": "ops-report-docx-xlsx",
+      "description": "Generate formatted incident postmortems (.docx), audit workbooks (.xlsx), and executive briefs (.pdf) in outputs/ using the Micro-VM Python document toolchain.",
+      "tier": "core",
+      "category": "reporting",
+      "entry": "ops-report-docx-xlsx/SKILL.md",
+      "defaultEnabled": true
+    },
+    {
+      "name": "k8s-incident-triage",
+      "description": "Structured Kubernetes incident troubleshooting SOP for CrashLoopBackOff, OOMKilled, Pending, and Network/DNS failures via Navis MCP tools with read-only evidence first and approval-gated remediation.",
+      "tier": "bundled",
+      "category": "kubernetes",
+      "entry": "k8s-incident-triage/SKILL.md",
+      "defaultEnabled": true
+    },
+    {
+      "name": "linux-host-forensics",
+      "description": "Read-only-first Linux host diagnostics SOP covering systemd, journald, disk/inodes, memory/OOM, and nginx/sockets with strict HITL approval gates before any remediation.",
+      "tier": "bundled",
+      "category": "linux-ops",
+      "entry": "linux-host-forensics/SKILL.md",
+      "defaultEnabled": true
+    }
+  ]
+}
