@@ -38,8 +38,11 @@ export function TitleBar() {
 
   return (
     <header
-      className="app-drag-region flex h-11 shrink-0 items-center justify-between px-3 select-none"
-      style={{ backgroundColor: "var(--bg-canvas)" }}
+      className="app-drag-region flex h-11 shrink-0 items-center justify-between border-b px-3 select-none"
+      style={{
+        backgroundColor: "var(--bg-canvas)",
+        borderColor: "var(--border-hairline)",
+      }}
     >
       {/* Left: Sidebar expand trigger (when collapsed) + restrained task title */}
       <div
@@ -80,11 +83,8 @@ export function TitleBar() {
             type="button"
             onClick={toggleInspector}
             data-testid="toggle-inspector-btn"
-            className="navis-row-hover flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium"
-            style={{
-              color: inspectorOpen ? "var(--accent)" : "var(--text-secondary)",
-              backgroundColor: inspectorOpen ? "var(--accent-soft)" : undefined,
-            }}
+            data-active={inspectorOpen}
+            className="cds-ghost-btn flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] font-medium"
             title="文件与产出物"
             aria-label="切换文件与产出物抽屉"
           >

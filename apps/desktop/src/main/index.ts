@@ -102,14 +102,16 @@ function registerSafeNavisFileProtocol(cowork: CoworkManager): void {
   });
 }
 
+function getWindowMaterial(): "mica" | "vibrancy" | "none" {
+  if (process.platform === "win32") return "mica";
+  if (process.platform === "darwin") return "vibrancy";
+  return "none";
+}
+
 function createMainWindow(): { win: BrowserWindow; material: "mica" | "vibrancy" | "none" } {
   const isWin = process.platform === "win32";
   const isMac = process.platform === "darwin";
-  const material: "mica" | "vibrancy" | "none" = isWin
-    ? "mica"
-    : isMac
-      ? "vibrancy"
-      : "none";
+  const material = getWindowMaterial();
 
   const win = new BrowserWindow({
     width: 1400,
@@ -252,9 +254,7 @@ if (!gotSingleInstanceLock) {
 
     registerSafeNavisFileProtocol(coworkManager);
 
-    const { win, material } = createMainWindow();
-    mainWindow = win;
-
+    const material = getWindowMaterial();
     registerAllEipcHandlers({
       getMainWindow: () => mainWindow,
       cowork: coworkManager,
@@ -263,6 +263,9 @@ if (!gotSingleInstanceLock) {
       skillLoader,
       windowMaterial: material,
     });
+
+    const { win } = createMainWindow();
+    mainWindow = win;
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {

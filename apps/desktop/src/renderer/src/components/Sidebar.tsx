@@ -1,15 +1,17 @@
 import {
   Blocks,
   CalendarClock,
+  Hexagon,
   Moon,
   PanelLeftClose,
   Plus,
   Search,
   Settings,
+  Sparkles,
   Sun,
+  Terminal,
   Trash2,
 } from "lucide-react";
-import { NavisLogo } from "./NavisLogo";
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 
@@ -25,6 +27,8 @@ export function Sidebar() {
   const deleteSession = useAppStore((s) => s.deleteSession);
   const openCommandPalette = useAppStore((s) => s.openCommandPalette);
   const openSettings = useAppStore((s) => s.openSettings);
+  const prewarmSettings = useAppStore((s) => s.prewarmSettings);
+  const showToast = useAppStore((s) => s.showToast);
   const theme = useAppStore((s) => s.theme);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const platformInfo = useAppStore((s) => s.platformInfo);
@@ -38,38 +42,86 @@ export function Sidebar() {
   return (
     <aside
       data-testid="app-sidebar"
-      className="flex h-full w-[252px] shrink-0 flex-col border-r"
+      className="cds-slide-in-start flex h-full w-[256px] shrink-0 flex-col border-r"
       style={{
         backgroundColor: "var(--bg-sidebar)",
-        borderColor: "var(--border-subtle)",
+        borderColor: "var(--border-hairline)",
       }}
     >
-      {/* Brand header (aligned with 44px titlebar drag region) */}
+      {/* Top-left Claude Desktop–style workspace switcher + Navis brand + collapse trigger */}
       <div
         className={cn(
-          "app-drag-region flex h-11 shrink-0 items-center justify-between px-3",
+          "app-drag-region flex h-11 shrink-0 items-center justify-between px-2.5",
           isMac && "pl-16",
         )}
       >
-        <button
-          type="button"
-          onClick={() => setActiveView("cowork")}
-          className="app-no-drag flex items-center gap-2 rounded-lg px-1 py-1 text-left transition-opacity hover:opacity-85"
-        >
-          <NavisLogo size="sm" />
-          <span
-            className="text-[14px] font-semibold tracking-tight"
+        <div className="app-no-drag flex items-center gap-1.5">
+          <div
+            data-testid="workspace-mode-switcher"
+            className="inline-flex items-center gap-0.5 rounded-xl p-0.5"
+            style={{
+              backgroundColor: "color-mix(in srgb, var(--bg-canvas) 55%, transparent)",
+              boxShadow: "inset 0 0 0 1px var(--border-hairline)",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setActiveView("cowork")}
+              data-testid="nav-mode-cowork"
+              className="cds-ghost-btn flex size-7 items-center justify-center rounded-[9px]"
+              style={{
+                backgroundColor: "var(--bg-elevated)",
+                color: "var(--claude)",
+                boxShadow: "0 1px 2px rgba(0,0,0,0.14), var(--specular-top)",
+              }}
+              title="Cowork AI 协作（当前）"
+              aria-label="Cowork AI 协作"
+            >
+              <Sparkles className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                showToast("K8s 多集群管理将在 Phase 1-Ops 接入，当前专注 Cowork AI 引擎")
+              }
+              data-testid="nav-mode-k8s"
+              className="cds-ghost-btn flex size-7 items-center justify-center rounded-[9px]"
+              style={{ color: "var(--text-muted)" }}
+              title="K8s 多集群管理（即将推出）"
+              aria-label="K8s 多集群管理（即将推出）"
+            >
+              <Hexagon className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                showToast("Linux SSH / SFTP 运维将在 Phase 1-Ops 接入，当前专注 Cowork AI 引擎")
+              }
+              data-testid="nav-mode-ssh"
+              className="cds-ghost-btn flex size-7 items-center justify-center rounded-[9px]"
+              style={{ color: "var(--text-muted)" }}
+              title="Linux SSH / SFTP 运维（即将推出）"
+              aria-label="Linux SSH / SFTP 运维（即将推出）"
+            >
+              <Terminal className="size-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setActiveView("cowork")}
+            className="rounded-md px-1 py-0.5 text-[13.5px] font-semibold tracking-tight transition-opacity hover:opacity-85"
             style={{ color: "var(--text-primary)" }}
           >
             Navis
-          </span>
-        </button>
+          </button>
+        </div>
 
         <button
           type="button"
           onClick={toggleSidebar}
           data-testid="collapse-sidebar-btn"
-          className="app-no-drag navis-row-hover flex size-7 items-center justify-center rounded-md"
+          className="app-no-drag df-sidebar-hover-reveal cds-icon-press flex size-7 items-center justify-center rounded-lg hover:bg-[var(--bg-hover)]"
           style={{ color: "var(--text-muted)" }}
           title="收起侧边栏 (Ctrl+B)"
           aria-label="收起侧边栏"
@@ -78,22 +130,23 @@ export function Sidebar() {
         </button>
       </div>
 
-      {/* Lightweight borderless primary navigation */}
-      <nav className="space-y-0.5 px-2.5 pt-1 pb-3" aria-label="主导航">
+      {/* Machined primary action + borderless secondary navigation */}
+      <nav className="space-y-0.5 px-2.5 pt-1.5 pb-3" aria-label="主导航">
         <button
           type="button"
           onClick={() => void createSession()}
           data-testid="new-session-btn"
-          className="navis-row-hover group flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium"
-          style={{ color: "var(--text-primary)" }}
+          className="cds-ghost-btn group mb-1.5 flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-[13px] font-medium"
+          style={{
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--text-primary)",
+            boxShadow: "inset 0 0 0 1px var(--border-hairline), var(--specular-top)",
+          }}
         >
           <span className="flex items-center gap-2.5">
             <span
-              className="flex size-5 items-center justify-center rounded-md"
-              style={{
-                backgroundColor: "var(--accent-soft)",
-                color: "var(--accent)",
-              }}
+              className="flex size-5 items-center justify-center rounded-md text-white"
+              style={{ backgroundColor: "var(--claude)" }}
             >
               <Plus className="size-3.5" />
             </span>
@@ -111,7 +164,7 @@ export function Sidebar() {
           type="button"
           onClick={openCommandPalette}
           data-testid="open-search-btn"
-          className="navis-row-hover group flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px]"
+          className="df-sidebar-hover-reveal cds-ghost-btn group flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[13px]"
           style={{ color: "var(--text-secondary)" }}
         >
           <span className="flex items-center gap-2.5">
@@ -130,13 +183,14 @@ export function Sidebar() {
           type="button"
           onClick={() => setActiveView("skills-mcp")}
           data-testid="nav-skills-mcp"
-          className="navis-row-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+          className="df-sidebar-hover-reveal cds-ghost-btn flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px]"
           style={
             activeView === "skills-mcp"
               ? {
                   backgroundColor: "var(--bg-active)",
                   color: "var(--text-primary)",
                   fontWeight: 500,
+                  opacity: 1,
                 }
               : { color: "var(--text-secondary)" }
           }
@@ -149,13 +203,14 @@ export function Sidebar() {
           type="button"
           onClick={() => setActiveView("schedules")}
           data-testid="nav-schedules"
-          className="navis-row-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+          className="df-sidebar-hover-reveal cds-ghost-btn flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px]"
           style={
             activeView === "schedules"
               ? {
                   backgroundColor: "var(--bg-active)",
                   color: "var(--text-primary)",
                   fontWeight: 500,
+                  opacity: 1,
                 }
               : { color: "var(--text-secondary)" }
           }
@@ -218,18 +273,30 @@ export function Sidebar() {
                     title={sess.title}
                   >
                     {isRunning && (
-                      <span
-                        className="size-1.5 shrink-0 animate-pulse rounded-full"
-                        style={{ backgroundColor: "var(--accent)" }}
-                        aria-label="运行中"
-                      />
+                      <span className="relative flex size-2.5 shrink-0 items-center justify-center">
+                        <span
+                          className="cds-working-halo absolute inset-0 rounded-full"
+                          style={{ backgroundColor: "var(--accent)" }}
+                        />
+                        <span
+                          className="size-1.5 rounded-full"
+                          style={{ backgroundColor: "var(--accent)" }}
+                          aria-label="运行中"
+                        />
+                      </span>
                     )}
                     {!isRunning && needsAttention && (
-                      <span
-                        className="size-1.5 shrink-0 animate-pulse rounded-full"
-                        style={{ backgroundColor: "var(--warning)" }}
-                        aria-label="待审批"
-                      />
+                      <span className="relative flex size-2.5 shrink-0 items-center justify-center">
+                        <span
+                          className="cds-working-halo absolute inset-0 rounded-full"
+                          style={{ backgroundColor: "var(--warning)" }}
+                        />
+                        <span
+                          className="size-1.5 rounded-full"
+                          style={{ backgroundColor: "var(--warning)" }}
+                          aria-label="待审批"
+                        />
+                      </span>
                     )}
                     <span className="min-w-0 flex-1 truncate">
                       {sess.title === "New Cowork Session"
@@ -257,28 +324,38 @@ export function Sidebar() {
         </div>
       </div>
 
-      {/* Footer: Settings + Theme toggle + understated roadmap hint */}
+      {/* Footer: Settings (with Hover-Ahead Prewarm) + Theme toggle + understated roadmap hint */}
       <div
         className="shrink-0 space-y-1 border-t px-2.5 py-2.5"
-        style={{ borderColor: "var(--border-subtle)" }}
+        style={{ borderColor: "var(--border-hairline)" }}
       >
         <div className="flex items-center gap-1">
           <button
             type="button"
+            onMouseEnter={() => prewarmSettings()}
+            onFocus={() => prewarmSettings()}
             onClick={() => openSettings("models")}
             data-testid="open-settings-btn"
-            className="navis-row-hover flex flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px]"
+            className="cds-ghost-btn flex flex-1 items-center justify-between rounded-lg px-2.5 py-2 text-[13px]"
             style={{ color: "var(--text-secondary)" }}
           >
-            <Settings className="size-4 shrink-0" />
-            <span>设置</span>
+            <span className="flex items-center gap-2.5">
+              <Settings className="size-4 shrink-0" />
+              <span>设置</span>
+            </span>
+            <span
+              className="df-sidebar-hover-reveal font-mono text-[10.5px]"
+              style={{ color: "var(--text-muted)" }}
+            >
+              Ctrl+,
+            </span>
           </button>
 
           <button
             type="button"
             onClick={toggleTheme}
             data-testid="toggle-theme-btn"
-            className="navis-row-hover flex size-8 shrink-0 items-center justify-center rounded-lg"
+            className="cds-ghost-btn cds-icon-press flex size-8 shrink-0 items-center justify-center rounded-lg"
             style={{ color: "var(--text-secondary)" }}
             title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
             aria-label={theme === "dark" ? "切换浅色主题" : "切换深色主题"}

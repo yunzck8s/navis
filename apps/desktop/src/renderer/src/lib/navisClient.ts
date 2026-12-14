@@ -62,6 +62,20 @@ const noopFallback: NavisPreloadApi = {
     },
     deleteProfile: async () => ({ ok: true }),
     testProfile: async () => ({ ok: false, latencyMs: 0, message: "当前为预览模式" }),
+    fetchModels: async () => ({
+      ok: false,
+      source: "error",
+      models: [],
+      probeSteps: [],
+      latencyMs: 0,
+      message: "请重启 Navis 桌面端窗口以加载最新模型拉取通道（旧预加载桥未包含该接口）。",
+    }),
+    getAgentConfig: async () => ({
+      subagentDefault: { followMain: true },
+      enableRoleOverrides: false,
+      roleOverrides: {},
+    }),
+    saveAgentConfig: async (cfg) => cfg,
     getAuthStatus: async () => ({
       claude: {
         installed: false,
@@ -142,5 +156,18 @@ const noopFallback: NavisPreloadApi = {
 };
 
 export function getNavisApi(): NavisPreloadApi {
-  return window.navis ?? noopFallback;
+  const bridge = window.navis;
+  if (!bridge) {
+    return noopFallback;
+  }
+  return {
+    window: { ...noopFallback.window, ...(bridge.window ?? {}) },
+    cowork: { ...noopFallback.cowork, ...(bridge.cowork ?? {}) },
+    approval: { ...noopFallback.approval, ...(bridge.approval ?? {}) },
+    models: { ...noopFallback.models, ...(bridge.models ?? {}) },
+    vm: { ...noopFallback.vm, ...(bridge.vm ?? {}) },
+    skills: { ...noopFallback.skills, ...(bridge.skills ?? {}) },
+    mcp: { ...noopFallback.mcp, ...(bridge.mcp ?? {}) },
+    schedules: { ...noopFallback.schedules, ...(bridge.schedules ?? {}) },
+  };
 }

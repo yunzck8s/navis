@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type {
   AddMcpServerRequest,
+  AgentModelConfig,
   ApprovalDecision,
   AuthStatus,
   CoworkEvent,
@@ -8,6 +9,8 @@ import type {
   CoworkSessionSummary,
   CreateScheduleRequest,
   CreateSessionRequest,
+  FetchProfileModelsRequest,
+  FetchProfileModelsResult,
   McpServerConfig,
   ModelProfile,
   MountMode,
@@ -30,8 +33,9 @@ import { getConfiguredProfiles, getProfileDisplayName } from "../lib/modelConfig
 import { getNavisApi } from "../lib/navisClient";
 
 export type NavView = "cowork" | "skills-mcp" | "schedules";
-export type SettingsTab = "models" | "general" | "advanced";
+export type SettingsTab = "models" | "agents" | "general" | "advanced";
 export type InspectorTab = "workspace" | "outputs";
+export type ThinkingEffort = "min" | "low" | "med" | "high" | "max";
 
 function readStoredTheme(): "dark" | "light" {
   try {
@@ -69,6 +73,50 @@ function writeStoredPermissionMode(mode: PermissionMode): void {
   }
 }
 
+function readStoredThinkingEnabled(): boolean {
+  try {
+    const val = window.localStorage?.getItem("navis.thinkingEnabled");
+    if (val === "false") return false;
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
+function writeStoredThinkingEnabled(enabled: boolean): void {
+  try {
+    window.localStorage?.setItem("navis.thinkingEnabled", String(enabled));
+  } catch {
+    // ignore
+  }
+}
+
+function readStoredThinkingEffort(): ThinkingEffort {
+  try {
+    const val = window.localStorage?.getItem("navis.thinkingEffort");
+    if (
+      val === "min" ||
+      val === "low" ||
+      val === "med" ||
+      val === "high" ||
+      val === "max"
+    ) {
+      return val;
+    }
+  } catch {
+    // ignore
+  }
+  return "high";
+}
+
+function writeStoredThinkingEffort(effort: ThinkingEffort): void {
+  try {
+    window.localStorage?.setItem("navis.thinkingEffort", effort);
+  } catch {
+    // ignore
+  }
+}
+
 function joinHostPath(baseDir: string, ...segments: string[]): string {
   const sep = baseDir.includes("\\") ? "\\" : "/";
   const trimmedBase = baseDir.replace(/[\\/]+$/, "");
@@ -88,7 +136,10 @@ interface AppState {
   commandPaletteOpen: boolean;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
+  settingsPrewarmedAt: number;
   defaultPermissionMode: PermissionMode;
+  thinkingEnabled: boolean;
+  thinkingEffort: ThinkingEffort;
   isMaximized: boolean;
   platformInfo: PlatformInfo | null;
 
@@ -100,6 +151,7 @@ interface AppState {
 
   profiles: ModelProfile[];
   authStatus: AuthStatus | null;
+  agentModelConfig: AgentModelConfig;
   usageSummary: UsageSummary | null;
   vmStatus: VmStatus | null;
   skills: SkillInfo[];
@@ -126,7 +178,10 @@ interface AppState {
   openSettings(tab?: SettingsTab): void;
   closeSettings(): void;
   setSettingsTab(tab: SettingsTab): void;
+  prewarmSettings(): void;
   setDefaultPermissionMode(mode: PermissionMode): void;
+  setThinkingEnabled(enabled: boolean): void;
+  setThinkingEffort(effort: ThinkingEffort): void;
   clearToast(): void;
   showToast(msg: string): void;
   closePreview(): void;
@@ -168,6 +223,10 @@ interface AppState {
   saveModelProfile(req: SaveModelProfileRequest): Promise<ModelProfile>;
   deleteModelProfile(id: string): Promise<void>;
   testModelProfile(id: string): Promise<TestModelProfileResult>;
+  fetchProfileModels(
+    req: FetchProfileModelsRequest,
+  ): Promise<FetchProfileModelsResult>;
+  saveAgentModelConfig(config: AgentModelConfig): Promise<AgentModelConfig>;
   triggerOfficialLogin(provider: "claude" | "codex"): Promise<string>;
 
   refreshVmStatus(): Promise<void>;
@@ -284,23 +343,71 @@ function foldTimeline(
           taskId: event.taskId,
           title: event.title,
           description: event.description,
+          role: event.role,
+          model: event.model,
+          effort: event.effort,
+          parentToolCallId: event.parentToolCallId,
+          startedAt: event.timestamp,
           status: "running",
           progress: [],
+          steps: [],
+          toolCount: 0,
           timestamp: event.timestamp,
         },
       ];
     case "subagent.progress":
-      return next.map((e) =>
-        e.kind === "subagent" && e.taskId === event.taskId
-          ? { ...e, progress: [...e.progress, event.message] }
-          : e,
-      );
+      return next.map((e) => {
+        if (e.kind !== "subagent" || e.taskId !== event.taskId) return e;
+        const prevSteps = (e.steps ?? []).map((st) =>
+          st.status === "running" ? { ...st, status: "done" as const } : st,
+        );
+        const nextSteps = [
+          ...prevSteps,
+          {
+            id: `step-${prevSteps.length + 1}`,
+            tool: event.tool || "Step",
+            arg: event.arg || event.message,
+            status: event.stepStatus ?? ("running" as const),
+            summary: event.message,
+            timestamp: event.timestamp,
+          },
+        ];
+        return {
+          ...e,
+          progress: [...e.progress, event.message],
+          steps: nextSteps,
+          toolCount:
+            event.toolCount ?? Math.max(e.toolCount ?? 0, nextSteps.length),
+          tokens: event.tokens ?? e.tokens,
+        };
+      });
     case "subagent.done":
-      return next.map((e) =>
-        e.kind === "subagent" && e.taskId === event.taskId
-          ? { ...e, status: event.status, summary: event.summary }
-          : e,
-      );
+      return next.map((e) => {
+        if (e.kind !== "subagent" || e.taskId !== event.taskId) return e;
+        const elapsed =
+          event.durationMs !== undefined
+            ? event.durationMs
+            : e.startedAt
+              ? Math.max(0, Date.parse(event.timestamp) - Date.parse(e.startedAt))
+              : e.durationMs;
+        return {
+          ...e,
+          status: event.status,
+          summary: event.summary,
+          steps: e.steps?.map((st) =>
+            st.status === "running"
+              ? {
+                  ...st,
+                  status:
+                    event.status === "error" ? ("error" as const) : ("done" as const),
+                }
+              : st,
+          ),
+          durationMs: elapsed,
+          toolCount: event.toolCount ?? e.toolCount,
+          tokens: event.tokens ?? e.tokens,
+        };
+      });
     case "turn.done":
       return [
         ...next.map((e) =>
@@ -339,6 +446,14 @@ function foldTimeline(
   }
 }
 
+async function safeIpcCall<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await fn();
+  } catch {
+    return fallback;
+  }
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
   activeView: "cowork",
@@ -349,7 +464,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   commandPaletteOpen: false,
   settingsOpen: false,
   settingsTab: "models",
+  settingsPrewarmedAt: 0,
   defaultPermissionMode: readStoredPermissionMode(),
+  thinkingEnabled: readStoredThinkingEnabled(),
+  thinkingEffort: readStoredThinkingEffort(),
   isMaximized: false,
   platformInfo: null,
 
@@ -361,6 +479,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   profiles: [],
   authStatus: null,
+  agentModelConfig: {
+    subagentDefault: { followMain: true },
+    enableRoleOverrides: false,
+    roleOverrides: {},
+  },
   usageSummary: null,
   vmStatus: null,
   skills: [],
@@ -399,17 +522,37 @@ export const useAppStore = create<AppState>((set, get) => ({
       searchQuery: "",
       searchHits: [],
     })),
-  openSettings: (tab) =>
+  openSettings: (tab) => {
     set((s) => ({
       settingsOpen: true,
       settingsTab: tab ?? s.settingsTab,
       commandPaletteOpen: false,
-    })),
+    }));
+    get().prewarmSettings();
+  },
   closeSettings: () => set({ settingsOpen: false }),
   setSettingsTab: (tab) => set({ settingsTab: tab }),
+  prewarmSettings: () => {
+    const now = Date.now();
+    const s = get();
+    if (!s.initialized) return;
+    if (now - s.settingsPrewarmedAt < 15_000) return;
+    set({ settingsPrewarmedAt: now });
+    void Promise.all([s.refreshModelsAndAuth(), s.refreshVmStatus()]).catch(
+      () => undefined,
+    );
+  },
   setDefaultPermissionMode: (mode) => {
     writeStoredPermissionMode(mode);
     set({ defaultPermissionMode: mode });
+  },
+  setThinkingEnabled: (enabled) => {
+    writeStoredThinkingEnabled(enabled);
+    set({ thinkingEnabled: enabled });
+  },
+  setThinkingEffort: (effort) => {
+    writeStoredThinkingEffort(effort);
+    set({ thinkingEnabled: true, thinkingEffort: effort });
   },
   clearToast: () => set({ toastMessage: null }),
   showToast: (msg) => set({ toastMessage: msg }),
@@ -418,6 +561,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async bootstrap() {
     const api = getNavisApi();
+    const state = get();
     const [
       platformInfo,
       isMaximized,
@@ -425,32 +569,35 @@ export const useAppStore = create<AppState>((set, get) => ({
       pending,
       profiles,
       authStatus,
+      agentModelConfig,
       usageSummary,
       vmStatus,
       skills,
       mcpServers,
       schedules,
     ] = await Promise.all([
-      api.window.getPlatformInfo(),
-      api.window.isMaximized(),
-      api.cowork.listSessions(),
-      api.approval.listPending(),
-      api.models.listProfiles(),
-      api.models.getAuthStatus(),
-      api.models.getUsageSummary(),
-      api.vm.getStatus(),
-      api.skills.listSkills(),
-      api.mcp.listServers(),
-      api.schedules.listSchedules(),
+      safeIpcCall(() => api.window.getPlatformInfo(), state.platformInfo),
+      safeIpcCall(() => api.window.isMaximized(), false),
+      safeIpcCall(() => api.cowork.listSessions(), []),
+      safeIpcCall(() => api.approval.listPending(), { approvals: [], dialogs: [] }),
+      safeIpcCall(() => api.models.listProfiles(), []),
+      safeIpcCall(() => api.models.getAuthStatus(), state.authStatus),
+      safeIpcCall(() => api.models.getAgentConfig(), state.agentModelConfig),
+      safeIpcCall(() => api.models.getUsageSummary(), state.usageSummary),
+      safeIpcCall(() => api.vm.getStatus(), state.vmStatus),
+      safeIpcCall(() => api.skills.listSkills(), []),
+      safeIpcCall(() => api.mcp.listServers(), []),
+      safeIpcCall(() => api.schedules.listSchedules(), []),
     ]);
 
     let activeSession: CoworkSession | null = null;
     let activeSessionId: string | null = null;
     if (sessions.length > 0) {
       activeSessionId = sessions[0].id;
-      activeSession = await api.cowork.getSession({
-        sessionId: activeSessionId,
-      });
+      activeSession = await safeIpcCall(
+        () => api.cowork.getSession({ sessionId: activeSessionId! }),
+        null,
+      );
     }
 
     set({
@@ -464,6 +611,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       pendingDialogs: pending.dialogs,
       profiles,
       authStatus,
+      agentModelConfig,
       usageSummary,
       vmStatus,
       skills,
@@ -637,35 +785,110 @@ export const useAppStore = create<AppState>((set, get) => ({
   async setSessionModel(profileId, model) {
     const chosen = get().profiles.find((p) => p.id === profileId);
     const session = get().activeSession;
+    const targetModel = model ?? chosen?.model ?? "";
+    const targetHarness = chosen?.harness ?? session?.harness ?? "claude";
     if (!session) {
       await get().createSession({
         profileId,
-        model: model ?? chosen?.model,
+        model: targetModel || undefined,
         harness: chosen?.harness,
       });
       return;
     }
-    const updated = await getNavisApi().cowork.setModel({
-      sessionId: session.id,
-      profileId,
-      model: model ?? chosen?.model,
-      harness: chosen?.harness,
-    });
-    set({ activeSession: updated });
-    await get().refreshSessions();
+
+    const prevSession = session;
+    const prevSessions = get().sessions;
+    set((s) => ({
+      activeSession:
+        s.activeSession?.id === session.id
+          ? {
+              ...s.activeSession,
+              profileId,
+              model: targetModel || s.activeSession.model,
+              harness: targetHarness,
+            }
+          : s.activeSession,
+      sessions: s.sessions.map((item) =>
+        item.id === session.id
+          ? {
+              ...item,
+              profileId,
+              model: targetModel || item.model,
+              harness: targetHarness,
+            }
+          : item,
+      ),
+    }));
+
+    try {
+      const updated = await getNavisApi().cowork.setModel({
+        sessionId: session.id,
+        profileId,
+        model: targetModel || undefined,
+        harness: chosen?.harness,
+      });
+      // Only sync backend response if user hasn't switched to a newer model in the meantime
+      set((s) => {
+        if (
+          s.activeSession?.id === session.id &&
+          s.activeSession.profileId === profileId &&
+          (!targetModel || s.activeSession.model === targetModel)
+        ) {
+          return { activeSession: updated };
+        }
+        return {};
+      });
+      void get().refreshSessions();
+    } catch (err) {
+      set({ activeSession: prevSession, sessions: prevSessions });
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
   },
 
   async setSessionPermissionMode(mode) {
+    writeStoredPermissionMode(mode);
     const session = get().activeSession;
     if (!session) {
-      get().setDefaultPermissionMode(mode);
+      set({ defaultPermissionMode: mode });
       return;
     }
-    const updated = await getNavisApi().cowork.setPermissionMode({
-      sessionId: session.id,
-      mode,
-    });
-    set({ activeSession: updated });
+
+    const prevSession = session;
+    const prevSessions = get().sessions;
+    const prevDefault = get().defaultPermissionMode;
+    set((s) => ({
+      defaultPermissionMode: mode,
+      activeSession:
+        s.activeSession?.id === session.id
+          ? { ...s.activeSession, permissionMode: mode }
+          : s.activeSession,
+      sessions: s.sessions.map((item) =>
+        item.id === session.id ? { ...item, permissionMode: mode } : item,
+      ),
+    }));
+
+    try {
+      const updated = await getNavisApi().cowork.setPermissionMode({
+        sessionId: session.id,
+        mode,
+      });
+      set((s) => {
+        if (
+          s.activeSession?.id === session.id &&
+          s.activeSession.permissionMode === mode
+        ) {
+          return { activeSession: updated };
+        }
+        return {};
+      });
+    } catch (err) {
+      set({
+        activeSession: prevSession,
+        sessions: prevSessions,
+        defaultPermissionMode: prevDefault,
+      });
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
   },
 
   async addFolderMount(hostPath, mode = "rw") {
@@ -705,15 +928,33 @@ export const useAppStore = create<AppState>((set, get) => ({
   async updateFolderMountMode(mountId, mode) {
     const session = get().activeSession;
     if (!session) return;
+    const prevSession = session;
+    set((s) => ({
+      activeSession:
+        s.activeSession?.id === session.id
+          ? {
+              ...s.activeSession,
+              mounts: s.activeSession.mounts.map((m) =>
+                m.id === mountId ? { ...m, mode } : m,
+              ),
+            }
+          : s.activeSession,
+    }));
+
     const api = getNavisApi();
-    await api.cowork.updateFolderMountMode({
-      sessionId: session.id,
-      mountId,
-      mode,
-    });
-    const refreshed = await api.cowork.getSession({ sessionId: session.id });
-    set({ activeSession: refreshed });
-    await get().refreshSessions();
+    try {
+      await api.cowork.updateFolderMountMode({
+        sessionId: session.id,
+        mountId,
+        mode,
+      });
+      const refreshed = await api.cowork.getSession({ sessionId: session.id });
+      set({ activeSession: refreshed });
+      void get().refreshSessions();
+    } catch (err) {
+      set({ activeSession: prevSession });
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
   },
 
   async uploadFiles(filePaths) {
@@ -827,12 +1068,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async refreshModelsAndAuth() {
     const api = getNavisApi();
-    const [profiles, authStatus, usageSummary] = await Promise.all([
-      api.models.listProfiles(),
-      api.models.getAuthStatus(),
-      api.models.getUsageSummary(),
+    const prev = get();
+    const [profiles, authStatus, agentModelConfig, usageSummary] = await Promise.all([
+      safeIpcCall(() => api.models.listProfiles(), prev.profiles),
+      safeIpcCall(() => api.models.getAuthStatus(), prev.authStatus),
+      safeIpcCall(() => api.models.getAgentConfig(), prev.agentModelConfig),
+      safeIpcCall(() => api.models.getUsageSummary(), prev.usageSummary),
     ]);
-    set({ profiles, authStatus, usageSummary });
+    set({ profiles, authStatus, agentModelConfig, usageSummary });
   },
 
   async saveModelProfile(req) {
@@ -853,6 +1096,21 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async testModelProfile(id) {
     return getNavisApi().models.testProfile({ id });
+  },
+
+  async fetchProfileModels(req) {
+    const res = await getNavisApi().models.fetchModels(req);
+    if (res.ok && req.persist !== false && req.id) {
+      await get().refreshModelsAndAuth();
+    }
+    return res;
+  },
+
+  async saveAgentModelConfig(config) {
+    const saved = await getNavisApi().models.saveAgentConfig(config);
+    set({ agentModelConfig: saved });
+    get().showToast("已保存 Agent 调度模型配置");
+    return saved;
   },
 
   async triggerOfficialLogin(provider) {
@@ -901,9 +1159,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   async toggleSkill(skillId, enabled) {
-    await getNavisApi().skills.toggleSkill({ skillId, enabled });
-    const skills = await getNavisApi().skills.listSkills();
-    set({ skills });
+    const prevSkills = get().skills;
+    set((s) => ({
+      skills: s.skills.map((sk) =>
+        sk.id === skillId ? { ...sk, enabled } : sk,
+      ),
+    }));
+    try {
+      await getNavisApi().skills.toggleSkill({ skillId, enabled });
+      const skills = await getNavisApi().skills.listSkills();
+      set({ skills });
+    } catch (err) {
+      set({ skills: prevSkills });
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
   },
 
   async addMcpServer(req) {

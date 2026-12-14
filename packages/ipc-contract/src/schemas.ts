@@ -34,6 +34,47 @@ export type ModelTrack = z.infer<typeof ModelTrackSchema>;
 export const AuthHeaderModeSchema = z.enum(["bearer", "x-api-key", "none"]);
 export type AuthHeaderMode = z.infer<typeof AuthHeaderModeSchema>;
 
+export const ThinkingEffortLevelSchema = z.enum([
+  "off",
+  "min",
+  "low",
+  "med",
+  "high",
+  "max",
+]);
+export type ThinkingEffortLevel = z.infer<typeof ThinkingEffortLevelSchema>;
+
+export const ModelCapabilityTagSchema = z.enum([
+  "thinking",
+  "tools",
+  "vision",
+  "coding",
+  "audio",
+  "fast",
+]);
+export type ModelCapabilityTag = z.infer<typeof ModelCapabilityTagSchema>;
+
+export const ModelCapabilitySpecSchema = z.object({
+  id: z.string().min(1),
+  displayName: z.string().optional(),
+  maxContextSize: z.number().int().positive().optional(),
+  supportedEfforts: z.array(ThinkingEffortLevelSchema).optional(),
+  defaultEffort: ThinkingEffortLevelSchema.optional(),
+  capabilities: z.array(ModelCapabilityTagSchema).optional(),
+  enabled: z.boolean().default(true),
+});
+export type ModelCapabilitySpec = z.infer<typeof ModelCapabilitySpecSchema>;
+
+export const SubagentStepSchema = z.object({
+  id: z.string(),
+  tool: z.string(),
+  arg: z.string().optional(),
+  status: z.enum(["running", "done", "error"]).default("done"),
+  summary: z.string().optional(),
+  timestamp: z.string().optional(),
+});
+export type SubagentStep = z.infer<typeof SubagentStepSchema>;
+
 /* -------------------------------------------------------------------------- */
 /*  navis.window                                                              */
 /* -------------------------------------------------------------------------- */
@@ -167,9 +208,18 @@ export const TimelineEntrySchema = z.discriminatedUnion("kind", [
     taskId: z.string(),
     title: z.string(),
     description: z.string().optional(),
+    role: z.string().optional(),
+    model: z.string().optional(),
+    effort: z.string().optional(),
+    parentToolCallId: z.string().optional(),
     status: z.enum(["running", "done", "error"]),
     progress: z.array(z.string()),
+    steps: z.array(SubagentStepSchema).optional(),
     summary: z.string().optional(),
+    startedAt: z.string().optional(),
+    durationMs: z.number().optional(),
+    toolCount: z.number().int().nonnegative().optional(),
+    tokens: z.number().int().nonnegative().optional(),
     timestamp: z.string(),
   }),
   z.object({
@@ -408,6 +458,9 @@ export const ModelProfileSchema = z.object({
   baseUrl: z.string(),
   model: z.string(),
   availableModels: z.array(z.string()).default([]),
+  modelSpecs: z.array(ModelCapabilitySpecSchema).optional(),
+  region: z.string().optional(),
+  syncedAt: z.string().optional(),
   authHeader: AuthHeaderModeSchema,
   hasApiKey: z.boolean(),
   isPreset: z.boolean().default(false),
@@ -428,6 +481,9 @@ export const SaveModelProfileRequestSchema = z.object({
   baseUrl: z.string(),
   model: z.string(),
   availableModels: z.array(z.string()).optional(),
+  modelSpecs: z.array(ModelCapabilitySpecSchema).optional(),
+  region: z.string().optional(),
+  syncedAt: z.string().optional(),
   authHeader: AuthHeaderModeSchema.default("bearer"),
   apiKey: z.string().optional(),
   description: z.string().optional(),
@@ -436,6 +492,81 @@ export const SaveModelProfileRequestSchema = z.object({
 export type SaveModelProfileRequest = z.infer<
   typeof SaveModelProfileRequestSchema
 >;
+
+export const ModelProbeStepSchema = z.object({
+  url: z.string(),
+  status: z.number().int().optional(),
+  ok: z.boolean(),
+  error: z.string().optional(),
+});
+export type ModelProbeStep = z.infer<typeof ModelProbeStepSchema>;
+
+export const FetchProfileModelsRequestSchema = z.object({
+  id: z.string().min(1).optional(),
+  baseUrl: z.string().optional(),
+  protocol: z
+    .enum(["anthropic", "openai-chat", "openai-responses", "cli-native"])
+    .optional(),
+  authHeader: AuthHeaderModeSchema.optional(),
+  apiKey: z.string().optional(),
+  provider: z.string().optional(),
+  track: ModelTrackSchema.optional(),
+  harness: HarnessKindSchema.optional(),
+  persist: z.boolean().optional(),
+});
+export type FetchProfileModelsRequest = z.infer<
+  typeof FetchProfileModelsRequestSchema
+>;
+
+export const FetchProfileModelsResultSchema = z.object({
+  ok: z.boolean(),
+  source: z.enum([
+    "remote-api",
+    "codex-app-server",
+    "curated-catalog",
+    "error",
+  ]),
+  models: z.array(ModelCapabilitySpecSchema),
+  probeSteps: z.array(ModelProbeStepSchema).default([]),
+  latencyMs: z.number().nonnegative(),
+  message: z.string(),
+  syncedAt: z.string().optional(),
+});
+export type FetchProfileModelsResult = z.infer<
+  typeof FetchProfileModelsResultSchema
+>;
+
+export const SubagentRoleSchema = z.enum([
+  "Explore",
+  "Plan",
+  "Review",
+  "General",
+]);
+export type SubagentRole = z.infer<typeof SubagentRoleSchema>;
+
+export const SubagentModelSelectionSchema = z.object({
+  followMain: z.boolean().default(true),
+  profileId: z.string().optional(),
+  modelId: z.string().optional(),
+  effort: ThinkingEffortLevelSchema.optional(),
+});
+export type SubagentModelSelection = z.infer<
+  typeof SubagentModelSelectionSchema
+>;
+
+export const AgentModelConfigSchema = z.object({
+  subagentDefault: SubagentModelSelectionSchema.default({ followMain: true }),
+  enableRoleOverrides: z.boolean().default(false),
+  roleOverrides: z
+    .object({
+      Explore: SubagentModelSelectionSchema.optional(),
+      Plan: SubagentModelSelectionSchema.optional(),
+      Review: SubagentModelSelectionSchema.optional(),
+      General: SubagentModelSelectionSchema.optional(),
+    })
+    .default({}),
+});
+export type AgentModelConfig = z.infer<typeof AgentModelConfigSchema>;
 
 export const DeleteModelProfileRequestSchema = z.object({
   id: z.string().min(1),

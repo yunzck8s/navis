@@ -1,10 +1,13 @@
 import type {
   AuthStatus,
+  ModelCapabilitySpec,
+  ModelCapabilityTag,
   ModelProfile,
   ModelTrack,
   MountMode,
   PermissionMode,
   SkillInfo,
+  ThinkingEffortLevel,
 } from "@navis/ipc-contract";
 
 /* -------------------------------------------------------------------------- */
@@ -101,25 +104,26 @@ const PROFILE_ZH_META: Record<string, ProfileZhMeta> = {
   kimi: {
     name: "Kimi（月之暗面）",
     shortName: "Kimi",
-    description: "Moonshot Kimi K2 编程套餐与 API 接口，长上下文表现出色。",
+    description: "Moonshot Kimi K2.5 / Coding Plan，长上下文表现出色。",
     badge: "编程套餐",
   },
   "zhipu-glm": {
     name: "智谱 GLM Coding Plan",
     shortName: "智谱 GLM",
-    description: "智谱开放平台 / Z.ai GLM Coding Plan，适配日常开发协作。",
+    description: "智谱开放平台 / Z.ai GLM-4.7 Coding Plan，适配日常开发协作。",
     badge: "编程套餐",
   },
   qwen: {
     name: "通义千问（百炼）",
     shortName: "通义千问",
-    description: "阿里云百炼 Qwen3 Coder 编程模型与通用旗舰模型。",
+    description: "阿里云百炼 Qwen3 Coder / Qwen 3.5 编程模型与旗舰模型。",
     badge: "编程套餐",
   },
   minimax: {
     name: "MiniMax",
     shortName: "MiniMax",
-    description: "MiniMax 官方兼容接口，支持 M1 与长文本处理。",
+    description: "MiniMax Token Plan / Anthropic 兼容接口，支持 M2.5 / M2.7 等最新模型。",
+    badge: "编程套餐",
   },
   openrouter: {
     name: "OpenRouter",
@@ -422,3 +426,187 @@ export function getTimeGreeting(date = new Date()): string {
   if (hour < 18) return "下午好，今天一起处理什么？";
   return "晚上好，今天一起处理什么？";
 }
+
+/* -------------------------------------------------------------------------- */
+/*  K / M Context Window Formatting, Effort Meta & Region Endpoints           */
+/* -------------------------------------------------------------------------- */
+
+export function formatContextWindow(tokens?: number): string {
+  if (!tokens || !Number.isFinite(tokens) || tokens <= 0) return "128K";
+  // Clean round display for common powers/multiples (e.g. 1048576 -> 1M, 262144 -> 256K)
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    const binaryM = tokens / 1_048_576;
+    if (Math.abs(binaryM - Math.round(binaryM)) < 0.02) {
+      return `${Math.round(binaryM)}M`;
+    }
+    const rounded = Math.round(m * 10) / 10;
+    return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded}M`;
+  }
+  const k = tokens / 1000;
+  const binaryK = tokens / 1024;
+  if (
+    tokens >= 65536 &&
+    Math.abs(binaryK - Math.round(binaryK)) < 0.01 &&
+    [64, 128, 256, 512].includes(Math.round(binaryK))
+  ) {
+    return `${Math.round(binaryK)}K`;
+  }
+  if (k >= 1) {
+    const roundedK = Math.round(k);
+    return `${roundedK}K`;
+  }
+  return String(tokens);
+}
+
+export function parseContextWindowInput(raw: string): number | null {
+  const s = raw.trim().toUpperCase().replace(/,/g, "");
+  if (!s) return null;
+  const mMatch = s.match(/^(\d+(?:\.\d+)?)\s*M$/);
+  if (mMatch) {
+    const n = Number.parseFloat(mMatch[1]);
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 1_000_000) : null;
+  }
+  const kMatch = s.match(/^(\d+(?:\.\d+)?)\s*K$/);
+  if (kMatch) {
+    const n = Number.parseFloat(kMatch[1]);
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 1000) : null;
+  }
+  if (/^\d+$/.test(s)) {
+    const n = Number.parseInt(s, 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+export function formatCompactTokens(tokens?: number): string {
+  if (!tokens || !Number.isFinite(tokens) || tokens <= 0) return "";
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(1)}M`;
+  }
+  if (tokens >= 1000) {
+    return `${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}K`;
+  }
+  return String(Math.round(tokens));
+}
+
+export const CONTEXT_WINDOW_PRESETS = [
+  "64K",
+  "128K",
+  "200K",
+  "256K",
+  "272K",
+  "400K",
+  "1M",
+  "2M",
+];
+
+export const EFFORT_LABELS_ZH: Record<ThinkingEffortLevel, string> = {
+  off: "关闭",
+  min: "极简",
+  low: "Low",
+  med: "Med",
+  high: "High",
+  max: "XHigh",
+};
+
+export const CAPABILITY_LABELS_ZH: Record<ModelCapabilityTag, string> = {
+  thinking: "思考",
+  tools: "工具调用",
+  vision: "视觉",
+  coding: "编程",
+  audio: "音频",
+  fast: "高速",
+};
+
+const LIGHT_CONTEXT_HINTS: Array<[string, number, ThinkingEffortLevel[]]> = [
+  ["gpt-5.4-mini", 272_000, ["low", "med", "high"]],
+  ["gpt-5.4", 400_000, ["low", "med", "high", "max"]],
+  ["gpt-5.3-codex", 272_000, ["low", "med", "high", "max"]],
+  ["gpt-5.2-codex", 272_000, ["low", "med", "high"]],
+  ["gpt-5", 400_000, ["low", "med", "high"]],
+  ["o4-mini", 200_000, ["low", "med", "high"]],
+  ["claude-opus-4-6", 1_000_000, ["off", "low", "med", "high", "max"]],
+  ["claude-sonnet-4-6", 1_000_000, ["off", "low", "med", "high", "max"]],
+  ["claude-sonnet-4-5", 200_000, ["off", "low", "med", "high", "max"]],
+  ["claude-opus-4-1", 200_000, ["off", "low", "med", "high", "max"]],
+  ["claude-haiku-4-5", 200_000, ["off", "low", "med"]],
+  ["minimax-m4", 1_000_000, ["off", "low", "med", "high"]],
+  ["minimax-m3.1-flash", 256_000, ["off", "low", "med"]],
+  ["minimax-m3", 1_000_000, ["off", "low", "med", "high"]],
+  ["minimax-m1", 1_000_000, ["off", "low", "med", "high"]],
+  ["minimax-m2.5-highspeed", 200_000, ["off", "low", "med"]],
+  ["minimax-m2", 200_000, ["off", "low", "med", "high"]],
+  ["kimi", 256_000, ["off", "low", "med", "high"]],
+  ["glm-4.7", 200_000, ["off", "low", "med", "high"]],
+  ["glm-4.6", 200_000, ["off", "low", "med", "high"]],
+  ["glm-4.5", 128_000, ["off", "low", "med"]],
+  ["qwen3-coder-plus", 1_000_000, ["off", "low", "med", "high"]],
+  ["qwen3.5-plus", 1_000_000, ["off", "low", "med", "high"]],
+  ["qwen", 256_000, ["off", "low", "med", "high"]],
+  ["deepseek-reasoner", 1_000_000, ["low", "med", "high", "max"]],
+  ["deepseek", 1_000_000, ["off", "low", "med"]],
+  ["gemini", 1_000_000, ["off", "low", "med", "high"]],
+];
+
+export function getModelSpecForProfile(
+  profile: ModelProfile | null | undefined,
+  modelId: string,
+): ModelCapabilitySpec {
+  const found = profile?.modelSpecs?.find((s) => s.id === modelId);
+  if (found) return found;
+  const lower = modelId.toLowerCase();
+  const hint = LIGHT_CONTEXT_HINTS.find(([prefix]) => lower.includes(prefix));
+  return {
+    id: modelId,
+    displayName: modelId,
+    maxContextSize: hint ? hint[1] : 128_000,
+    supportedEfforts: hint ? hint[2] : ["off", "low", "med", "high"],
+    defaultEffort: "med",
+    capabilities: ["thinking", "tools"],
+    enabled: true,
+  };
+}
+
+export function getEnabledModelsForProfile(profile: ModelProfile): string[] {
+  if (profile.modelSpecs && profile.modelSpecs.length > 0) {
+    const enabled = profile.modelSpecs
+      .filter((s) => s.enabled !== false)
+      .map((s) => s.id);
+    if (enabled.length > 0) {
+      if (profile.model && !enabled.includes(profile.model)) {
+        return [profile.model, ...enabled];
+      }
+      return enabled;
+    }
+  }
+  return Array.from(
+    new Set([profile.model, ...(profile.availableModels ?? [])].filter(Boolean)),
+  );
+}
+
+export interface RegionEndpointOption {
+  id: string;
+  label: string;
+  baseUrl: string;
+}
+
+export const PROVIDER_REGION_ENDPOINTS: Record<string, RegionEndpointOption[]> = {
+  minimax: [
+    { id: "cn", label: "国内区 (minimaxi.com)", baseUrl: "https://api.minimaxi.com/anthropic" },
+    { id: "intl", label: "国际区 (minimax.io)", baseUrl: "https://api.minimax.io/anthropic" },
+  ],
+  kimi: [
+    { id: "cn", label: "国内开放平台", baseUrl: "https://api.moonshot.cn/anthropic" },
+    { id: "coding", label: "Kimi Coding Plan", baseUrl: "https://api.kimi.com/coding" },
+    { id: "intl", label: "国际平台 (moonshot.ai)", baseUrl: "https://api.moonshot.ai/anthropic" },
+  ],
+  "zhipu-glm": [
+    { id: "cn", label: "国内智谱 BigModel", baseUrl: "https://open.bigmodel.cn/api/anthropic" },
+    { id: "zai", label: "国际 Z.ai", baseUrl: "https://api.z.ai/api/anthropic" },
+  ],
+  qwen: [
+    { id: "cn", label: "阿里云国内 (DashScope)", baseUrl: "https://dashscope.aliyuncs.com/apps/anthropic" },
+    { id: "intl", label: "阿里云国际站", baseUrl: "https://dashscope-intl.aliyuncs.com/apps/anthropic" },
+  ],
+};

@@ -2,16 +2,19 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
+  AgentModelConfig,
   AuthStatus,
   CliAuthState,
   ExecutionMode,
   ModelProfile,
+  SubagentModelSelection,
 } from "@navis/ipc-contract";
 import {
   probeCliVersion,
   resolveClaudeBinary,
   resolveCodexBinary,
 } from "../workers/cliBinaryResolver.js";
+import { enrichModelSpec } from "./modelCatalog.js";
 
 /**
  * Determines whether a model profile is genuinely configured and ready to
@@ -71,10 +74,19 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       baseUrl: "",
       model: "claude-sonnet-4-5",
       availableModels: [
-        "claude-opus-4-1",
         "claude-sonnet-4-5",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-opus-4-1",
         "claude-haiku-4-5",
       ],
+      modelSpecs: [
+        "claude-sonnet-4-5",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-opus-4-1",
+        "claude-haiku-4-5",
+      ].map((id) => enrichModelSpec(id)),
       authHeader: "none",
       hasApiKey: true,
       isPreset: true,
@@ -89,16 +101,29 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       harness: "codex",
       protocol: "cli-native",
       baseUrl: "",
-      model: "gpt-5.3-codex",
-      availableModels: ["gpt-5.3-codex", "o4-mini", "gpt-5"],
+      model: "gpt-5.4",
+      availableModels: [
+        "gpt-5.4",
+        "gpt-5.3-codex",
+        "gpt-5.4-mini",
+        "gpt-5.2-codex",
+        "o4-mini",
+      ],
+      modelSpecs: [
+        "gpt-5.4",
+        "gpt-5.3-codex",
+        "gpt-5.4-mini",
+        "gpt-5.2-codex",
+        "o4-mini",
+      ].map((id) => enrichModelSpec(id)),
       authHeader: "none",
       hasApiKey: true,
       isPreset: true,
       description:
-        "使用本机官方 codex app-server 与 ChatGPT OAuth 登录会话。",
+        "使用本机官方 codex app-server 与 ChatGPT OAuth 登录会话，支持动态同步模型列表。",
     },
 
-    // Track 2: API Keys & Coding Plans via Bifrost / ops-daemon ephemeral lease
+    // Track 2: API Keys & Coding Plans via ops-daemon ephemeral lease
     {
       id: "anthropic-api",
       name: "Anthropic API",
@@ -107,16 +132,25 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       harness: "claude",
       protocol: "anthropic",
       baseUrl: "https://api.anthropic.com",
-      model: "claude-sonnet-4-5",
+      model: "claude-sonnet-4-6",
       availableModels: [
-        "claude-opus-4-1",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6",
         "claude-sonnet-4-5",
+        "claude-opus-4-1",
         "claude-haiku-4-5",
       ],
+      modelSpecs: [
+        "claude-sonnet-4-6",
+        "claude-opus-4-6",
+        "claude-sonnet-4-5",
+        "claude-opus-4-1",
+        "claude-haiku-4-5",
+      ].map((id) => enrichModelSpec(id)),
       authHeader: "x-api-key",
       hasApiKey: false,
       isPreset: true,
-      description: "直连 Anthropic 官方 API 密钥（支持 Max 月度 API 额度）。",
+      description: "直连 Anthropic 官方 API 密钥（支持 Max 月度 API 额度与自动拉取模型）。",
     },
     {
       id: "openai-api",
@@ -126,8 +160,11 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       harness: "codex",
       protocol: "openai-responses",
       baseUrl: "https://api.openai.com/v1",
-      model: "gpt-5",
-      availableModels: ["gpt-5", "gpt-5-mini", "o4-mini"],
+      model: "gpt-5.4",
+      availableModels: ["gpt-5.4", "gpt-5.4-mini", "gpt-5", "o4-mini"],
+      modelSpecs: ["gpt-5.4", "gpt-5.4-mini", "gpt-5", "o4-mini"].map((id) =>
+        enrichModelSpec(id),
+      ),
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
@@ -143,11 +180,14 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       baseUrl: "https://api.deepseek.com/anthropic",
       model: "deepseek-chat",
       availableModels: ["deepseek-chat", "deepseek-reasoner"],
+      modelSpecs: ["deepseek-chat", "deepseek-reasoner"].map((id) =>
+        enrichModelSpec(id),
+      ),
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
       codingPlanTag: "Anthropic 兼容",
-      description: "通过 Anthropic 兼容接口调用 DeepSeek V3 / R1。",
+      description: "通过 Anthropic 兼容接口调用 DeepSeek V3.2 / R1。",
     },
     {
       id: "kimi",
@@ -157,13 +197,24 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       harness: "claude",
       protocol: "anthropic",
       baseUrl: "https://api.moonshot.cn/anthropic",
-      model: "kimi-k2-thinking",
-      availableModels: ["kimi-k2-thinking", "kimi-k2-0905-preview"],
+      model: "kimi-k2.5",
+      availableModels: [
+        "kimi-k2.5",
+        "kimi-k2-thinking",
+        "kimi-for-coding",
+        "kimi-k2-0905-preview",
+      ],
+      modelSpecs: [
+        "kimi-k2.5",
+        "kimi-k2-thinking",
+        "kimi-for-coding",
+        "kimi-k2-0905-preview",
+      ].map((id) => enrichModelSpec(id)),
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
       codingPlanTag: "Coding Plan",
-      description: "Moonshot Kimi K2 编程套餐 / API 接口。",
+      description: "Moonshot Kimi K2.5 / Coding Plan 接口，支持国内与国际区域切换。",
     },
     {
       id: "zhipu-glm",
@@ -173,8 +224,11 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       harness: "claude",
       protocol: "anthropic",
       baseUrl: "https://open.bigmodel.cn/api/anthropic",
-      model: "glm-4.5",
-      availableModels: ["glm-4.5", "glm-4.5-air"],
+      model: "glm-4.7",
+      availableModels: ["glm-4.7", "glm-4.6", "glm-4.5", "glm-4.5-air"],
+      modelSpecs: ["glm-4.7", "glm-4.6", "glm-4.5", "glm-4.5-air"].map((id) =>
+        enrichModelSpec(id),
+      ),
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
@@ -190,12 +244,23 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       protocol: "anthropic",
       baseUrl: "https://dashscope.aliyuncs.com/apps/anthropic",
       model: "qwen3-coder-plus",
-      availableModels: ["qwen3-coder-plus", "qwen-max"],
+      availableModels: [
+        "qwen3-coder-plus",
+        "qwen3-coder-next",
+        "qwen3.5-plus",
+        "qwen-max",
+      ],
+      modelSpecs: [
+        "qwen3-coder-plus",
+        "qwen3-coder-next",
+        "qwen3.5-plus",
+        "qwen-max",
+      ].map((id) => enrichModelSpec(id)),
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
       codingPlanTag: "Coding Plan",
-      description: "阿里云百炼 Qwen3 Coder 编程套餐接口。",
+      description: "阿里云百炼 Qwen3 Coder / Qwen 3.5 编程套餐接口。",
     },
     {
       id: "minimax",
@@ -205,12 +270,26 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       harness: "claude",
       protocol: "anthropic",
       baseUrl: "https://api.minimaxi.com/anthropic",
-      model: "MiniMax-M1",
-      availableModels: ["MiniMax-M1", "MiniMax-Text-01"],
+      model: "MiniMax-M2.5",
+      availableModels: [
+        "MiniMax-M2.5",
+        "MiniMax-M2.7",
+        "MiniMax-M2.5-highspeed",
+        "MiniMax-M2.1",
+        "MiniMax-M1",
+      ],
+      modelSpecs: [
+        "MiniMax-M2.5",
+        "MiniMax-M2.7",
+        "MiniMax-M2.5-highspeed",
+        "MiniMax-M2.1",
+        "MiniMax-M1",
+      ].map((id) => enrichModelSpec(id)),
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
-      description: "MiniMax Anthropic 兼容 API 接口。",
+      codingPlanTag: "Coding Plan",
+      description: "MiniMax Token Plan / Anthropic 兼容接口，支持国内与国际区域。",
     },
     {
       id: "openrouter",
@@ -226,10 +305,15 @@ export function getDefaultModelProfiles(): ModelProfile[] {
         "google/gemini-2.5-pro",
         "deepseek/deepseek-r1",
       ],
+      modelSpecs: [
+        "anthropic/claude-sonnet-4",
+        "google/gemini-2.5-pro",
+        "deepseek/deepseek-r1",
+      ].map((id) => enrichModelSpec(id)),
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
-      description: "通过 Navis Bifrost 网关调用 OpenRouter 多模型 API。",
+      description: "通过 Navis 网关调用 OpenRouter 多模型 API，支持拉取完整模型列表。",
     },
     {
       id: "ollama-local",
@@ -241,10 +325,13 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       baseUrl: "http://127.0.0.1:11434/v1",
       model: "qwen2.5-coder:32b",
       availableModels: ["qwen2.5-coder:32b", "deepseek-r1:14b"],
+      modelSpecs: ["qwen2.5-coder:32b", "deepseek-r1:14b"].map((id) =>
+        enrichModelSpec(id),
+      ),
       authHeader: "none",
       hasApiKey: false,
       isPreset: true,
-      description: "零成本接入本机运行的 Ollama 或 vLLM 本地模型服务。",
+      description: "零成本接入本机运行的 Ollama 或 vLLM 本地模型服务，支持自动拉取本地模型。",
     },
 
     // Track 3: Custom External Proxy Gateway
@@ -257,7 +344,10 @@ export function getDefaultModelProfiles(): ModelProfile[] {
       protocol: "anthropic",
       baseUrl: "http://127.0.0.1:4000",
       model: "claude-sonnet-4-5",
-      availableModels: ["claude-sonnet-4-5", "gpt-5", "deepseek-chat"],
+      availableModels: ["claude-sonnet-4-5", "gpt-5.4", "deepseek-chat"],
+      modelSpecs: ["claude-sonnet-4-5", "gpt-5.4", "deepseek-chat"].map((id) =>
+        enrichModelSpec(id),
+      ),
       authHeader: "bearer",
       hasApiKey: false,
       isPreset: true,
@@ -274,6 +364,7 @@ export interface BuildHarnessEnvInput {
   ephemeralLeaseToken?: string;
   mcpBearerToken?: string;
   customGatewayVirtualKey?: string;
+  agentModelConfig?: AgentModelConfig;
 }
 
 export interface BuiltHarnessEnv {
@@ -290,7 +381,74 @@ const AMBIENT_LLM_ENV_KEYS = [
   "ANTHROPIC_MODEL",
   "OPENAI_API_KEY",
   "OPENAI_BASE_URL",
+  "CLAUDE_CODE_SUBAGENT_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
 ];
+
+function canPassSubagentModelDirect(
+  profile: ModelProfile,
+  selection: SubagentModelSelection | undefined,
+): { modelId?: string; crossProvider?: boolean } {
+  if (!selection || selection.followMain || !selection.modelId?.trim()) {
+    return {};
+  }
+  const sameOrGateway =
+    !selection.profileId ||
+    selection.profileId === profile.id ||
+    profile.track === "external-gateway";
+  return {
+    modelId: selection.modelId.trim(),
+    crossProvider: !sameOrGateway,
+  };
+}
+
+function applyAgentRoutingEnv(
+  profile: ModelProfile,
+  agentModelConfig: AgentModelConfig | undefined,
+  env: Record<string, string>,
+  warnings: string[],
+): void {
+  if (!agentModelConfig || profile.harness !== "claude") {
+    return;
+  }
+
+  const defCheck = canPassSubagentModelDirect(
+    profile,
+    agentModelConfig.subagentDefault,
+  );
+  if (defCheck.modelId) {
+    if (defCheck.crossProvider) {
+      warnings.push(
+        `全局子 Agent 模型「${defCheck.modelId}」来自不同供应商（${agentModelConfig.subagentDefault.profileId}），当前主会话未启用跨供应商网关转发，子 Agent 将暂时回退使用当前通道模型。`,
+      );
+    } else {
+      env.CLAUDE_CODE_SUBAGENT_MODEL = defCheck.modelId;
+    }
+  }
+
+  if (agentModelConfig.enableRoleOverrides && agentModelConfig.roleOverrides) {
+    const { Explore, Plan, Review, General } = agentModelConfig.roleOverrides;
+    const rolePairs: Array<[string, SubagentModelSelection | undefined, string]> = [
+      ["Explore", Explore, "ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+      ["Plan", Plan ?? General, "ANTHROPIC_DEFAULT_SONNET_MODEL"],
+      ["Review", Review, "ANTHROPIC_DEFAULT_OPUS_MODEL"],
+    ];
+    for (const [roleName, sel, envKey] of rolePairs) {
+      const check = canPassSubagentModelDirect(profile, sel);
+      if (check.modelId) {
+        if (check.crossProvider) {
+          warnings.push(
+            `角色 ${roleName} 指定的模型「${check.modelId}」属于跨供应商配置，当前通道暂无法直连切换，已忽略该角色覆写。`,
+          );
+        } else {
+          env[envKey] = check.modelId;
+        }
+      }
+    }
+  }
+}
 
 /**
  * Pure Three-Track environment builder for child CLI sessions.
@@ -321,6 +479,7 @@ export function buildSessionHarnessEnv(
 
   // Track 1: Official CLI Subscription
   if (profile.track === "subscription") {
+    applyAgentRoutingEnv(profile, input.agentModelConfig, env, warnings);
     if (executionMode === "vm") {
       warnings.push(
         "官方 CLI 订阅认证在隔离工作区沙箱或已在 VM 内登录 CLI 时体验最佳。",
@@ -339,6 +498,7 @@ export function buildSessionHarnessEnv(
         if (profile.model) {
           env.ANTHROPIC_MODEL = profile.model;
         }
+        applyAgentRoutingEnv(profile, input.agentModelConfig, env, warnings);
       } else {
         env.OPENAI_BASE_URL = proxyBaseUrl;
         env.OPENAI_API_KEY = ephemeralLeaseToken;
@@ -351,6 +511,7 @@ export function buildSessionHarnessEnv(
       if (profile.harness === "claude") {
         env.ANTHROPIC_BASE_URL = profile.baseUrl;
         env.ANTHROPIC_API_KEY = "navis-local-no-key";
+        applyAgentRoutingEnv(profile, input.agentModelConfig, env, warnings);
       } else {
         env.OPENAI_BASE_URL = profile.baseUrl;
         env.OPENAI_API_KEY = "navis-local-no-key";
@@ -370,6 +531,7 @@ export function buildSessionHarnessEnv(
       env.ANTHROPIC_BASE_URL = proxyBaseUrl;
       env.ANTHROPIC_AUTH_TOKEN = ephemeralLeaseToken;
       env.ANTHROPIC_API_KEY = ephemeralLeaseToken;
+      applyAgentRoutingEnv(profile, input.agentModelConfig, env, warnings);
     } else {
       env.OPENAI_BASE_URL = proxyBaseUrl;
       env.OPENAI_API_KEY = ephemeralLeaseToken;
@@ -392,6 +554,7 @@ export function buildSessionHarnessEnv(
         env.ANTHROPIC_AUTH_TOKEN = input.customGatewayVirtualKey;
         env.ANTHROPIC_API_KEY = input.customGatewayVirtualKey;
       }
+      applyAgentRoutingEnv(profile, input.agentModelConfig, env, warnings);
     } else {
       env.OPENAI_BASE_URL = profile.baseUrl;
       if (input.customGatewayVirtualKey) {

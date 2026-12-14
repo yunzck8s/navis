@@ -175,15 +175,16 @@ export function CommandPalette() {
   return (
     <div
       data-testid="command-palette"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-4 pt-[12vh] backdrop-blur-[2px]"
+      className="cds-dialog-backdrop fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
       onClick={closeCommandPalette}
     >
       <div
-        className="flex max-h-[68vh] w-full max-w-[560px] flex-col overflow-hidden rounded-2xl border"
+        role="dialog"
+        aria-modal="true"
+        aria-label="命令面板"
+        className="cds-dialog-panel flex max-h-[68vh] w-full max-w-[560px] flex-col overflow-hidden rounded-[18px]"
         style={{
           backgroundColor: "var(--bg-elevated)",
-          borderColor: "var(--border-default)",
-          boxShadow: "var(--shadow-modal)",
         }}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
@@ -210,7 +211,7 @@ export function CommandPalette() {
         {/* Search Input */}
         <div
           className="flex items-center gap-3 border-b px-4 py-3.5"
-          style={{ borderColor: "var(--border-subtle)" }}
+          style={{ borderColor: "var(--border-hairline)" }}
         >
           <Search
             className="size-4 shrink-0"

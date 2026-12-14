@@ -399,7 +399,7 @@ func (g *Gateway) dispatchAnthropicToOpenAIChat(
 	bodyBytes []byte,
 	canFallback bool,
 ) (int, usageMetrics, bool, []byte, error) {
-	oaiReqBytes, isStream, model, err := translateAnthropicToOpenAIChatReq(bodyBytes, prof.Model)
+	oaiReqBytes, isStream, model, err := translateAnthropicToOpenAIChatReq(bodyBytes, prof.Model, prof.Provider)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return http.StatusBadRequest, usageMetrics{}, false, nil, err
@@ -459,7 +459,7 @@ func (g *Gateway) dispatchOpenAIChatToAnthropic(
 	bodyBytes []byte,
 	canFallback bool,
 ) (int, usageMetrics, bool, []byte, error) {
-	anthReqBytes, _, model, err := translateOpenAIChatToAnthropicReq(bodyBytes, prof.Model)
+	anthReqBytes, _, model, err := translateOpenAIChatToAnthropicReq(bodyBytes, prof.Model, prof.Provider)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return http.StatusBadRequest, usageMetrics{}, false, nil, err

@@ -194,6 +194,11 @@ export class ClaudeControlProtocol {
   private readonly pendingApprovals = new Map<string, PendingCliApproval>();
   private readonly pendingDialogs = new Map<string, PendingCliDialog>();
   private readonly alwaysAllowedTools = new Set<string>();
+  private readonly recentTaskToolCalls = new Map<
+    string,
+    { toolId: string; role?: string; model?: string; description?: string }
+  >();
+  private readonly subagentStartTimes = new Map<string, number>();
 
   constructor(sessionId: string, callbacks: ClaudeControlProtocolCallbacks) {
     this.sessionId = sessionId;
@@ -663,36 +668,123 @@ export class ClaudeControlProtocol {
     }
 
     if (subtype === "task_started") {
+      const taskId = String(msg.task_id ?? msg.id ?? randomUUID());
+      const toolUseId =
+        typeof msg.tool_use_id === "string" ? msg.tool_use_id : undefined;
+      const metaFromTool = toolUseId
+        ? this.recentTaskToolCalls.get(toolUseId)
+        : Array.from(this.recentTaskToolCalls.values()).pop();
+      const role =
+        (typeof msg.subagent_type === "string" && msg.subagent_type) ||
+        (typeof msg.role === "string" && msg.role) ||
+        metaFromTool?.role;
+      const model =
+        (typeof msg.model === "string" && msg.model) || metaFromTool?.model;
+      this.subagentStartTimes.set(taskId, Date.now());
+
       this.cb.emitEvent({
         type: "subagent.started",
         sessionId: this.sessionId,
         timestamp: nowIso(),
-        taskId: String(msg.task_id ?? msg.id ?? randomUUID()),
-        title: String(msg.title ?? msg.description ?? "Subagent Task"),
+        taskId,
+        title: String(
+          msg.title ?? msg.description ?? metaFromTool?.description ?? "Subagent Task",
+        ),
         description:
-          typeof msg.description === "string" ? msg.description : undefined,
+          typeof msg.description === "string"
+            ? msg.description
+            : metaFromTool?.description,
+        role,
+        model,
+        effort: typeof msg.effort === "string" ? msg.effort : undefined,
+        parentToolCallId: toolUseId ?? metaFromTool?.toolId,
       });
       return;
     }
 
     if (subtype === "task_progress") {
+      const taskId = String(msg.task_id ?? msg.id ?? "");
+      const usage =
+        msg.usage && typeof msg.usage === "object"
+          ? (msg.usage as Record<string, unknown>)
+          : undefined;
+      const tokens =
+        typeof msg.total_tokens === "number"
+          ? msg.total_tokens
+          : typeof usage?.total_tokens === "number"
+            ? usage.total_tokens
+            : undefined;
+      const toolCount =
+        typeof msg.tool_count === "number"
+          ? msg.tool_count
+          : typeof usage?.tool_uses === "number"
+            ? usage.tool_uses
+            : undefined;
+
       this.cb.emitEvent({
         type: "subagent.progress",
         sessionId: this.sessionId,
         timestamp: nowIso(),
-        taskId: String(msg.task_id ?? msg.id ?? ""),
-        message: String(msg.message ?? msg.status ?? "Working..."),
+        taskId,
+        message: String(
+          msg.message ?? msg.description ?? msg.status ?? "Working...",
+        ),
+        tool:
+          typeof msg.last_tool_name === "string"
+            ? msg.last_tool_name
+            : typeof msg.tool_name === "string"
+              ? msg.tool_name
+              : undefined,
+        arg: typeof msg.last_tool_arg === "string" ? msg.last_tool_arg : undefined,
+        stepStatus:
+          msg.step_status === "error" || msg.is_error
+            ? "error"
+            : msg.step_status === "done"
+              ? "done"
+              : "running",
+        toolCount:
+          typeof toolCount === "number" ? Math.max(0, Math.round(toolCount)) : undefined,
+        tokens:
+          typeof tokens === "number" ? Math.max(0, Math.round(tokens)) : undefined,
       });
       return;
     }
 
     if (subtype === "task_notification") {
+      const taskId = String(msg.task_id ?? msg.id ?? "");
       const status = msg.status === "error" || msg.is_error ? "error" : "done";
+      const startedAtMs = this.subagentStartTimes.get(taskId);
+      if (startedAtMs) this.subagentStartTimes.delete(taskId);
+      const usage =
+        msg.usage && typeof msg.usage === "object"
+          ? (msg.usage as Record<string, unknown>)
+          : undefined;
+      const durationMs =
+        typeof msg.duration_ms === "number"
+          ? msg.duration_ms
+          : typeof usage?.duration_ms === "number"
+            ? usage.duration_ms
+            : startedAtMs
+              ? Math.max(0, Date.now() - startedAtMs)
+              : undefined;
+      const toolCount =
+        typeof msg.tool_count === "number"
+          ? msg.tool_count
+          : typeof usage?.tool_uses === "number"
+            ? usage.tool_uses
+            : undefined;
+      const tokens =
+        typeof msg.total_tokens === "number"
+          ? msg.total_tokens
+          : typeof usage?.total_tokens === "number"
+            ? usage.total_tokens
+            : undefined;
+
       this.cb.emitEvent({
         type: "subagent.done",
         sessionId: this.sessionId,
         timestamp: nowIso(),
-        taskId: String(msg.task_id ?? msg.id ?? ""),
+        taskId,
         status,
         summary:
           typeof msg.summary === "string"
@@ -700,6 +792,11 @@ export class ClaudeControlProtocol {
             : typeof msg.result === "string"
               ? msg.result
               : undefined,
+        durationMs,
+        toolCount:
+          typeof toolCount === "number" ? Math.max(0, Math.round(toolCount)) : undefined,
+        tokens:
+          typeof tokens === "number" ? Math.max(0, Math.round(tokens)) : undefined,
       });
     }
   }
@@ -766,12 +863,35 @@ export class ClaudeControlProtocol {
           delta: block.thinking,
         });
       } else if (block.type === "tool_use") {
+        const toolId = String(block.id ?? randomUUID());
+        const toolName = String(block.name ?? "tool");
+        const inputObj =
+          block.input && typeof block.input === "object"
+            ? (block.input as Record<string, unknown>)
+            : {};
+        const lowerName = toolName.toLowerCase();
+        if (lowerName === "task" || lowerName === "agent") {
+          this.recentTaskToolCalls.set(toolId, {
+            toolId,
+            role:
+              typeof inputObj.subagent_type === "string"
+                ? inputObj.subagent_type
+                : typeof inputObj.role === "string"
+                  ? inputObj.role
+                  : undefined,
+            model: typeof inputObj.model === "string" ? inputObj.model : undefined,
+            description:
+              typeof inputObj.description === "string"
+                ? inputObj.description
+                : undefined,
+          });
+        }
         this.cb.emitEvent({
           type: "tool.call",
           sessionId: this.sessionId,
           timestamp: nowIso(),
-          toolId: String(block.id ?? randomUUID()),
-          toolName: String(block.name ?? "tool"),
+          toolId,
+          toolName,
           input: block.input ?? {},
         });
       }

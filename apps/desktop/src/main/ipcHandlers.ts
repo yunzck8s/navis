@@ -11,6 +11,7 @@ import {
 import {
   AddFolderMountRequestSchema,
   AddMcpServerRequestSchema,
+  AgentModelConfigSchema,
   AnswerDialogRequestSchema,
   ApprovalDecideRequestSchema,
   CreateScheduleRequestSchema,
@@ -18,6 +19,7 @@ import {
   DeleteModelProfileRequestSchema,
   EIPC_CHANNELS,
   ExportOutputRequestSchema,
+  FetchProfileModelsRequestSchema,
   OpenPathRequestSchema,
   ReadOutputPreviewRequestSchema,
   RemoveMcpServerRequestSchema,
@@ -314,6 +316,20 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   registerHandler(EIPC_CHANNELS.models.testProfile, (_evt, raw) => {
     const req = TestModelProfileRequestSchema.parse(raw);
     return opsDaemon.testProfile(req.id);
+  });
+
+  registerHandler(EIPC_CHANNELS.models.fetchModels, (_evt, raw) => {
+    const req = FetchProfileModelsRequestSchema.parse(raw);
+    return opsDaemon.fetchProfileModels(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.models.getAgentConfig, () =>
+    opsDaemon.getAgentModelConfig(),
+  );
+
+  registerHandler(EIPC_CHANNELS.models.saveAgentConfig, (_evt, raw) => {
+    const cfg = AgentModelConfigSchema.parse(raw);
+    return opsDaemon.saveAgentModelConfig(cfg);
   });
 
   registerHandler(EIPC_CHANNELS.models.getAuthStatus, () =>

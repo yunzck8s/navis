@@ -87,6 +87,10 @@ const navisApi: NavisPreloadApi = {
     saveProfile: (req) => invokeTyped(EIPC_CHANNELS.models.saveProfile, req),
     deleteProfile: (req) => invokeTyped(EIPC_CHANNELS.models.deleteProfile, req),
     testProfile: (req) => invokeTyped(EIPC_CHANNELS.models.testProfile, req),
+    fetchModels: (req) => invokeTyped(EIPC_CHANNELS.models.fetchModels, req),
+    getAgentConfig: () => invokeTyped(EIPC_CHANNELS.models.getAgentConfig),
+    saveAgentConfig: (config) =>
+      invokeTyped(EIPC_CHANNELS.models.saveAgentConfig, config),
     getAuthStatus: () => invokeTyped(EIPC_CHANNELS.models.getAuthStatus),
     triggerOfficialLogin: (req) =>
       invokeTyped(EIPC_CHANNELS.models.triggerOfficialLogin, req),

@@ -1,15 +1,18 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type RefObject,
 } from "react";
 import {
+  ArrowLeft,
   ArrowRight,
   ArrowUp,
   Check,
   ChevronDown,
+  ChevronRight,
   Folder,
   FolderPlus,
   Paperclip,
@@ -22,7 +25,10 @@ import {
 } from "lucide-react";
 import type { MountMode } from "@navis/ipc-contract";
 import {
+  formatContextWindow,
   getConfiguredProfiles,
+  getEnabledModelsForProfile,
+  getModelSpecForProfile,
   getMountModeShortLabel,
   getPermissionModeLabel,
   getProfileShortName,
@@ -33,6 +39,13 @@ import {
 } from "../lib/modelConfig";
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
+import {
+  CodexBrainIcon,
+  CodexEffortMorphLabel,
+  CodexPowerSlider,
+  TIER_VISUAL_CONFIG,
+  type PowerEffortOption,
+} from "./CodexPowerSlider";
 import { ToggleSwitch } from "./ToggleSwitch";
 
 type OpenMenu =
@@ -43,12 +56,27 @@ type OpenMenu =
   | { kind: "permission" }
   | { kind: "mount"; mountId: string };
 
+const EFFORT_OPTIONS: PowerEffortOption[] = [
+  { id: "min", label: "极简", short: "极简", desc: "最快响应，适合轻量改写与格式整理" },
+  { id: "low", label: "低", short: "低思考", desc: "轻度推理，兼顾响应速度" },
+  { id: "med", label: "中", short: "中思考", desc: "平衡思考深度与响应延时" },
+  { id: "high", label: "高", short: "高思考", desc: "默认推荐，复杂任务深度推演" },
+  { id: "max", label: "极限", short: "极限思考", desc: "最大推理预算，适合疑难架构排障", isMax: true },
+];
+
+const SLASH_COMMANDS = [
+  { id: "models", cmd: "/models", desc: "打开模型与推理强度统一面板" },
+  { id: "settings", cmd: "/settings", desc: "打开 Navis 设置（模型 / 外观 / 沙箱）" },
+  { id: "clear", cmd: "/clear", desc: "清空当前输入框草稿" },
+] as const;
+
 interface ComposerCardProps {
   draft: string;
   onDraftChange: (value: string) => void;
   onSend: () => void;
   dragOver: boolean;
   centered?: boolean;
+  placeholderOverride?: string;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
 }
 
@@ -58,6 +86,7 @@ export function ComposerCard({
   onSend,
   dragOver,
   centered = false,
+  placeholderOverride,
   textareaRef,
 }: ComposerCardProps) {
   const activeSession = useAppStore((s) => s.activeSession);
@@ -65,12 +94,16 @@ export function ComposerCard({
   const authStatus = useAppStore((s) => s.authStatus);
   const skills = useAppStore((s) => s.skills);
   const defaultPermissionMode = useAppStore((s) => s.defaultPermissionMode);
+  const thinkingEnabled = useAppStore((s) => s.thinkingEnabled);
+  const thinkingEffort = useAppStore((s) => s.thinkingEffort);
 
   const interruptActiveSession = useAppStore((s) => s.interruptActiveSession);
   const setSessionModel = useAppStore((s) => s.setSessionModel);
   const setSessionPermissionMode = useAppStore(
     (s) => s.setSessionPermissionMode,
   );
+  const setThinkingEnabled = useAppStore((s) => s.setThinkingEnabled);
+  const setThinkingEffort = useAppStore((s) => s.setThinkingEffort);
   const addFolderMount = useAppStore((s) => s.addFolderMount);
   const updateFolderMountMode = useAppStore((s) => s.updateFolderMountMode);
   const uploadFiles = useAppStore((s) => s.uploadFiles);
@@ -79,9 +112,29 @@ export function ComposerCard({
   const setActiveView = useAppStore((s) => s.setActiveView);
 
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [pickerView, setPickerView] = useState<"simple" | "advanced">("simple");
+  const [transitionsReady, setTransitionsReady] = useState(false);
+  const [menuHeights, setMenuHeights] = useState<{
+    simple?: number;
+    advanced?: number;
+  }>({});
+  const [showMaxUsageHint, setShowMaxUsageHint] = useState(false);
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const localTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const simplePanelRef = useRef<HTMLDivElement | null>(null);
+  const advancedPanelRef = useRef<HTMLDivElement | null>(null);
+  const maxHintTimerRef = useRef<number | null>(null);
   const inputRef = textareaRef ?? localTextareaRef;
+
+  const reducedMotion = useMemo(
+    () =>
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+    [],
+  );
 
   const configuredProfiles = useMemo(
     () => getConfiguredProfiles(profiles, authStatus),
@@ -109,10 +162,20 @@ export function ComposerCard({
     return configuredProfiles[0];
   }, [activeSession?.profileId, configuredProfiles]);
 
+  const activeModelId = activeSession?.model || activeProfile?.model || "";
+
   const enabledSkillsCount = useMemo(
     () => skills.filter((s) => s.enabled).length,
     [skills],
   );
+
+  const effortIdx = Math.max(
+    0,
+    EFFORT_OPTIONS.findIndex((opt) => opt.id === thinkingEffort),
+  );
+  const activeEffortMeta = EFFORT_OPTIONS[effortIdx] ?? EFFORT_OPTIONS[3];
+
+  const showSlashMenu = draft === "/";
 
   // Close popovers on outside click or Escape
   useEffect(() => {
@@ -145,24 +208,117 @@ export function ComposerCard({
     el.style.height = `${nextHeight}px`;
   }, [draft, centered, inputRef]);
 
-  const popoverAlignClass = centered ? "top-full mt-2" : "bottom-full mb-2";
+  // Reset Codex two-view picker state whenever popover closes
+  useEffect(() => {
+    if (openMenu?.kind !== "model") {
+      setPickerView("simple");
+      setTransitionsReady(false);
+      setShowMaxUsageHint(false);
+      if (maxHintTimerRef.current !== null) {
+        window.clearTimeout(maxHintTimerRef.current);
+        maxHintTimerRef.current = null;
+      }
+    }
+  }, [openMenu?.kind]);
+
+  // Clear usage warning immediately if user moves away from max or disables thinking
+  useEffect(() => {
+    if (!thinkingEnabled || thinkingEffort !== "max") {
+      setShowMaxUsageHint(false);
+      if (maxHintTimerRef.current !== null) {
+        window.clearTimeout(maxHintTimerRef.current);
+        maxHintTimerRef.current = null;
+      }
+    }
+  }, [thinkingEnabled, thinkingEffort]);
+
+  useEffect(() => {
+    return () => {
+      if (maxHintTimerRef.current !== null) {
+        window.clearTimeout(maxHintTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Measure both view panels for smooth height morphing (Codex ResizeObserver pattern)
+  useLayoutEffect(() => {
+    if (openMenu?.kind !== "model") return;
+    const simpleEl = simplePanelRef.current;
+    const advancedEl = advancedPanelRef.current;
+    if (!simpleEl || !advancedEl) return;
+
+    const measure = () => {
+      const simpleH = simpleEl.offsetHeight;
+      const advancedH = advancedEl.offsetHeight;
+      if (simpleH === 0 && advancedH === 0) return;
+      setMenuHeights((prev) =>
+        prev.simple === simpleH && prev.advanced === advancedH
+          ? prev
+          : { simple: simpleH, advanced: advancedH },
+      );
+    };
+    measure();
+
+    const rafId = window.requestAnimationFrame(() => setTransitionsReady(true));
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(measure)
+        : null;
+    ro?.observe(simpleEl);
+    ro?.observe(advancedEl);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
+  }, [openMenu?.kind, configuredProfiles.length]);
+
+  const triggerMaxUsageHint = () => {
+    if (maxHintTimerRef.current !== null) {
+      window.clearTimeout(maxHintTimerRef.current);
+    }
+    setShowMaxUsageHint(true);
+    maxHintTimerRef.current = window.setTimeout(() => {
+      maxHintTimerRef.current = null;
+      setShowMaxUsageHint(false);
+    }, 2000);
+  };
+
+  const applySlashCommand = (cmdId: (typeof SLASH_COMMANDS)[number]["id"]) => {
+    onDraftChange("");
+    if (cmdId === "settings") {
+      openSettings("models");
+    } else if (cmdId === "models") {
+      setOpenMenu({ kind: "model" });
+    }
+  };
+
+  const leftPopoverPos = centered
+    ? "top-full mt-2 origin-top-left"
+    : "bottom-full mb-2 origin-bottom-left";
+  const rightPopoverPos = centered
+    ? "top-full mt-2 origin-top-right"
+    : "bottom-full mb-2 origin-bottom-right";
 
   return (
     <div
       ref={containerRef}
       className={cn(
-        "relative w-full rounded-2xl border transition-colors",
+        "cds-composer-surface w-full",
         centered ? "max-w-[720px]" : "max-w-[760px]",
       )}
       style={{
-        backgroundColor: "var(--bg-elevated)",
-        borderColor: dragOver ? "var(--accent)" : "var(--border-default)",
-        boxShadow: "var(--shadow-composer)",
+        borderColor: dragOver ? "var(--accent)" : undefined,
       }}
     >
+      <div className="cds-composer-focus-ring" aria-hidden="true" />
+
       {/* Top Attachments & Mounted Folders Pill Bar */}
       {hasTopPills && (
-        <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-3 pb-1">
+        <div
+          className="flex flex-wrap items-center gap-1.5 px-3.5 pt-3 pb-1.5"
+          style={{ borderBottom: "1px solid var(--border-hairline)" }}
+        >
           {activeMounts.map((mount) => {
             const isOpen =
               openMenu?.kind === "mount" && openMenu.mountId === mount.id;
@@ -172,17 +328,18 @@ export function ComposerCard({
               <div key={mount.id} className="relative">
                 <button
                   type="button"
+                  data-open={isOpen}
                   onClick={() =>
                     setOpenMenu(
                       isOpen ? null : { kind: "mount", mountId: mount.id },
                     )
                   }
-                  className="navis-row-hover flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px]"
+                  className="cds-chip-in navis-row-hover flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px]"
                   style={{
                     backgroundColor: "var(--bg-canvas)",
-                    borderColor: isOpen
-                      ? "var(--accent)"
-                      : "var(--border-subtle)",
+                    boxShadow: isOpen
+                      ? "inset 0 0 0 1px var(--accent)"
+                      : "inset 0 0 0 1px var(--border-hairline)",
                     color: "var(--text-primary)",
                   }}
                   title={`${mount.hostPath}（点击切换目录权限）`}
@@ -206,7 +363,7 @@ export function ComposerCard({
                     {getMountModeShortLabel(mount.mode)}
                   </span>
                   <ChevronDown
-                    className="size-3"
+                    className="cds-chevron size-3"
                     style={{ color: "var(--text-muted)" }}
                   />
                 </button>
@@ -214,14 +371,11 @@ export function ComposerCard({
                 {isOpen && (
                   <div
                     className={cn(
-                      "absolute left-0 z-30 w-56 rounded-xl border p-1.5",
-                      centered ? "top-full mt-1.5" : "bottom-full mb-1.5",
+                      "cds-popover-panel absolute left-0 z-30 w-56 rounded-2xl p-1.5",
+                      centered
+                        ? "top-full mt-1.5 origin-top-left"
+                        : "bottom-full mb-1.5 origin-bottom-left",
                     )}
-                    style={{
-                      backgroundColor: "var(--bg-elevated)",
-                      borderColor: "var(--border-default)",
-                      boxShadow: "var(--shadow-popover)",
-                    }}
                   >
                     <div
                       className="truncate px-2.5 py-1 font-mono text-[10.5px]"
@@ -232,7 +386,7 @@ export function ComposerCard({
                     </div>
                     <div
                       className="my-1 border-t"
-                      style={{ borderColor: "var(--border-subtle)" }}
+                      style={{ borderColor: "var(--border-hairline)" }}
                     />
                     {MOUNT_MODE_OPTIONS.map((opt) => {
                       const active = mount.mode === opt.id;
@@ -247,7 +401,12 @@ export function ComposerCard({
                             );
                             setOpenMenu(null);
                           }}
-                          className="navis-row-hover flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left"
+                          className="navis-row-hover flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left"
+                          style={
+                            active
+                              ? { backgroundColor: "var(--bg-active)" }
+                              : undefined
+                          }
                         >
                           <div>
                             <div
@@ -279,7 +438,7 @@ export function ComposerCard({
                     })}
                     <div
                       className="my-1 border-t"
-                      style={{ borderColor: "var(--border-subtle)" }}
+                      style={{ borderColor: "var(--border-hairline)" }}
                     />
                     <button
                       type="button"
@@ -287,7 +446,7 @@ export function ComposerCard({
                         void updateFolderMountMode(mount.id, "off");
                         setOpenMenu(null);
                       }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors hover:bg-red-500/10"
+                      className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition-colors hover:bg-red-500/10"
                       style={{ color: "var(--danger)" }}
                     >
                       <Trash2 className="size-3.5" />
@@ -302,10 +461,10 @@ export function ComposerCard({
           {uploadedFiles.map((file) => (
             <span
               key={file.id}
-              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px]"
+              className="cds-chip-in inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px]"
               style={{
                 backgroundColor: "var(--bg-canvas)",
-                borderColor: "var(--border-subtle)",
+                boxShadow: "inset 0 0 0 1px var(--border-hairline)",
                 color: "var(--text-secondary)",
               }}
               title={file.relativePath}
@@ -320,13 +479,42 @@ export function ComposerCard({
         </div>
       )}
 
-      {/* Middle Adaptive Textarea */}
-      <div className="px-4 pt-3.5 pb-2">
+      {/* Middle Adaptive Textarea + Slash Command Menu */}
+      <div className="relative px-4 pt-3.5 pb-2">
         <textarea
           ref={inputRef}
           value={draft}
-          onChange={(e) => onDraftChange(e.target.value)}
+          onChange={(e) => {
+            onDraftChange(e.target.value);
+            if (e.target.value === "/") {
+              setSlashIndex(0);
+            }
+          }}
           onKeyDown={(e) => {
+            if (showSlashMenu) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSlashIndex((i) => (i + 1) % SLASH_COMMANDS.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSlashIndex(
+                  (i) => (i - 1 + SLASH_COMMANDS.length) % SLASH_COMMANDS.length,
+                );
+                return;
+              }
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                applySlashCommand(SLASH_COMMANDS[slashIndex].id);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                onDraftChange("");
+                return;
+              }
+            }
             if (
               e.key === "Enter" &&
               !e.shiftKey &&
@@ -337,14 +525,53 @@ export function ComposerCard({
             }
           }}
           rows={centered ? 2 : 1}
-          placeholder="输入任务，或直接拖入文件…"
+          placeholder={
+            placeholderOverride || "输入任务，直接拖入文件，或输入 / 呼出快捷命令…"
+          }
           data-testid="cowork-composer"
           className="block w-full resize-none bg-transparent text-[14.5px] leading-[1.6] outline-none select-text placeholder:text-[var(--text-muted)]"
           style={{ color: "var(--text-primary)" }}
         />
+
+        {showSlashMenu && (
+          <div
+            data-testid="slash-command-menu"
+            className={cn(
+              "cds-popover-panel absolute left-3 z-30 w-72 rounded-2xl p-1.5",
+              leftPopoverPos,
+            )}
+          >
+            {SLASH_COMMANDS.map((item, idx) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => applySlashCommand(item.id)}
+                className="navis-row-hover flex w-full flex-col rounded-xl px-2.5 py-1.5 text-left"
+                style={
+                  idx === slashIndex
+                    ? { backgroundColor: "var(--bg-active)" }
+                    : undefined
+                }
+              >
+                <span
+                  className="font-mono text-[12px] font-medium"
+                  style={{ color: "var(--accent)" }}
+                >
+                  {item.cmd}
+                </span>
+                <span
+                  className="text-[11px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {item.desc}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* Bottom Action Bar */}
+      {/* Bottom Action Bar — Borderless Ghost Controls at Rest */}
       <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
         {/* Left Tools: + Menu, Folder quick-add, Skills Popover */}
         <div className="flex items-center gap-1">
@@ -352,11 +579,11 @@ export function ComposerCard({
           <div className="relative">
             <button
               type="button"
+              data-open={openMenu?.kind === "plus"}
               onClick={() =>
                 setOpenMenu(openMenu?.kind === "plus" ? null : { kind: "plus" })
               }
-              className="navis-row-hover flex size-8 items-center justify-center rounded-lg"
-              style={{ color: "var(--text-secondary)" }}
+              className="cds-ghost-btn flex size-7 items-center justify-center rounded-lg"
               title="添加文件或工作文件夹"
               aria-label="添加文件或工作文件夹"
             >
@@ -366,14 +593,9 @@ export function ComposerCard({
             {openMenu?.kind === "plus" && (
               <div
                 className={cn(
-                  "absolute left-0 z-30 w-48 rounded-xl border p-1.5",
-                  popoverAlignClass,
+                  "cds-popover-panel absolute left-0 z-30 w-48 rounded-2xl p-1.5",
+                  leftPopoverPos,
                 )}
-                style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  borderColor: "var(--border-default)",
-                  boxShadow: "var(--shadow-popover)",
-                }}
               >
                 <button
                   type="button"
@@ -381,7 +603,7 @@ export function ComposerCard({
                     setOpenMenu(null);
                     void uploadFiles();
                   }}
-                  className="navis-row-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px]"
+                  className="navis-row-hover flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px]"
                   style={{ color: "var(--text-primary)" }}
                 >
                   <Paperclip
@@ -396,7 +618,7 @@ export function ComposerCard({
                     setOpenMenu(null);
                     void addFolderMount();
                   }}
-                  className="navis-row-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px]"
+                  className="navis-row-hover flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px]"
                   style={{ color: "var(--text-primary)" }}
                 >
                   <FolderPlus
@@ -413,8 +635,7 @@ export function ComposerCard({
           <button
             type="button"
             onClick={() => void addFolderMount()}
-            className="navis-row-hover flex size-8 items-center justify-center rounded-lg"
-            style={{ color: "var(--text-secondary)" }}
+            className="cds-ghost-btn flex size-7 items-center justify-center rounded-lg"
             title="添加工作文件夹"
             aria-label="添加工作文件夹"
           >
@@ -425,18 +646,14 @@ export function ComposerCard({
           <div className="relative">
             <button
               type="button"
+              data-open={openMenu?.kind === "skills"}
+              data-active={openMenu?.kind === "skills"}
               onClick={() =>
                 setOpenMenu(
                   openMenu?.kind === "skills" ? null : { kind: "skills" },
                 )
               }
-              className="navis-row-hover flex h-8 items-center gap-1 rounded-lg px-2 text-[12px]"
-              style={{
-                color:
-                  openMenu?.kind === "skills"
-                    ? "var(--accent)"
-                    : "var(--text-secondary)",
-              }}
+              className="cds-ghost-btn flex h-7 items-center gap-1 rounded-lg px-2 text-[12px]"
               title="管理当前会话技能"
               aria-label="技能开关"
             >
@@ -449,14 +666,9 @@ export function ComposerCard({
             {openMenu?.kind === "skills" && (
               <div
                 className={cn(
-                  "absolute left-0 z-30 w-72 rounded-xl border p-2",
-                  popoverAlignClass,
+                  "cds-popover-panel absolute left-0 z-30 w-72 rounded-2xl p-2",
+                  leftPopoverPos,
                 )}
-                style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  borderColor: "var(--border-default)",
-                  boxShadow: "var(--shadow-popover)",
-                }}
               >
                 <div className="flex items-center justify-between px-2 py-1">
                   <span
@@ -480,7 +692,7 @@ export function ComposerCard({
                       return (
                         <div
                           key={sk.id}
-                          className="navis-row-hover flex items-center justify-between gap-2 rounded-lg px-2 py-1.5"
+                          className="navis-row-hover flex items-center justify-between gap-2 rounded-xl px-2 py-1.5"
                         >
                           <div className="min-w-0">
                             <div
@@ -509,7 +721,7 @@ export function ComposerCard({
                 </div>
                 <div
                   className="mt-1.5 border-t pt-1.5"
-                  style={{ borderColor: "var(--border-subtle)" }}
+                  style={{ borderColor: "var(--border-hairline)" }}
                 >
                   <button
                     type="button"
@@ -517,7 +729,7 @@ export function ComposerCard({
                       setOpenMenu(null);
                       setActiveView("skills-mcp");
                     }}
-                    className="navis-row-hover flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[12px]"
+                    className="navis-row-hover flex w-full items-center justify-between rounded-xl px-2 py-1.5 text-[12px]"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     <span>管理全部技能与工具</span>
@@ -529,15 +741,14 @@ export function ComposerCard({
           </div>
         </div>
 
-        {/* Right Controls: Configured-only Model Picker + Permission Mode + Send/Stop */}
-        <div className="flex items-center gap-1.5">
-          {/* Model Selector Popover OR Configure CTA */}
+        {/* Right Controls: Unified Concrete Model + Thinking/Effort + Permission + Send */}
+        <div className="flex items-center gap-1">
           {configuredProfiles.length === 0 ? (
             <button
               type="button"
               onClick={() => openSettings("models")}
               data-testid="configure-models-cta"
-              className="flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12.5px] font-medium transition-colors"
+              className="cds-ghost-btn flex h-7 items-center gap-1 rounded-lg px-2.5 text-[12px] font-medium"
               style={{
                 backgroundColor: "var(--accent-soft)",
                 color: "var(--accent)",
@@ -550,161 +761,366 @@ export function ComposerCard({
             <div className="relative">
               <button
                 type="button"
+                data-open={openMenu?.kind === "model"}
+                data-selected-reasoning-effort={
+                  thinkingEnabled ? thinkingEffort : "off"
+                }
                 onClick={() =>
                   setOpenMenu(
                     openMenu?.kind === "model" ? null : { kind: "model" },
                   )
                 }
                 data-testid="model-picker-trigger"
-                className="navis-row-hover flex h-8 max-w-[200px] items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium"
-                style={{ color: "var(--text-secondary)" }}
-                title="切换当前模型"
+                className="cds-ghost-btn flex h-7 max-w-[290px] items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium"
+                style={{ color: "var(--text-primary)" }}
+                title={`${activeProfile ? `${getProfileShortName(activeProfile)} · ` : ""}${activeModelId}`}
               >
-                <span className="truncate">
-                  {activeProfile ? getProfileShortName(activeProfile) : "选择模型"}
+                <span
+                  className="flex shrink-0 items-center"
+                  style={{
+                    color: thinkingEnabled
+                      ? TIER_VISUAL_CONFIG[thinkingEffort].colorVar
+                      : "var(--text-muted)",
+                  }}
+                >
+                  <CodexBrainIcon
+                    effort={thinkingEffort}
+                    disabled={!thinkingEnabled}
+                    className="size-3.5"
+                  />
                 </span>
-                <ChevronDown className="size-3.5 shrink-0 opacity-75" />
+                <span className="truncate font-mono text-[11.5px]">
+                  {activeModelId ||
+                    (activeProfile ? getProfileShortName(activeProfile) : "选择模型")}
+                </span>
+                <span style={{ color: "var(--text-muted)" }}>·</span>
+                <CodexEffortMorphLabel
+                  activeId={thinkingEffort}
+                  options={EFFORT_OPTIONS}
+                  disabled={!thinkingEnabled}
+                  reducedMotion={reducedMotion}
+                />
+                <ChevronDown
+                  className="cds-chevron size-3 shrink-0"
+                  style={{ color: "var(--text-muted)" }}
+                />
               </button>
 
               {openMenu?.kind === "model" && (
                 <div
                   data-testid="model-picker-menu"
+                  data-side={centered ? "bottom" : "top"}
+                  data-model-picker-view={pickerView}
                   className={cn(
-                    "absolute right-0 z-30 w-72 rounded-xl border p-1.5",
-                    popoverAlignClass,
+                    "cds-popover-panel codex-picker-popover absolute right-0 z-30 rounded-2xl",
+                    rightPopoverPos,
                   )}
-                  style={{
-                    backgroundColor: "var(--bg-elevated)",
-                    borderColor: "var(--border-default)",
-                    boxShadow: "var(--shadow-popover)",
-                  }}
                 >
                   <div
-                    className="px-2.5 py-1 text-[11px] font-medium"
-                    style={{ color: "var(--text-muted)" }}
+                    className="codex-picker-menu"
+                    data-transitions-ready={transitionsReady}
+                    data-reduced-motion={reducedMotion}
+                    style={
+                      menuHeights[pickerView]
+                        ? { height: `${menuHeights[pickerView]}px` }
+                        : undefined
+                    }
                   >
-                    已配置模型
-                  </div>
-                  <div className="max-h-64 space-y-0.5 overflow-y-auto">
-                    {configuredProfiles.map((p) => {
-                      const selected = activeProfile?.id === p.id;
-                      const currentModel = selected
-                        ? activeSession?.model || p.model
-                        : p.model;
-                      return (
-                        <div key={p.id} className="rounded-lg">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void setSessionModel(p.id, p.model);
-                              setOpenMenu(null);
-                            }}
-                            className="navis-row-hover flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <span
-                                  className="truncate text-[13px] font-medium"
-                                  style={{ color: "var(--text-primary)" }}
-                                >
-                                  {getProfileShortName(p)}
-                                </span>
-                                <span
-                                  className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
-                                  style={{
-                                    backgroundColor:
-                                      p.track === "subscription"
-                                        ? "var(--accent-soft)"
-                                        : "var(--bg-hover)",
-                                    color:
-                                      p.track === "subscription"
-                                        ? "var(--accent)"
-                                        : "var(--text-muted)",
-                                  }}
-                                >
-                                  {getTrackLabel(p.track)}
-                                </span>
-                              </div>
-                              <div
-                                className="mt-0.5 truncate font-mono text-[11px]"
-                                style={{ color: "var(--text-muted)" }}
-                              >
-                                {currentModel}
-                              </div>
-                            </div>
-                            {selected && (
-                              <Check
-                                className="mt-0.5 size-4 shrink-0"
-                                style={{ color: "var(--accent)" }}
-                              />
-                            )}
-                          </button>
-
-                          {selected && p.availableModels.length > 1 && (
-                            <div className="flex flex-wrap gap-1 px-2.5 pb-2">
-                              {p.availableModels.map((subModel) => {
-                                const isActiveModel = currentModel === subModel;
-                                return (
-                                  <button
-                                    key={subModel}
-                                    type="button"
-                                    onClick={() => {
-                                      void setSessionModel(p.id, subModel);
-                                      setOpenMenu(null);
-                                    }}
-                                    className="rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] transition-colors"
-                                    style={
-                                      isActiveModel
-                                        ? {
-                                            borderColor: "var(--accent)",
-                                            backgroundColor: "var(--accent-soft)",
-                                            color: "var(--accent)",
-                                          }
-                                        : {
-                                            borderColor: "var(--border-subtle)",
-                                            color: "var(--text-muted)",
-                                          }
-                                    }
-                                  >
-                                    {subModel}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <div
-                    className="mt-1.5 border-t pt-1.5"
-                    style={{ borderColor: "var(--border-subtle)" }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        openSettings("models");
-                      }}
-                      className="navis-row-hover flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px]"
-                      style={{ color: "var(--text-secondary)" }}
+                    {/* Track 1: Codex Simple View (Header + Power Slider) */}
+                    <div
+                      className="codex-view-track"
+                      data-active={pickerView === "simple"}
+                      aria-hidden={pickerView !== "simple"}
+                      inert={pickerView !== "simple"}
                     >
-                      <span className="flex items-center gap-1.5">
-                        <SlidersHorizontal className="size-3.5" />
-                        <span>管理模型与订阅</span>
-                      </span>
-                      <ArrowRight className="size-3.5" />
-                    </button>
+                      <div ref={simplePanelRef} className="codex-view-panel">
+                        <div
+                          className="codex-motion-top"
+                          data-active={pickerView === "simple"}
+                        >
+                          <div className="codex-view-controls">
+                            <button
+                              type="button"
+                              data-slot="left"
+                              data-testid="thinking-enabled-toggle"
+                              data-enabled={thinkingEnabled}
+                              data-effort={thinkingEffort}
+                              data-maximum={
+                                thinkingEnabled && thinkingEffort === "max"
+                              }
+                              aria-label="切换扩展思考"
+                              aria-pressed={thinkingEnabled}
+                              title={
+                                thinkingEnabled ? "关闭扩展思考" : "开启扩展思考"
+                              }
+                              onClick={() =>
+                                setThinkingEnabled(!thinkingEnabled)
+                              }
+                              className="codex-slot-btn"
+                            >
+                              <CodexBrainIcon
+                                effort={thinkingEffort}
+                                disabled={!thinkingEnabled}
+                                className="size-4"
+                              />
+                            </button>
+
+                            <button
+                              type="button"
+                              data-testid="model-picker-view-toggle"
+                              onClick={() => setPickerView("advanced")}
+                              className="codex-view-toggle-btn"
+                              title="点击切换具体模型"
+                            >
+                              <span
+                                className="codex-view-effort-label"
+                                data-effort={
+                                  thinkingEnabled ? thinkingEffort : "off"
+                                }
+                                data-accent={
+                                  thinkingEnabled && thinkingEffort !== "max"
+                                }
+                                data-maximum={
+                                  thinkingEnabled && thinkingEffort === "max"
+                                }
+                                data-power-disabled={!thinkingEnabled}
+                              >
+                                {thinkingEnabled
+                                  ? activeEffortMeta.short
+                                  : "常规（未开启思考）"}
+                              </span>
+                              <span className="codex-view-model-row">
+                                {showMaxUsageHint ? (
+                                  <span style={{ color: "var(--effort-max)" }}>
+                                    高推理消耗更多额度
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span className="truncate font-mono">
+                                      {activeModelId ||
+                                        (activeProfile
+                                          ? getProfileShortName(activeProfile)
+                                          : "选择模型")}
+                                    </span>
+                                    <ChevronRight className="size-3 shrink-0 opacity-70" />
+                                  </>
+                                )}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              data-slot="right"
+                              aria-label="管理模型与订阅"
+                              title="管理模型与订阅"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                openSettings("models");
+                              }}
+                              className="codex-slot-btn"
+                            >
+                              <SlidersHorizontal className="size-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div
+                          className="codex-motion-slider pt-1.5 pb-1"
+                          data-active={pickerView === "simple"}
+                        >
+                          <CodexPowerSlider
+                            options={EFFORT_OPTIONS}
+                            value={thinkingEffort}
+                            enabled={thinkingEnabled}
+                            onChange={(nextEffort) =>
+                              setThinkingEffort(nextEffort)
+                            }
+                            onDragToMax={triggerMaxUsageHint}
+                            reducedMotion={reducedMotion}
+                          />
+                          <div
+                            className="px-2 pt-1 text-center text-[11px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            {thinkingEnabled
+                              ? activeEffortMeta.desc
+                              : "点击左侧图标或拖动滑块即可开启思考强度调节"}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Track 2: Codex Advanced View (Concrete Model List) */}
+                    <div
+                      className="codex-view-track"
+                      data-active={pickerView === "advanced"}
+                      aria-hidden={pickerView !== "advanced"}
+                      inert={pickerView !== "advanced"}
+                    >
+                      <div ref={advancedPanelRef} className="codex-view-panel">
+                        <div
+                          className="codex-motion-list"
+                          data-active={pickerView === "advanced"}
+                        >
+                          <div
+                            className="flex items-center gap-1.5 px-1.5 pb-1.5"
+                            style={{
+                              borderBottom: "1px solid var(--border-hairline)",
+                            }}
+                          >
+                            <button
+                              type="button"
+                              data-testid="model-picker-back-btn"
+                              onClick={() => setPickerView("simple")}
+                              className="cds-ghost-btn flex size-6 items-center justify-center rounded-md"
+                              aria-label="返回思考强度调节"
+                              title="返回思考强度调节"
+                            >
+                              <ArrowLeft className="size-3.5" />
+                            </button>
+                            <span
+                              className="text-[11.5px] font-medium"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              选择模型
+                            </span>
+                          </div>
+
+                          <div className="max-h-[240px] space-y-2 overflow-y-auto px-0.5 py-1">
+                            {configuredProfiles.map((p) => {
+                              const modelsList = getEnabledModelsForProfile(p);
+                              return (
+                                <div key={p.id} className="space-y-0.5">
+                                  <div className="flex items-center justify-between px-2 pt-1 pb-0.5">
+                                    <span
+                                      className="text-[11px] font-medium"
+                                      style={{ color: "var(--text-secondary)" }}
+                                    >
+                                      {getProfileShortName(p)}
+                                    </span>
+                                    <span
+                                      className="rounded px-1.5 py-0.5 text-[10px]"
+                                      style={{
+                                        backgroundColor:
+                                          p.track === "subscription"
+                                            ? "var(--accent-soft)"
+                                            : "var(--bg-hover)",
+                                        color:
+                                          p.track === "subscription"
+                                            ? "var(--accent)"
+                                            : "var(--text-muted)",
+                                      }}
+                                    >
+                                      {getTrackLabel(p.track)}
+                                    </span>
+                                  </div>
+
+                                  {modelsList.map((modelId) => {
+                                    const isSelected =
+                                      activeProfile?.id === p.id &&
+                                      activeModelId === modelId;
+                                    const spec = getModelSpecForProfile(p, modelId);
+                                    return (
+                                      <button
+                                        key={`${p.id}:${modelId}`}
+                                        type="button"
+                                        data-testid={`model-option-${p.id}-${modelId}`}
+                                        data-selected={isSelected}
+                                        onClick={() => {
+                                          void setSessionModel(p.id, modelId);
+                                          setPickerView("simple");
+                                        }}
+                                        className="navis-row-hover flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left"
+                                        style={
+                                          isSelected
+                                            ? {
+                                                backgroundColor:
+                                                  "var(--bg-active)",
+                                              }
+                                            : undefined
+                                        }
+                                      >
+                                        <div className="flex min-w-0 items-center gap-2">
+                                          <span
+                                            className="truncate font-mono text-[12px]"
+                                            style={{
+                                              color: isSelected
+                                                ? "var(--text-primary)"
+                                                : "var(--text-secondary)",
+                                              fontWeight: isSelected ? 600 : 400,
+                                            }}
+                                          >
+                                            {modelId}
+                                          </span>
+                                          {modelId === p.model && (
+                                            <span
+                                              className="shrink-0 rounded px-1 py-0.5 text-[9.5px]"
+                                              style={{
+                                                backgroundColor:
+                                                  "var(--bg-hover)",
+                                                color: "var(--text-muted)",
+                                              }}
+                                            >
+                                              默认
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex shrink-0 items-center gap-1.5">
+                                          <span
+                                            className="font-mono text-[10px]"
+                                            style={{ color: "var(--text-muted)" }}
+                                          >
+                                            {formatContextWindow(spec.maxContextSize)}
+                                          </span>
+                                          {isSelected && (
+                                            <Check
+                                              className="size-3.5 shrink-0"
+                                              style={{ color: "var(--accent)" }}
+                                            />
+                                          )}
+                                        </div>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div
+                            className="mt-1 border-t pt-1.5"
+                            style={{ borderColor: "var(--border-hairline)" }}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                openSettings("models");
+                              }}
+                              className="navis-row-hover flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12px]"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              <span className="flex items-center gap-1.5">
+                                <SlidersHorizontal className="size-3.5" />
+                                <span>管理模型与订阅</span>
+                              </span>
+                              <ArrowRight className="size-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
               )}
             </div>
           )}
 
-          {/* Permission Mode Compact Dropdown */}
+          {/* Permission Mode Compact Dropdown — Borderless Ghost + Zero-Lag Click */}
           <div className="relative">
             <button
               type="button"
+              data-open={openMenu?.kind === "permission"}
               onClick={() =>
                 setOpenMenu(
                   openMenu?.kind === "permission"
@@ -713,26 +1129,21 @@ export function ComposerCard({
                 )
               }
               data-testid="permission-mode-trigger"
-              className="navis-row-hover flex h-8 items-center gap-1 rounded-lg px-2 text-[12px]"
-              style={{ color: "var(--text-muted)" }}
+              className="cds-ghost-btn flex h-7 items-center gap-1 rounded-lg px-2 text-[11.5px]"
               title="切换执行权限模式"
             >
               <Shield className="size-3.5" />
               <span>{getPermissionModeLabel(permissionMode)}</span>
-              <ChevronDown className="size-3 opacity-75" />
+              <ChevronDown className="cds-chevron size-3 opacity-75" />
             </button>
 
             {openMenu?.kind === "permission" && (
               <div
+                data-testid="permission-mode-menu"
                 className={cn(
-                  "absolute right-0 z-30 w-60 rounded-xl border p-1.5",
-                  popoverAlignClass,
+                  "cds-popover-panel absolute right-0 z-30 w-60 rounded-2xl p-1.5",
+                  rightPopoverPos,
                 )}
-                style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  borderColor: "var(--border-default)",
-                  boxShadow: "var(--shadow-popover)",
-                }}
               >
                 {PERMISSION_MODE_OPTIONS.map((m) => {
                   const selected = permissionMode === m.id;
@@ -740,11 +1151,17 @@ export function ComposerCard({
                     <button
                       key={m.id}
                       type="button"
+                      data-testid={`permission-option-${m.id}`}
                       onClick={() => {
                         void setSessionPermissionMode(m.id);
                         setOpenMenu(null);
                       }}
-                      className="navis-row-hover flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left"
+                      className="navis-row-hover flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left"
+                      style={
+                        selected
+                          ? { backgroundColor: "var(--bg-active)" }
+                          : undefined
+                      }
                     >
                       <div>
                         <div
@@ -778,7 +1195,7 @@ export function ComposerCard({
             <button
               type="button"
               onClick={() => void interruptActiveSession()}
-              className="flex size-8 items-center justify-center rounded-lg border transition-colors hover:bg-red-500/10"
+              className="cds-icon-press ml-0.5 flex size-7 items-center justify-center rounded-xl border transition-colors hover:bg-red-500/10"
               style={{
                 borderColor: "var(--danger)",
                 color: "var(--danger)",
@@ -794,11 +1211,11 @@ export function ComposerCard({
               onClick={onSend}
               disabled={!draft.trim()}
               data-testid="cowork-send-btn"
-              className="navis-accent-btn flex size-8 items-center justify-center rounded-full"
+              className="navis-accent-btn ml-0.5 flex size-7 items-center justify-center rounded-xl"
               title="发送（Enter）"
               aria-label="发送任务"
             >
-              <ArrowUp className="size-4" />
+              <ArrowUp className="size-3.5" />
             </button>
           )}
         </div>

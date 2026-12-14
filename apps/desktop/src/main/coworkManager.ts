@@ -530,6 +530,7 @@ export class CoworkManager {
           proxyBaseUrl: lease?.proxyBaseUrl,
           ephemeralLeaseToken: lease?.leaseToken,
           mcpBearerToken: lease?.mcpToken,
+          agentModelConfig: this.deps.opsDaemon.getAgentModelConfig(),
         });
 
         const mcpEndpoint = lease?.mcpUrl
@@ -666,6 +667,7 @@ export class CoworkManager {
         customGatewayVirtualKey: this.deps.opsDaemon.getCustomGatewayVirtualKey(
           profile.id,
         ),
+        agentModelConfig: this.deps.opsDaemon.getAgentModelConfig(),
       });
 
       const mcpServers = this.buildSessionMcpConfig(mcpEndpoint);
@@ -1597,8 +1599,15 @@ export class CoworkManager {
           taskId: event.taskId,
           title: event.title,
           description: event.description,
+          role: event.role,
+          model: event.model,
+          effort: event.effort,
+          parentToolCallId: event.parentToolCallId,
+          startedAt: event.timestamp,
           status: "running",
           progress: [],
+          steps: [],
+          toolCount: 0,
           timestamp: event.timestamp,
         };
         session.timeline.push(entry);
@@ -1610,6 +1619,27 @@ export class CoworkManager {
           .find((e) => e.kind === "subagent" && e.taskId === event.taskId);
         if (sub && sub.kind === "subagent") {
           sub.progress.push(event.message);
+          const steps = [...(sub.steps ?? [])];
+          // Mark any previous running step as done when a new tool step arrives
+          for (let i = 0; i < steps.length; i++) {
+            if (steps[i].status === "running") {
+              steps[i] = { ...steps[i], status: "done" };
+            }
+          }
+          steps.push({
+            id: `step-${steps.length + 1}`,
+            tool: event.tool || "Step",
+            arg: event.arg || event.message,
+            status: event.stepStatus ?? "running",
+            summary: event.message,
+            timestamp: event.timestamp,
+          });
+          sub.steps = steps;
+          sub.toolCount =
+            event.toolCount ?? Math.max(sub.toolCount ?? 0, steps.length);
+          if (event.tokens !== undefined) {
+            sub.tokens = event.tokens;
+          }
         }
         return;
       }
@@ -1620,6 +1650,25 @@ export class CoworkManager {
         if (sub && sub.kind === "subagent") {
           sub.status = event.status;
           sub.summary = event.summary;
+          if (sub.steps) {
+            sub.steps = sub.steps.map((st) =>
+              st.status === "running"
+                ? { ...st, status: event.status === "error" ? "error" : "done" }
+                : st,
+            );
+          }
+          if (event.durationMs !== undefined) {
+            sub.durationMs = event.durationMs;
+          } else if (sub.startedAt) {
+            const elapsed =
+              Date.parse(event.timestamp) - Date.parse(sub.startedAt);
+            if (Number.isFinite(elapsed) && elapsed >= 0) {
+              sub.durationMs = elapsed;
+            }
+          }
+          if (event.toolCount !== undefined) sub.toolCount = event.toolCount;
+          if (event.tokens !== undefined) sub.tokens = event.tokens;
+          this.appendTranscript(session.id, sub);
         }
         return;
       }

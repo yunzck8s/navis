@@ -93,6 +93,8 @@ func (s *Server) registerRoutes() {
 	s.controlMux.Handle("PUT /api/profiles/{id}", s.requireAuth(s.handleUpsertProfile))
 	s.controlMux.Handle("DELETE /api/profiles/{id}", s.requireAuth(s.handleDeleteProfile))
 	s.controlMux.Handle("POST /api/profiles/{id}/test", s.requireAuth(s.handleTestProfile))
+	s.controlMux.Handle("POST /api/profiles/{id}/fetch-models", s.requireAuth(s.handleFetchProfileModels))
+	s.controlMux.Handle("POST /api/models/fetch", s.requireAuth(s.handleFetchDraftModels))
 
 	s.controlMux.Handle("POST /api/leases", s.requireAuth(s.handleIssueLease))
 	s.controlMux.Handle("DELETE /api/leases/{token}", s.requireAuth(s.handleRevokeLease))
@@ -296,6 +298,29 @@ func (s *Server) handleTestProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleFetchProfileModels(w http.ResponseWriter, r *http.Request) {
+	res, err := s.gateway.FetchProfileModels(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleFetchDraftModels(w http.ResponseWriter, r *http.Request) {
+	var req gateway.FetchModelsDraftReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	res := s.gateway.FetchDraftModels(r.Context(), req)
 	writeJSON(w, http.StatusOK, res)
 }
 

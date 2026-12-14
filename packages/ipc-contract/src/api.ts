@@ -2,6 +2,7 @@ import type { CoworkEvent } from "./events.js";
 import type {
   AddFolderMountRequest,
   AddMcpServerRequest,
+  AgentModelConfig,
   AnswerDialogRequest,
   ApprovalDecideRequest,
   AuthStatus,
@@ -12,6 +13,8 @@ import type {
   DeleteModelProfileRequest,
   ExecutionMode,
   ExportOutputRequest,
+  FetchProfileModelsRequest,
+  FetchProfileModelsResult,
   FolderMount,
   ListPendingApprovalsResponse,
   McpServerConfig,
@@ -92,6 +95,9 @@ export interface NavisPreloadApi {
     saveProfile(req: SaveModelProfileRequest): Promise<ModelProfile>;
     deleteProfile(req: DeleteModelProfileRequest): Promise<{ ok: boolean }>;
     testProfile(req: TestModelProfileRequest): Promise<TestModelProfileResult>;
+    fetchModels(req: FetchProfileModelsRequest): Promise<FetchProfileModelsResult>;
+    getAgentConfig(): Promise<AgentModelConfig>;
+    saveAgentConfig(config: AgentModelConfig): Promise<AgentModelConfig>;
     getAuthStatus(): Promise<AuthStatus>;
     triggerOfficialLogin(
       req: TriggerOfficialLoginRequest,

@@ -123,12 +123,13 @@ export function App() {
       {toastMessage && (
         <div
           role="status"
-          className="fixed right-5 bottom-5 z-50 flex max-w-md items-center gap-3 rounded-xl border px-4 py-2.5 text-[12.5px]"
+          className="cds-reveal-in fixed right-5 bottom-5 z-50 flex max-w-md items-center gap-3 rounded-xl px-4 py-2.5 text-[12.5px]"
           style={{
-            backgroundColor: "var(--bg-elevated)",
-            borderColor: "var(--border-default)",
+            backgroundColor: "var(--bg-popover)",
+            backdropFilter: "blur(14px)",
+            border: "1px solid var(--border-machined)",
             color: "var(--text-primary)",
-            boxShadow: "var(--shadow-popover)",
+            boxShadow: "var(--shadow-popover), var(--specular-popover)",
           }}
         >
           <span className="flex-1">{toastMessage}</span>

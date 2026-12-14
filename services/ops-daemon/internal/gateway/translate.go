@@ -108,15 +108,39 @@ type openAIChatResponse struct {
 	} `json:"usage"`
 }
 
-func translateAnthropicToOpenAIChatReq(raw []byte, overrideModel string) ([]byte, bool, string, error) {
+// resolveTranslatedModel preserves explicit per-request/subagent model selections
+// when they match the target profile, only falling back to defaultModel when the
+// request omitted a model or carries a mismatched family alias (e.g. Claude CLI
+// sending "claude-*" to a non-Anthropic/non-OpenRouter OpenAI-compatible profile).
+func resolveTranslatedModel(reqModel, defaultModel, provider string, targetAnthropic bool) string {
+	m := strings.TrimSpace(reqModel)
+	if m == "" {
+		return defaultModel
+	}
+	if defaultModel == "" {
+		return m
+	}
+	lower := strings.ToLower(m)
+	prov := strings.ToLower(provider)
+	if !targetAnthropic {
+		if strings.HasPrefix(lower, "claude-") && prov != "anthropic" && prov != "openrouter" && prov != "custom" && prov != "custom-gateway" {
+			return defaultModel
+		}
+		return m
+	}
+	// OpenAI client -> Anthropic upstream: map default GPT/o-series names to Anthropic default if targeting Anthropic.
+	if (strings.HasPrefix(lower, "gpt-") || strings.HasPrefix(lower, "o1") || strings.HasPrefix(lower, "o3") || strings.HasPrefix(lower, "o4")) && prov == "anthropic" {
+		return defaultModel
+	}
+	return m
+}
+
+func translateAnthropicToOpenAIChatReq(raw []byte, defaultModel, provider string) ([]byte, bool, string, error) {
 	var in anthropicRequest
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, false, "", fmt.Errorf("decode anthropic request: %w", err)
 	}
-	model := in.Model
-	if overrideModel != "" {
-		model = overrideModel
-	}
+	model := resolveTranslatedModel(in.Model, defaultModel, provider, false)
 
 	var msgs []openAIMessage
 	if sys := extractAnthropicText(in.System); sys != "" {
@@ -443,15 +467,12 @@ func streamOpenAIChatAsAnthropicSSE(w http.ResponseWriter, body io.Reader, fallb
 
 // --- OpenAI Chat Completions -> Anthropic Messages Reverse Translation ---
 
-func translateOpenAIChatToAnthropicReq(raw []byte, overrideModel string) ([]byte, bool, string, error) {
+func translateOpenAIChatToAnthropicReq(raw []byte, defaultModel, provider string) ([]byte, bool, string, error) {
 	var in openAIChatRequest
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, false, "", fmt.Errorf("decode openai chat request: %w", err)
 	}
-	model := in.Model
-	if overrideModel != "" {
-		model = overrideModel
-	}
+	model := resolveTranslatedModel(in.Model, defaultModel, provider, true)
 	maxTokens := in.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = 4096

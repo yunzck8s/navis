@@ -519,3 +519,130 @@ func TestOpenAIResponsesPassthroughAndReverseShim(t *testing.T) {
 	}
 }
 
+func TestBuildModelsProbeCandidatesAndFetchModels(t *testing.T) {
+	cands, err := BuildModelsProbeCandidates("https://api.minimaxi.com/anthropic")
+	if err != nil {
+		t.Fatalf("BuildModelsProbeCandidates: %v", err)
+	}
+	wantCands := []string{
+		"https://api.minimaxi.com/anthropic/v1/models",
+		"https://api.minimaxi.com/anthropic/models",
+		"https://api.minimaxi.com/v1/models",
+		"https://api.minimaxi.com/models",
+	}
+	if len(cands) != len(wantCands) {
+		t.Fatalf("got %d candidates %v, want %v", len(cands), cands, wantCands)
+	}
+	for i, w := range wantCands {
+		if cands[i] != w {
+			t.Fatalf("candidate[%d] = %q, want %q", i, cands[i], w)
+		}
+	}
+
+	gw, st, _ := newTestGateway(t)
+	ctx := context.Background()
+
+	// Mock upstream that returns 404 on /anthropic/v1/models and 200 on stripped /v1/models
+	var seenPaths []string
+	fakeUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
+		if r.URL.Path == "/v1/models" {
+			if r.Header.Get("Authorization") != "Bearer sk-minimax-secret" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "MiniMax-M2.5", "display_name": "MiniMax M2.5", "context_length": 200000},
+					{"id": "MiniMax-M2.7", "context_window": 204800},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer fakeUpstream.Close()
+
+	_ = st.UpsertProfile(ctx, store.ModelProfile{
+		ID:         "minimax",
+		Name:       "MiniMax",
+		Track:      store.TrackCodingPlan,
+		Provider:   "minimax",
+		Protocol:   store.ProtocolAnthropic,
+		BaseURL:    fakeUpstream.URL + "/anthropic",
+		Model:      "MiniMax-M2.5",
+		AuthHeader: store.AuthBearer,
+		APIKey:     "sk-minimax-secret",
+		Enabled:    true,
+	})
+
+	res, err := gw.FetchProfileModels(ctx, "minimax")
+	if err != nil {
+		t.Fatalf("FetchProfileModels: %v", err)
+	}
+	if !res.OK || len(res.Models) != 2 {
+		t.Fatalf("unexpected fetch result: %+v (paths=%v)", res, seenPaths)
+	}
+	if res.Models[0].ID != "MiniMax-M2.5" || res.Models[0].MaxContextSize != 200000 {
+		t.Fatalf("unexpected first model: %+v", res.Models[0])
+	}
+	if res.Models[1].ID != "MiniMax-M2.7" || res.Models[1].MaxContextSize != 204800 {
+		t.Fatalf("unexpected second model: %+v", res.Models[1])
+	}
+	if strings.Contains(res.Message, "sk-minimax-secret") {
+		t.Fatalf("secret leaked in message!")
+	}
+}
+
+func TestTranslatePreservesExplicitModelOverride(t *testing.T) {
+	// 1. Explicit non-claude model on a non-anthropic profile must be preserved (subagent / model switcher).
+	raw := []byte(`{"model":"qwen3-coder-next","max_tokens":128,"messages":[{"role":"user","content":"hi"}]}`)
+	_, _, model, err := translateAnthropicToOpenAIChatReq(raw, "qwen3-coder-plus", "qwen")
+	if err != nil {
+		t.Fatalf("translate: %v", err)
+	}
+	if model != "qwen3-coder-next" {
+		t.Fatalf("expected explicit model qwen3-coder-next to be preserved, got %q", model)
+	}
+
+	// 2. Default Claude CLI alias sent to a Chinese OpenAI-compat profile still maps to defaultModel.
+	rawClaude := []byte(`{"model":"claude-sonnet-4-5","max_tokens":128,"messages":[{"role":"user","content":"hi"}]}`)
+	_, _, mapped, err := translateAnthropicToOpenAIChatReq(rawClaude, "qwen3-coder-plus", "qwen")
+	if err != nil {
+		t.Fatalf("translate claude alias: %v", err)
+	}
+	if mapped != "qwen3-coder-plus" {
+		t.Fatalf("expected claude alias mapped to qwen3-coder-plus, got %q", mapped)
+	}
+}
+
+func TestParseModelsListResponseExtendedContextFields(t *testing.T) {
+	payload := []byte(`{
+		"data": [
+			{"id": "DeepSeek-Flash", "max_model_len": 1000000},
+			{"id": "MiniMax-M4", "limits": {"context": "1M"}},
+			{"id": "MiniMax-M3.1-Flash", "capabilities": {"limits": {"max_context_window_tokens": 256000}}},
+			{"id": "openrouter-custom", "top_provider": {"context_length": "400K"}, "max_input_tokens": 128000}
+		]
+	}`)
+
+	models := ParseModelsListResponse(payload)
+	if len(models) != 4 {
+		t.Fatalf("got %d models, want 4", len(models))
+	}
+	if models[0].ID != "DeepSeek-Flash" || models[0].MaxContextSize != 1000000 {
+		t.Fatalf("DeepSeek-Flash ctx = %+v, want 1000000", models[0])
+	}
+	if models[1].ID != "MiniMax-M4" || models[1].MaxContextSize != 1000000 {
+		t.Fatalf("MiniMax-M4 ctx = %+v, want 1000000", models[1])
+	}
+	if models[2].ID != "MiniMax-M3.1-Flash" || models[2].MaxContextSize != 256000 {
+		t.Fatalf("MiniMax-M3.1-Flash ctx = %+v, want 256000", models[2])
+	}
+	if models[3].ID != "openrouter-custom" || models[3].MaxContextSize != 128000 {
+		// top-level max_input_tokens takes precedence over nested top_provider
+		t.Fatalf("openrouter-custom ctx = %+v, want 128000", models[3])
+	}
+}
+

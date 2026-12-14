@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AuthStatus,
   CoworkEvent,
+  CoworkSession,
   ModelProfile,
   NavisPreloadApi,
 } from "@navis/ipc-contract";
@@ -168,6 +169,20 @@ function createMockNavisApi(opts?: {
         statusCode: 200,
         message: "OK",
       })),
+      fetchModels: vi.fn(async () => ({
+        ok: true,
+        source: "curated-catalog" as const,
+        models: [],
+        probeSteps: [],
+        latencyMs: 18,
+        message: "已同步模型列表",
+      })),
+      getAgentConfig: vi.fn(async () => ({
+        subagentDefault: { followMain: true },
+        enableRoleOverrides: false,
+        roleOverrides: {},
+      })),
+      saveAgentConfig: vi.fn(async (cfg) => cfg),
       getAuthStatus: vi.fn(async () => ({
         claude: {
           installed: claudeAuthenticated,
@@ -315,6 +330,9 @@ afterEach(() => {
     commandPaletteOpen: false,
     settingsOpen: false,
     settingsTab: "models",
+    settingsPrewarmedAt: 0,
+    thinkingEnabled: true,
+    thinkingEffort: "high",
     sessions: [],
     activeSessionId: null,
     activeSession: null,
@@ -494,14 +512,17 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     fireEvent.click(screen.getByTestId("expand-sidebar-btn"));
     expect(screen.getByTestId("app-sidebar")).toBeInTheDocument();
 
-    // 6. Settings Modal: Models -> Appearance (Theme Switch) -> Advanced (quiet VM diagnostics, zero LocalExecConsent)
+    // 6. Settings Modal: shows ONLY configured providers by default; top-right "+ 添加供应商" reveals templates
     fireEvent.click(screen.getByTestId("open-settings-btn"));
     expect(await screen.findByTestId("settings-modal")).toBeInTheDocument();
     expect(screen.getByTestId("enabled-models-section")).toHaveTextContent(
       "Claude Pro / Max 官方订阅",
     );
+    expect(screen.queryByTestId("template-deepseek")).not.toBeInTheDocument();
 
-    // Click DeepSeek template to reveal focused config form
+    // Open "添加供应商" view from top-right button, then click DeepSeek template to reveal focused config form
+    fireEvent.click(screen.getByTestId("add-provider-btn"));
+    expect(screen.getByTestId("add-provider-view")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("template-deepseek"));
     expect(screen.getByTestId("template-config-form")).toBeInTheDocument();
 
@@ -548,5 +569,336 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(screen.getByTestId("enabled-models-section")).toHaveTextContent(
       "尚未启用任何模型",
     );
+  });
+
+  it("supports top-left Cowork/K8s/SSH switcher, borderless suggestions, unified concrete model + effort, and optimistic permission clicks", async () => {
+    const { api } = createMockNavisApi({
+      claudeAuthenticated: true,
+      codexAuthenticated: false,
+    });
+
+    // Make IPC calls resolve asynchronously to prove UI updates optimistically with zero lag
+    let resolvePerm!: () => void;
+    api.cowork.setPermissionMode = vi.fn(
+      () =>
+        new Promise<CoworkSession>((res) => {
+          resolvePerm = () => res(useAppStore.getState().activeSession!);
+        }),
+    );
+
+    window.navis = api;
+    render(<App />);
+
+    // 1. Top-left Cowork / K8s / SSH workspace icon switcher
+    expect(await screen.findByTestId("workspace-mode-switcher")).toBeInTheDocument();
+    expect(screen.getByTestId("nav-mode-cowork")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("nav-mode-k8s"));
+    expect(await screen.findByRole("status")).toHaveTextContent("K8s 多集群管理");
+    fireEvent.click(screen.getByTestId("nav-mode-ssh"));
+    expect(await screen.findByRole("status")).toHaveTextContent("Linux SSH / SFTP");
+
+    // 2. Borderless editorial suggestions list + shuffle
+    const sugBox = screen.getByTestId("cowork-suggestions");
+    expect(sugBox).toHaveTextContent("为你推荐");
+    expect(sugBox).toHaveTextContent("以只读模式审计当前工作区的安全边界与依赖风险");
+    fireEvent.click(screen.getByTestId("shuffle-suggestions-btn"));
+    expect(sugBox).toHaveTextContent("创建一个每日早间系统健康巡检定时任务");
+
+    // 3. Codex Power Slider + Two-View Morph Model Picker + 5-Tier Colors + Stream + Lightning
+    const modelTrigger = screen.getByTestId("model-picker-trigger");
+    expect(modelTrigger).toHaveTextContent("claude-sonnet-4-5");
+    expect(screen.getByTestId("active-effort-badge")).toHaveTextContent("高思考");
+
+    fireEvent.click(modelTrigger);
+    const menu = await screen.findByTestId("model-picker-menu");
+    expect(menu).toHaveAttribute("data-model-picker-view", "simple");
+    const sliderRail = screen.getByTestId("effort-slider-rail");
+    expect(sliderRail).toBeInTheDocument();
+    expect(sliderRail).toHaveAttribute("data-effort", "high");
+    expect(screen.getByTestId("codex-transmission-stream")).toHaveAttribute(
+      "data-tier",
+      "high",
+    );
+    expect(
+      screen.queryByTestId("codex-lightning-canvas"),
+    ).not.toBeInTheDocument();
+
+    // Clicking max stop activates Max/Ultra state + lightning canvas + thumb bolt + radial particle burst
+    fireEvent.click(screen.getByTestId("effort-stop-max"));
+    expect(screen.getByTestId("active-effort-badge")).toHaveTextContent(
+      "极限思考",
+    );
+    expect(sliderRail).toHaveAttribute("data-effort", "max");
+    expect(sliderRail).toHaveAttribute("data-highlighted", "true");
+    expect(screen.getByTestId("codex-transmission-stream")).toHaveAttribute(
+      "data-tier",
+      "max",
+    );
+    expect(screen.getByTestId("codex-lightning-canvas")).toBeInTheDocument();
+    expect(screen.getByTestId("codex-thumb-bolt")).toBeInTheDocument();
+    expect(screen.getByTestId("codex-max-burst")).toBeInTheDocument();
+
+    // Keyboard ArrowLeft steps down from max -> high (unmounts lightning, switches stream tier)
+    fireEvent.keyDown(sliderRail, { key: "ArrowLeft" });
+    expect(screen.getByTestId("active-effort-badge")).toHaveTextContent(
+      "高思考",
+    );
+    expect(sliderRail).toHaveAttribute("data-effort", "high");
+    expect(
+      screen.queryByTestId("codex-lightning-canvas"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("codex-transmission-stream")).toHaveAttribute(
+      "data-tier",
+      "high",
+    );
+
+    // Toggle thinking off -> badge becomes "常规" & stream unmounts; clicking low stop re-enables
+    fireEvent.click(screen.getByTestId("thinking-enabled-toggle"));
+    expect(screen.getByTestId("active-effort-badge")).toHaveTextContent("常规");
+    expect(sliderRail).toHaveAttribute("data-effort", "off");
+    expect(
+      screen.queryByTestId("codex-transmission-stream"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("effort-stop-low"));
+    expect(screen.getByTestId("active-effort-badge")).toHaveTextContent(
+      "低思考",
+    );
+    expect(sliderRail).toHaveAttribute("data-effort", "low");
+    expect(screen.getByTestId("codex-transmission-stream")).toHaveAttribute(
+      "data-tier",
+      "low",
+    );
+
+    // Click header toggle to morph to advanced model list, select model, and morph back
+    fireEvent.click(screen.getByTestId("model-picker-view-toggle"));
+    expect(menu).toHaveAttribute("data-model-picker-view", "advanced");
+
+    const claudeProfile = getDefaultModelProfiles().find(
+      (p) => p.id === "claude-subscription",
+    )!;
+    const altModel =
+      claudeProfile.availableModels.find((m) => m !== "claude-sonnet-4-5") ??
+      claudeProfile.model;
+    fireEvent.click(
+      screen.getByTestId(`model-option-claude-subscription-${altModel}`),
+    );
+    expect(screen.getByTestId("model-picker-trigger")).toHaveTextContent(altModel);
+    expect(menu).toHaveAttribute("data-model-picker-view", "simple");
+
+    // 4. Optimistic permission mode click updates immediately before IPC resolves
+    fireEvent.click(screen.getByTestId("permission-mode-trigger"));
+    fireEvent.click(screen.getByTestId("permission-option-auto-edit"));
+    expect(screen.getByTestId("permission-mode-trigger")).toHaveTextContent(
+      "自动编辑",
+    );
+    expect(api.cowork.setPermissionMode).toHaveBeenCalledWith({
+      sessionId: "cw-demo-1",
+      mode: "auto-edit",
+    });
+    resolvePerm?.();
+  });
+
+  it("supports dynamic model fetching with K/M context display and Two-Layer Agent Routing settings", async () => {
+    const minimaxProfile: ModelProfile = {
+      ...getDefaultModelProfiles().find((p) => p.id === "minimax")!,
+      hasApiKey: true,
+      isPreset: false,
+      model: "MiniMax-M1",
+      modelSpecs: [
+        {
+          id: "MiniMax-M1",
+          displayName: "MiniMax M1",
+          maxContextSize: 1_000_000,
+          supportedEfforts: ["off", "low", "med", "high"],
+          defaultEffort: "med",
+          capabilities: ["thinking", "tools"],
+          enabled: true,
+        },
+        {
+          id: "MiniMax-M2.5",
+          displayName: "MiniMax M2.5",
+          maxContextSize: 200_000,
+          supportedEfforts: ["off", "low", "med", "high"],
+          defaultEffort: "med",
+          capabilities: ["thinking", "tools", "coding"],
+          enabled: true,
+        },
+      ],
+    };
+
+    const { api } = createMockNavisApi({
+      claudeAuthenticated: true,
+      profiles: [
+        ...getDefaultModelProfiles().filter((p) => p.id !== "minimax"),
+        minimaxProfile,
+      ],
+    });
+    (api.models.fetchModels as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      ok: true,
+      source: "remote-api",
+      models: [
+        {
+          id: "MiniMax-M2.7",
+          displayName: "MiniMax M2.7",
+          maxContextSize: 200_000,
+          supportedEfforts: ["off", "low", "med", "high"],
+          defaultEffort: "med",
+          capabilities: ["thinking", "tools", "coding"],
+          enabled: true,
+        },
+      ],
+      probeSteps: [{ url: "https://api.minimaxi.com/v1/models", status: 200, ok: true }],
+      latencyMs: 35,
+      message: "已从接口动态拉取 1 个模型",
+      syncedAt: "2026-12-14T11:30:00.000Z",
+    });
+
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("open-settings-btn")).toBeInTheDocument());
+
+    // Open Settings -> Models & Subscriptions -> Fetch models on MiniMax
+    fireEvent.click(screen.getByTestId("open-settings-btn"));
+    await waitFor(() => expect(screen.getByTestId("fetch-models-minimax")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId("fetch-models-minimax"));
+    await waitFor(() => expect(api.models.fetchModels).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByTestId("model-specs-table")).toBeInTheDocument());
+
+    // Context inputs must show K/M notation (e.g. 1M, 200K), NEVER raw 1000000 / 200000
+    const ctxInputs = screen.getAllByLabelText("上下文窗口大小") as HTMLInputElement[];
+    expect(ctxInputs.some((el) => el.value === "1M")).toBe(true);
+    expect(ctxInputs.some((el) => el.value === "200K")).toBe(true);
+    expect(ctxInputs.some((el) => el.value === "1000000" || el.value === "200000")).toBe(false);
+
+    // Switch to Agent Routing Tab (Layer 1 + Layer 2)
+    fireEvent.click(screen.getByTestId("settings-tab-agents"));
+    await waitFor(() => expect(screen.getByTestId("agent-routing-tab")).toBeInTheDocument());
+
+    const selectEl = screen.getByTestId("subagent-default-model-select") as HTMLSelectElement;
+    fireEvent.change(selectEl, { target: { value: "minimax::MiniMax-M2.5" } });
+    await waitFor(() =>
+      expect(api.models.saveAgentConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          subagentDefault: expect.objectContaining({
+            followMain: false,
+            profileId: "minimax",
+            modelId: "MiniMax-M2.5",
+          }),
+        }),
+      ),
+    );
+
+    // Toggle Layer 2 Role Overrides on
+    const layer2Switch = screen.getByLabelText("启用按角色覆写子 Agent 模型");
+    fireEvent.click(layer2Switch);
+    await waitFor(() => expect(screen.getByTestId("role-overrides-grid")).toBeInTheDocument());
+  });
+
+  it("renders Claude-style inline collapsible tree & parallel group for subagent events", async () => {
+    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    // Trigger conversation start and emit two adjacent subagents (Parallel Group)
+    const composer = screen.getByTestId("cowork-composer");
+    fireEvent.change(composer, { target: { value: "并发分析代码库" } });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+
+    await waitFor(() => expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument());
+
+    act(() => {
+      emit({
+        type: "subagent.started",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T11:40:00.000Z",
+        taskId: "task-explore",
+        title: "扫描网关与契约源码",
+        role: "Explore",
+        model: "MiniMax-M2.5-highspeed",
+        effort: "low",
+      });
+      emit({
+        type: "subagent.progress",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T11:40:01.000Z",
+        taskId: "task-explore",
+        tool: "Grep",
+        arg: "BuildModelsProbeCandidates",
+        message: "定位到 3 处匹配定义",
+        toolCount: 2,
+        tokens: 8400,
+      });
+      emit({
+        type: "subagent.done",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T11:40:03.200Z",
+        taskId: "task-explore",
+        status: "done",
+        summary: "已梳理 `models_fetch.go` 与 `modelCatalog.ts`。",
+        durationMs: 3200,
+        toolCount: 3,
+        tokens: 12400,
+      });
+
+      emit({
+        type: "subagent.started",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T11:40:00.500Z",
+        taskId: "task-review",
+        title: "检查 OAuth 与密钥安全边界",
+        role: "Review",
+        model: "MiniMax-M2.7",
+        effort: "high",
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("parallel-subagent-group")).toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("subagent-card-task-explore")).toHaveTextContent(
+      "Explore",
+    );
+    expect(screen.getByTestId("subagent-card-task-explore")).toHaveTextContent(
+      "12.4K tokens",
+    );
+    expect(screen.getByTestId("subagent-card-task-review")).toHaveTextContent(
+      "Review",
+    );
+  });
+
+  it("recovers gracefully when preload bridge lacks newly added methods (HMR stale preload)", async () => {
+    const { api } = createMockNavisApi({ claudeAuthenticated: true });
+    // Simulate an older Electron preload process missing newly added `models` methods
+    const legacyModels = {
+      listProfiles: api.models.listProfiles,
+      saveProfile: api.models.saveProfile,
+      deleteProfile: api.models.deleteProfile,
+      testProfile: api.models.testProfile,
+      getAuthStatus: api.models.getAuthStatus,
+      triggerOfficialLogin: api.models.triggerOfficialLogin,
+      getUsageSummary: api.models.getUsageSummary,
+    };
+    (window as unknown as { navis: unknown }).navis = {
+      ...api,
+      models: legacyModels,
+    };
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("open-settings-btn")).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByTestId("open-settings-btn"));
+    // Must show actual Models & Subscriptions content (not stuck on skeleton!)
+    await waitFor(() =>
+      expect(screen.getByTestId("enabled-models-section")).toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("fetch-models-claude-subscription")).toBeInTheDocument();
   });
 });

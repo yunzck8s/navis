@@ -6,10 +6,15 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import type {
+  AgentModelConfig,
   ApprovalDecision,
   AuthHeaderMode,
   ExecutionMode,
+  FetchProfileModelsRequest,
+  FetchProfileModelsResult,
   HarnessKind,
+  ModelCapabilitySpec,
+  ModelProbeStep,
   ModelProfile,
   ModelTrack,
   PendingApproval,
@@ -19,7 +24,18 @@ import type {
   UsageLedgerEntry,
   UsageSummary,
 } from "@navis/ipc-contract";
-import { getDefaultModelProfiles } from "./authEnvBuilder.js";
+import {
+  detectCliAuthStatus,
+  getDefaultModelProfiles,
+} from "./authEnvBuilder.js";
+import { discoverCodexSubscriptionModels } from "./codexModelDiscovery.js";
+import {
+  buildModelsUrlCandidates,
+  enrichModelSpec,
+  fetchRemoteModelsDirect,
+  getCuratedModelsForProvider,
+  mergeModelSpecs,
+} from "./modelCatalog.js";
 import { getNativeBridge } from "./nativeBridge.js";
 
 const opsDaemonClientDir = path.dirname(fileURLToPath(import.meta.url));
@@ -38,7 +54,14 @@ interface FallbackStoreData {
   profiles: StoredProfileRecord[];
   usage: Record<string, UsageLedgerEntry>;
   disabledSubscriptionIds?: string[];
+  agentModelConfig?: AgentModelConfig;
 }
+
+const DEFAULT_AGENT_MODEL_CONFIG: AgentModelConfig = {
+  subagentDefault: { followMain: true },
+  enableRoleOverrides: false,
+  roleOverrides: {},
+};
 
 export interface ProxyLease {
   leaseToken: string;
@@ -183,6 +206,32 @@ function parseAvailableModelsMeta(
   return model ? [model] : [];
 }
 
+function parseModelSpecsMeta(
+  metaValue: string | undefined,
+  fallbackSpecs: ModelCapabilitySpec[] | undefined,
+  availableModels: string[],
+): ModelCapabilitySpec[] | undefined {
+  if (metaValue) {
+    try {
+      const parsed = JSON.parse(metaValue) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed
+          .filter((v): v is ModelCapabilitySpec => Boolean(v && typeof v === "object" && "id" in v))
+          .map((v) => enrichModelSpec(String(v.id), v));
+      }
+    } catch {
+      // ignore invalid JSON metadata
+    }
+  }
+  if (fallbackSpecs && fallbackSpecs.length > 0) {
+    return fallbackSpecs;
+  }
+  if (availableModels.length > 0) {
+    return availableModels.map((id) => enrichModelSpec(id));
+  }
+  return undefined;
+}
+
 function mapRiskLevel(raw: unknown): PendingApproval["riskLevel"] {
   const s = String(raw ?? "").toLowerCase();
   if (s === "low" || s === "read_only") return "low";
@@ -275,6 +324,11 @@ export class OpsDaemonClient {
   private localProfiles = new Map<string, StoredProfileRecord>();
   private localUsage = new Map<string, UsageLedgerEntry>();
   private disabledSubscriptionIds = new Set<string>();
+  private agentModelConfig: AgentModelConfig = {
+    ...DEFAULT_AGENT_MODEL_CONFIG,
+    subagentDefault: { ...DEFAULT_AGENT_MODEL_CONFIG.subagentDefault },
+    roleOverrides: {},
+  };
 
   constructor(dataDir: string, callbacks: OpsDaemonCallbacks = {}) {
     this.dataDir = dataDir;
@@ -292,6 +346,29 @@ export class OpsDaemonClient {
 
   isSubscriptionDisabled(id: string): boolean {
     return this.disabledSubscriptionIds.has(id);
+  }
+
+  getAgentModelConfig(): AgentModelConfig {
+    return {
+      subagentDefault: { ...this.agentModelConfig.subagentDefault },
+      enableRoleOverrides: Boolean(this.agentModelConfig.enableRoleOverrides),
+      roleOverrides: { ...this.agentModelConfig.roleOverrides },
+    };
+  }
+
+  saveAgentModelConfig(config: AgentModelConfig): AgentModelConfig {
+    this.agentModelConfig = {
+      subagentDefault: {
+        followMain: config.subagentDefault?.followMain ?? true,
+        profileId: config.subagentDefault?.profileId,
+        modelId: config.subagentDefault?.modelId,
+        effort: config.subagentDefault?.effort,
+      },
+      enableRoleOverrides: Boolean(config.enableRoleOverrides),
+      roleOverrides: { ...(config.roleOverrides ?? {}) },
+    };
+    this.saveLocalStore();
+    return this.getAgentModelConfig();
   }
 
   get isConnected(): boolean {
@@ -513,6 +590,31 @@ export class OpsDaemonClient {
         BUILTIN_GO_PRESET_IDS.has(id))
       : false;
 
+    const nextSpecs =
+      req.modelSpecs && req.modelSpecs.length > 0
+        ? req.modelSpecs.map((s) => enrichModelSpec(s.id, s))
+        : existing?.profile.modelSpecs?.length
+          ? existing.profile.modelSpecs
+          : preset?.modelSpecs;
+
+    const derivedAvailableFromSpecs =
+      nextSpecs && nextSpecs.length > 0
+        ? nextSpecs.filter((s) => s.enabled !== false).map((s) => s.id)
+        : undefined;
+
+    const resolvedAvailableModels =
+      req.availableModels && req.availableModels.length > 0
+        ? req.availableModels
+        : derivedAvailableFromSpecs && derivedAvailableFromSpecs.length > 0
+          ? derivedAvailableFromSpecs
+          : existing?.profile.availableModels?.length
+            ? existing.profile.availableModels
+            : preset?.availableModels?.length
+              ? preset.availableModels
+              : req.model
+                ? [req.model]
+                : [];
+
     const profile: ModelProfile = {
       id,
       name: req.name,
@@ -522,16 +624,14 @@ export class OpsDaemonClient {
       protocol: req.protocol,
       baseUrl: req.baseUrl,
       model: req.model,
-      availableModels:
-        req.availableModels && req.availableModels.length > 0
-          ? req.availableModels
-          : existing?.profile.availableModels?.length
-            ? existing.profile.availableModels
-            : preset?.availableModels?.length
-              ? preset.availableModels
-              : req.model
-                ? [req.model]
-                : [],
+      availableModels: resolvedAvailableModels,
+      modelSpecs:
+        nextSpecs ??
+        (resolvedAvailableModels.length > 0
+          ? resolvedAvailableModels.map((m) => enrichModelSpec(m))
+          : undefined),
+      region: req.region ?? existing?.profile.region ?? preset?.region,
+      syncedAt: req.syncedAt ?? existing?.profile.syncedAt,
       authHeader: req.authHeader,
       hasApiKey,
       isPreset,
@@ -552,6 +652,15 @@ export class OpsDaemonClient {
         availableModels: JSON.stringify(profile.availableModels),
         isPreset: String(profile.isPreset),
       };
+      if (profile.modelSpecs && profile.modelSpecs.length > 0) {
+        metadata.modelSpecs = JSON.stringify(profile.modelSpecs);
+      }
+      if (profile.region) {
+        metadata.region = profile.region;
+      }
+      if (profile.syncedAt) {
+        metadata.syncedAt = profile.syncedAt;
+      }
       if (isSubscription) {
         metadata.disabled = "false";
       }
@@ -782,7 +891,9 @@ export class OpsDaemonClient {
         }
       }
 
-      const probeUrl = url.endsWith("/models") ? url : `${url}/v1/models`;
+      const probeUrl =
+        buildModelsUrlCandidates(url)[0] ??
+        (url.endsWith("/models") ? url : `${url}/v1/models`);
       const response = await fetch(probeUrl, {
         method: "GET",
         headers,
@@ -820,6 +931,239 @@ export class OpsDaemonClient {
         message: localizeRemoteTestMessage(false, undefined, latencyMs, rawMsg),
       };
     }
+  }
+
+  /**
+   * Fetches up-to-date model list + capabilities:
+   * - Track 1 Codex subscription: official `codex app-server --stdio` `model/list`
+   * - Track 1 Claude subscription: local CLI auth check + curated catalog
+   * - Track 2/3 API key & Coding Plan: Go `ops-daemon` multi-candidate probe or direct fallback
+   */
+  async fetchProfileModels(
+    req: FetchProfileModelsRequest,
+  ): Promise<FetchProfileModelsResult> {
+    const start = Date.now();
+    const record = req.id ? this.localProfiles.get(req.id) : undefined;
+    const target = record?.profile;
+    const track = req.track ?? target?.track ?? "api-key";
+    const harness = req.harness ?? target?.harness ?? "claude";
+    const provider = req.provider ?? target?.provider ?? req.id ?? "";
+
+    // Track 1: Official CLI subscriptions
+    if (track === "subscription") {
+      let result: FetchProfileModelsResult;
+      if (harness === "codex" || req.id === "chatgpt-codex-subscription") {
+        result = await discoverCodexSubscriptionModels();
+      } else {
+        const auth = detectCliAuthStatus({
+          opsDaemonConnected: this.connected,
+          opsDaemonAddr: this.addr ?? undefined,
+        });
+        const models = getCuratedModelsForProvider("claude");
+        const syncedAt = new Date().toISOString();
+        result = {
+          ok: true,
+          source: "curated-catalog",
+          models,
+          probeSteps: [
+            {
+              url: "claude CLI status",
+              ok: auth.claude.authenticated,
+              error: auth.claude.authenticated ? undefined : auth.claude.note,
+            },
+          ],
+          latencyMs: Date.now() - start,
+          message: auth.claude.authenticated
+            ? `已核验官方 Claude Code CLI 登录态，同步 ${models.length} 个推荐模型与上下文参数。`
+            : `已同步 ${models.length} 个 Claude 模型参数（请先执行 claude /login 完成授权）。`,
+          syncedAt,
+        };
+      }
+
+      if (result.ok && result.models.length > 0 && req.persist !== false && target) {
+        await this.persistDiscoveredModels(target, result.models, result.syncedAt);
+      }
+      return result;
+    }
+
+    const baseUrl = (req.baseUrl ?? target?.baseUrl ?? "").trim();
+    const protocol = req.protocol ?? target?.protocol ?? "anthropic";
+    const authHeader = req.authHeader ?? target?.authHeader ?? "bearer";
+    const rawKey =
+      req.apiKey?.trim() ||
+      (record?.encryptedApiKey
+        ? this.native.decryptSecret(record.encryptedApiKey)
+        : undefined);
+
+    let result: FetchProfileModelsResult | null = null;
+
+    if (this.connected && this.addr) {
+      try {
+        const useSavedEndpoint =
+          Boolean(req.id) &&
+          !req.baseUrl &&
+          !req.apiKey &&
+          !req.protocol &&
+          !req.authHeader;
+        const remote = useSavedEndpoint
+          ? await this.requestJson<{
+              ok?: boolean;
+              status?: number;
+              latencyMs?: number;
+              models?: Array<{
+                id: string;
+                displayName?: string;
+                maxContextSize?: number;
+              }>;
+              probeSteps?: ModelProbeStep[];
+              message?: string;
+            }>("POST", `/api/profiles/${encodeURIComponent(req.id!)}/fetch-models`)
+          : await this.requestJson<{
+              ok?: boolean;
+              status?: number;
+              latencyMs?: number;
+              models?: Array<{
+                id: string;
+                displayName?: string;
+                maxContextSize?: number;
+              }>;
+              probeSteps?: ModelProbeStep[];
+              message?: string;
+            }>("POST", "/api/models/fetch", {
+              id: req.id,
+              baseUrl,
+              protocol: normalizeProtocolToDaemon(protocol),
+              authHeader,
+              apiKey: rawKey,
+              provider,
+            });
+
+        if (remote && typeof remote.ok === "boolean") {
+          const latencyMs =
+            typeof remote.latencyMs === "number"
+              ? remote.latencyMs
+              : Date.now() - start;
+          const syncedAt = new Date().toISOString();
+          const enriched = (remote.models ?? []).map((m) =>
+            enrichModelSpec(m.id, {
+              displayName: m.displayName,
+              maxContextSize:
+                m.maxContextSize && m.maxContextSize > 0
+                  ? m.maxContextSize
+                  : undefined,
+            }),
+          );
+
+          if (remote.ok && enriched.length > 0) {
+            result = {
+              ok: true,
+              source: "remote-api",
+              models: enriched,
+              probeSteps: remote.probeSteps ?? [],
+              latencyMs,
+              message: `已从接口动态拉取 ${enriched.length} 个模型（HTTP ${remote.status ?? 200}，${latencyMs}ms）。`,
+              syncedAt,
+            };
+          } else if (
+            !remote.ok &&
+            remote.status !== 401 &&
+            remote.status !== 403 &&
+            (remote.status === 404 || remote.status === 405) &&
+            provider
+          ) {
+            const curated = getCuratedModelsForProvider(provider);
+            if (curated.length > 0) {
+              result = {
+                ok: true,
+                source: "curated-catalog",
+                models: curated,
+                probeSteps: remote.probeSteps ?? [],
+                latencyMs,
+                message: `该套餐接口未开放 /models 查询，已合并最新推荐目录（${curated.length} 个模型）。`,
+                syncedAt,
+              };
+            }
+          }
+
+          if (!result) {
+            result = {
+              ok: Boolean(remote.ok),
+              source: remote.ok ? "remote-api" : "error",
+              models: enriched,
+              probeSteps: remote.probeSteps ?? [],
+              latencyMs,
+              message: localizeRemoteTestMessage(
+                Boolean(remote.ok),
+                remote.status,
+                latencyMs,
+                remote.message,
+              ),
+              syncedAt: remote.ok ? syncedAt : undefined,
+            };
+          }
+        }
+      } catch {
+        // Fallback to direct Electron HTTP probe
+      }
+    }
+
+    if (!result) {
+      const direct = await fetchRemoteModelsDirect({
+        baseUrl,
+        protocol,
+        authHeader,
+        apiKey: rawKey,
+        provider: provider || req.id,
+      });
+      result = {
+        ...direct,
+        syncedAt: direct.ok ? new Date().toISOString() : undefined,
+      };
+    }
+
+    if (
+      result.ok &&
+      result.models.length > 0 &&
+      req.persist !== false &&
+      target
+    ) {
+      await this.persistDiscoveredModels(target, result.models, result.syncedAt);
+    }
+
+    return result;
+  }
+
+  private async persistDiscoveredModels(
+    target: ModelProfile,
+    discovered: ModelCapabilitySpec[],
+    syncedAt?: string,
+  ): Promise<ModelProfile> {
+    const mergedSpecs = mergeModelSpecs(target.modelSpecs, discovered);
+    const enabledIds = mergedSpecs
+      .filter((m) => m.enabled !== false)
+      .map((m) => m.id);
+    const nextDefaultModel =
+      target.model && enabledIds.includes(target.model)
+        ? target.model
+        : enabledIds[0] || target.model;
+
+    return await this.saveProfile({
+      id: target.id,
+      name: target.name,
+      track: target.track,
+      provider: target.provider,
+      harness: target.harness,
+      protocol: target.protocol,
+      baseUrl: target.baseUrl,
+      model: nextDefaultModel,
+      availableModels: enabledIds.length > 0 ? enabledIds : target.availableModels,
+      modelSpecs: mergedSpecs,
+      region: target.region,
+      syncedAt: syncedAt ?? new Date().toISOString(),
+      authHeader: target.authHeader,
+      description: target.description,
+      codingPlanTag: target.codingPlanTag,
+    });
   }
 
   /**
@@ -1123,6 +1467,11 @@ export class OpsDaemonClient {
       preset?.availableModels ?? localRec?.availableModels,
       model,
     );
+    const modelSpecs = parseModelSpecsMeta(
+      meta.modelSpecs,
+      localRec?.modelSpecs ?? preset?.modelSpecs,
+      availableModels,
+    );
 
     const isDisabledSub =
       track === "subscription" &&
@@ -1166,6 +1515,9 @@ export class OpsDaemonClient {
       baseUrl: raw.baseUrl ?? fallbackPreset?.baseUrl ?? "",
       model,
       availableModels,
+      modelSpecs,
+      region: meta.region ?? localRec?.region ?? fallbackPreset?.region,
+      syncedAt: meta.syncedAt ?? localRec?.syncedAt,
       authHeader,
       hasApiKey,
       isPreset,
@@ -1346,6 +1698,20 @@ export class OpsDaemonClient {
           this.localUsage.set(k, v);
         }
       }
+      if (parsed.agentModelConfig) {
+        this.agentModelConfig = {
+          subagentDefault: {
+            followMain: parsed.agentModelConfig.subagentDefault?.followMain ?? true,
+            profileId: parsed.agentModelConfig.subagentDefault?.profileId,
+            modelId: parsed.agentModelConfig.subagentDefault?.modelId,
+            effort: parsed.agentModelConfig.subagentDefault?.effort,
+          },
+          enableRoleOverrides: Boolean(
+            parsed.agentModelConfig.enableRoleOverrides,
+          ),
+          roleOverrides: { ...(parsed.agentModelConfig.roleOverrides ?? {}) },
+        };
+      }
     } catch {
       // ignore corrupted local store
     }
@@ -1358,6 +1724,7 @@ export class OpsDaemonClient {
         profiles: Array.from(this.localProfiles.values()),
         usage: Object.fromEntries(this.localUsage.entries()),
         disabledSubscriptionIds: Array.from(this.disabledSubscriptionIds),
+        agentModelConfig: this.agentModelConfig,
       };
       fs.writeFileSync(this.storePath, JSON.stringify(data, null, 2), "utf8");
     } catch {

@@ -58,16 +58,16 @@ export function InspectorDrawer() {
       {inspectorOpen && (
         <aside
           data-testid="inspector-drawer"
-          className="flex h-full w-[360px] shrink-0 flex-col border-l"
+          className="cds-side-panel-in flex h-full w-[360px] shrink-0 flex-col border-l"
           style={{
             backgroundColor: "var(--bg-sidebar)",
-            borderColor: "var(--border-subtle)",
+            borderColor: "var(--border-hairline)",
           }}
         >
           {/* Drawer Header */}
           <div
             className="flex h-11 shrink-0 items-center justify-between border-b px-4"
-            style={{ borderColor: "var(--border-subtle)" }}
+            style={{ borderColor: "var(--border-hairline)" }}
           >
             <span
               className="text-[13px] font-semibold"
@@ -86,26 +86,36 @@ export function InspectorDrawer() {
             </button>
           </div>
 
-          {/* Segmented Tabs: 工作区 / 产出物 */}
+          {/* Segmented Tabs: 工作区 / 产出物 (with sliding thumb) */}
           <div className="shrink-0 px-3.5 pt-3 pb-2">
             <div
-              className="grid grid-cols-2 rounded-xl p-1 text-[12.5px]"
+              className="relative grid grid-cols-2 rounded-xl p-1 text-[12.5px]"
               style={{ backgroundColor: "var(--bg-hover)" }}
             >
+              <div
+                aria-hidden="true"
+                className="cds-seg-thumb absolute top-1 bottom-1 left-1 rounded-lg"
+                style={{
+                  width: "calc(50% - 4px)",
+                  transform:
+                    inspectorTab === "outputs"
+                      ? "translateX(100%)"
+                      : "translateX(0%)",
+                  backgroundColor: "var(--bg-elevated)",
+                  boxShadow: "0 1px 2px rgba(0,0,0,0.08), var(--specular-top)",
+                }}
+              />
               <button
                 type="button"
                 onClick={() => setInspectorTab("workspace")}
                 data-testid="inspector-tab-workspace"
-                className="flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors"
-                style={
-                  inspectorTab === "workspace"
-                    ? {
-                        backgroundColor: "var(--bg-elevated)",
-                        color: "var(--text-primary)",
-                        boxShadow: "0 1px 2px rgba(0,0,0,0.08)",
-                      }
-                    : { color: "var(--text-secondary)" }
-                }
+                className="relative z-[1] flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors"
+                style={{
+                  color:
+                    inspectorTab === "workspace"
+                      ? "var(--text-primary)"
+                      : "var(--text-secondary)",
+                }}
               >
                 <span>工作区</span>
                 {activeMounts.length + uploads.length > 0 && (
@@ -122,16 +132,13 @@ export function InspectorDrawer() {
                 type="button"
                 onClick={() => setInspectorTab("outputs")}
                 data-testid="inspector-tab-outputs"
-                className="flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors"
-                style={
-                  inspectorTab === "outputs"
-                    ? {
-                        backgroundColor: "var(--bg-elevated)",
-                        color: "var(--text-primary)",
-                        boxShadow: "0 1px 2px rgba(0,0,0,0.08)",
-                      }
-                    : { color: "var(--text-secondary)" }
-                }
+                className="relative z-[1] flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors"
+                style={{
+                  color:
+                    inspectorTab === "outputs"
+                      ? "var(--text-primary)"
+                      : "var(--text-secondary)",
+                }}
               >
                 <span>产出物</span>
                 {outputs.length > 0 && (
@@ -571,21 +578,22 @@ export function InspectorDrawer() {
       {/* Large Artifact Preview Modal */}
       {previewArtifact && previewModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-[2px]"
+          className="cds-dialog-backdrop fixed inset-0 z-50 flex items-center justify-center p-6"
           onClick={() => setPreviewModalOpen(false)}
         >
           <div
-            className="flex max-h-[84vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border"
+            role="dialog"
+            aria-modal="true"
+            aria-label={previewArtifact.name}
+            className="cds-dialog-panel flex max-h-[84vh] w-full max-w-3xl flex-col overflow-hidden rounded-[18px]"
             style={{
               backgroundColor: "var(--bg-elevated)",
-              borderColor: "var(--border-default)",
-              boxShadow: "var(--shadow-modal)",
             }}
             onClick={(e) => e.stopPropagation()}
           >
             <div
               className="flex items-center justify-between border-b px-5 py-3.5"
-              style={{ borderColor: "var(--border-subtle)" }}
+              style={{ borderColor: "var(--border-hairline)" }}
             >
               <div className="min-w-0">
                 <h4

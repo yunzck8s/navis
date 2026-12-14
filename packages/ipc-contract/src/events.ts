@@ -66,6 +66,10 @@ export const SubagentStartedEventSchema = z.object({
   taskId: z.string(),
   title: z.string(),
   description: z.string().optional(),
+  role: z.string().optional(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  parentToolCallId: z.string().optional(),
 });
 
 export const SubagentProgressEventSchema = z.object({
@@ -73,6 +77,11 @@ export const SubagentProgressEventSchema = z.object({
   type: z.literal("subagent.progress"),
   taskId: z.string(),
   message: z.string(),
+  tool: z.string().optional(),
+  arg: z.string().optional(),
+  stepStatus: z.enum(["running", "done", "error"]).optional(),
+  toolCount: z.number().int().nonnegative().optional(),
+  tokens: z.number().int().nonnegative().optional(),
 });
 
 export const SubagentDoneEventSchema = z.object({
@@ -81,6 +90,9 @@ export const SubagentDoneEventSchema = z.object({
   taskId: z.string(),
   status: z.enum(["done", "error"]),
   summary: z.string().optional(),
+  durationMs: z.number().nonnegative().optional(),
+  toolCount: z.number().int().nonnegative().optional(),
+  tokens: z.number().int().nonnegative().optional(),
 });
 
 export const OutputUpdatedEventSchema = z.object({
