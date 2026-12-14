@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Check,
   CheckCheck,
@@ -18,6 +18,7 @@ import { formatToolAction } from "../lib/modelConfig";
 
 interface ApprovalCardProps {
   approval: PendingApproval;
+  isPrimary?: boolean;
   onDecide: (
     approvalId: string,
     decision: ApprovalDecision,
@@ -25,18 +26,39 @@ interface ApprovalCardProps {
   ) => void;
 }
 
-export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
+export function ApprovalCard({
+  approval,
+  isPrimary = true,
+  onDecide,
+}: ApprovalCardProps) {
   const [denyReason, setDenyReason] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(Boolean(approval.diffPreview));
   const isRwdUpgrade = approval.kind === "upgrade_rwd";
   const isHigh = approval.riskLevel === "high";
 
-  const riskLabel =
-    approval.riskLevel === "high"
-      ? "高风险"
-      : approval.riskLevel === "medium"
-        ? "中风险"
-        : "低风险";
+  useEffect(() => {
+    if (!isPrimary || isRwdUpgrade) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onDecide(approval.id, "deny", denyReason.trim() || undefined);
+        return;
+      }
+      const tag = (document.activeElement as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        return;
+      }
+      if (e.key === "1" || e.key === "Enter") {
+        e.preventDefault();
+        onDecide(approval.id, "allow");
+      } else if (e.key === "2") {
+        e.preventDefault();
+        onDecide(approval.id, "allow_always");
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [approval.id, denyReason, isPrimary, isRwdUpgrade, onDecide]);
 
   const kindLabel =
     approval.kind === "mcp_mutating"
@@ -51,10 +73,8 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
       className="rounded-2xl border p-4 transition-all"
       style={{
         backgroundColor: "var(--bg-elevated)",
-        borderColor: isHigh
-          ? "rgba(224, 108, 101, 0.42)"
-          : "rgba(229, 169, 59, 0.36)",
-        boxShadow: "var(--shadow-composer)",
+        borderColor: "var(--border-machined)",
+        boxShadow: "var(--specular-top), var(--shadow-popover)",
       }}
     >
       <div className="flex items-start gap-3">
@@ -63,8 +83,8 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
           style={{
             backgroundColor: isHigh
               ? "var(--danger-soft)"
-              : "var(--warning-soft)",
-            color: isHigh ? "var(--danger)" : "var(--warning)",
+              : "var(--claude-soft)",
+            color: isHigh ? "var(--danger)" : "var(--claude)",
           }}
         >
           {isHigh ? (
@@ -82,17 +102,17 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
             >
               {approval.title}
             </h4>
-            <span
-              className="rounded-md px-1.5 py-0.5 text-[10.5px] font-medium"
-              style={{
-                backgroundColor: isHigh
-                  ? "var(--danger-soft)"
-                  : "var(--warning-soft)",
-                color: isHigh ? "var(--danger)" : "var(--warning)",
-              }}
-            >
-              {riskLabel}
-            </span>
+            {isHigh && (
+              <span
+                className="rounded-md px-1.5 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  backgroundColor: "var(--danger-soft)",
+                  color: "var(--danger)",
+                }}
+              >
+                高风险
+              </span>
+            )}
             <span
               className="rounded-md px-1.5 py-0.5 text-[10.5px]"
               style={{
@@ -140,12 +160,39 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
                 className="mt-2 max-h-40 overflow-auto rounded-xl border p-3 font-mono text-[11.5px] leading-relaxed select-text"
                 style={{
                   backgroundColor: "var(--bg-code)",
-                  borderColor: "var(--border-subtle)",
+                  borderColor: "var(--border-hairline)",
                   color: "var(--text-secondary)",
                 }}
               >
-                {approval.diffPreview ??
-                  JSON.stringify(approval.input, null, 2)}
+                {approval.diffPreview
+                  ? approval.diffPreview.split(/\r?\n/).map((line, idx) => {
+                      const isAdd =
+                        line.startsWith("+") && !line.startsWith("+++");
+                      const isDel =
+                        line.startsWith("-") && !line.startsWith("---");
+                      return (
+                        <div
+                          key={idx}
+                          className="rounded-sm px-1"
+                          style={
+                            isAdd
+                              ? {
+                                  backgroundColor: "var(--diff-add-bg)",
+                                  color: "var(--success)",
+                                }
+                              : isDel
+                                ? {
+                                    backgroundColor: "var(--diff-del-bg)",
+                                    color: "var(--danger)",
+                                  }
+                                : undefined
+                          }
+                        >
+                          {line || " "}
+                        </div>
+                      );
+                    })
+                  : JSON.stringify(approval.input, null, 2)}
               </pre>
             )}
           </div>
@@ -160,7 +207,7 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
                 style={{ backgroundColor: "var(--warning)" }}
               >
                 <Check className="size-3.5" />
-                升级为可写可删并允许
+                <span>升级为可写可删并允许</span>
               </button>
             ) : (
               <>
@@ -170,19 +217,35 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
                   className="navis-accent-btn flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium"
                 >
                   <Check className="size-3.5" />
-                  允许本次
+                  <span>允许本次</span>
+                  {isPrimary && (
+                    <kbd className="rounded bg-white/20 px-1 font-mono text-[10px]">
+                      1
+                    </kbd>
+                  )}
                 </button>
                 <button
                   type="button"
                   onClick={() => onDecide(approval.id, "allow_always")}
-                  className="navis-row-hover flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
+                  className="cds-ghost-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
                   style={{
-                    borderColor: "var(--border-default)",
+                    borderColor: "var(--border-machined)",
                     color: "var(--text-primary)",
                   }}
                 >
                   <CheckCheck className="size-3.5" />
-                  本会话允许
+                  <span>本会话允许</span>
+                  {isPrimary && (
+                    <kbd
+                      className="rounded px-1 font-mono text-[10px]"
+                      style={{
+                        backgroundColor: "var(--bg-hover)",
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      2
+                    </kbd>
+                  )}
                 </button>
               </>
             )}
@@ -192,25 +255,36 @@ export function ApprovalCard({ approval, onDecide }: ApprovalCardProps) {
               onClick={() =>
                 onDecide(approval.id, "deny", denyReason.trim() || undefined)
               }
-              className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors hover:bg-red-500/10"
+              className="cds-ghost-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
               style={{
-                borderColor: "var(--border-default)",
-                color: "var(--danger)",
+                borderColor: "var(--border-hairline)",
+                color: "var(--text-secondary)",
               }}
             >
               <ShieldOff className="size-3.5" />
-              拒绝
+              <span>拒绝</span>
+              {isPrimary && !isRwdUpgrade && (
+                <kbd
+                  className="rounded px-1 font-mono text-[10px]"
+                  style={{
+                    backgroundColor: "var(--bg-hover)",
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  Esc
+                </kbd>
+              )}
             </button>
 
             <input
               type="text"
               value={denyReason}
               onChange={(e) => setDenyReason(e.target.value)}
-              placeholder="可选：填写备注或拒绝原因…"
-              className="ml-auto min-w-[160px] flex-1 rounded-lg border px-2.5 py-1.5 text-[12px] outline-none select-text"
+              placeholder="告诉助手改为如何处理（可选，拒绝时一并发送）…"
+              className="ml-auto min-w-[180px] flex-1 rounded-lg border px-2.5 py-1.5 text-[12px] outline-none select-text"
               style={{
                 backgroundColor: "var(--bg-canvas)",
-                borderColor: "var(--border-subtle)",
+                borderColor: "var(--border-hairline)",
                 color: "var(--text-primary)",
               }}
             />
@@ -253,8 +327,8 @@ export function ElicitationCard({ dialog, onAnswer }: ElicitationCardProps) {
       className="rounded-2xl border p-4"
       style={{
         backgroundColor: "var(--bg-elevated)",
-        borderColor: "rgba(91, 141, 239, 0.35)",
-        boxShadow: "var(--shadow-composer)",
+        borderColor: "var(--border-machined)",
+        boxShadow: "var(--specular-top), var(--shadow-popover)",
       }}
     >
       <div className="flex items-start gap-3">

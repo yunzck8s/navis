@@ -343,6 +343,9 @@ func (g *Gateway) dispatchOnce(
 	}
 
 	// Mode 3: Native passthrough (Anthropic -> Anthropic, OpenAI Responses -> Responses, OpenAI Chat -> Chat)
+	if origReq.Method == http.MethodPost && isAnthropicClient && prof.Protocol == store.ProtocolAnthropic && strings.ToLower(prof.Provider) != "anthropic" {
+		bodyBytes = sanitizeAnthropicRequestForCompatibleUpstream(bodyBytes)
+	}
 	targetURL := joinUpstreamPath(baseURL, restPath, origReq.URL.RawQuery)
 	outReq, err := http.NewRequestWithContext(ctx, origReq.Method, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {

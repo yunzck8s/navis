@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, WrapText } from "lucide-react";
 
 interface CodeBlockProps {
   language: string;
@@ -8,6 +8,7 @@ interface CodeBlockProps {
 
 function CodeBlock({ language, code }: CodeBlockProps) {
   const [copied, setCopied] = useState(false);
+  const [wrapped, setWrapped] = useState(false);
 
   const handleCopy = () => {
     void navigator.clipboard?.writeText(code);
@@ -19,38 +20,55 @@ function CodeBlock({ language, code }: CodeBlockProps) {
     <div
       className="my-3 overflow-hidden rounded-xl border text-[12.5px]"
       style={{
-        borderColor: "var(--border-subtle)",
+        borderColor: "var(--border-machined)",
         backgroundColor: "var(--bg-code)",
       }}
     >
       <div
-        className="flex items-center justify-between border-b px-3.5 py-1.5 text-[11px]"
+        className="flex items-center justify-between border-b px-3.5 py-1.5 text-[11.5px]"
         style={{
-          borderColor: "var(--border-subtle)",
-          color: "var(--text-muted)",
+          backgroundColor: "var(--bg-code-header)",
+          borderColor: "var(--border-hairline)",
+          color: "var(--text-secondary)",
         }}
       >
         <span className="font-mono">{language || "纯文本"}</span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="navis-row-hover flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px]"
-          style={{ color: copied ? "var(--success)" : "var(--text-secondary)" }}
-        >
-          {copied ? (
-            <>
-              <Check className="size-3" />
-              <span>已复制</span>
-            </>
-          ) : (
-            <>
-              <Copy className="size-3" />
-              <span>复制</span>
-            </>
-          )}
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            data-testid="code-wrap-toggle"
+            onClick={() => setWrapped((v) => !v)}
+            className="cds-ghost-btn flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px]"
+            data-active={wrapped ? "true" : undefined}
+          >
+            <WrapText className="size-3" />
+            <span>{wrapped ? "不换行" : "换行"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="cds-ghost-btn flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px]"
+            style={{ color: copied ? "var(--success)" : undefined }}
+          >
+            {copied ? (
+              <>
+                <Check className="size-3" />
+                <span>已复制</span>
+              </>
+            ) : (
+              <>
+                <Copy className="size-3" />
+                <span>复制</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
-      <pre className="overflow-x-auto p-3.5 font-mono leading-[1.65] select-text">
+      <pre
+        className={`overflow-x-auto p-3.5 font-mono leading-[1.65] select-text ${
+          wrapped ? "whitespace-pre-wrap break-words" : "whitespace-pre"
+        }`}
+      >
         <code style={{ color: "var(--text-primary)" }}>{code}</code>
       </pre>
     </div>
@@ -59,7 +77,7 @@ function CodeBlock({ language, code }: CodeBlockProps) {
 
 function renderInline(text: string): ReactNode[] {
   const parts: ReactNode[] = [];
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*)/g;
+  const tokenRe = /(`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -76,12 +94,31 @@ function renderInline(text: string): ReactNode[] {
           className="rounded-md px-1.5 py-0.5 font-mono text-[12.5px]"
           style={{
             backgroundColor: "var(--bg-user-bubble)",
+            border: "1px solid var(--border-hairline)",
             color: "var(--text-primary)",
           }}
         >
           {token.slice(1, -1)}
         </code>,
       );
+    } else if (token.startsWith("[")) {
+      const linkMatch = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+      if (linkMatch) {
+        parts.push(
+          <a
+            key={key++}
+            href={linkMatch[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline decoration-current/40 underline-offset-2 transition-opacity hover:opacity-80"
+            style={{ color: "var(--accent)" }}
+          >
+            {linkMatch[1]}
+          </a>,
+        );
+      } else {
+        parts.push(token);
+      }
     } else if (token.startsWith("**")) {
       parts.push(
         <strong
@@ -160,8 +197,8 @@ function renderProseBlock(seg: string, segIndex: number): ReactNode[] {
       nodes.push(
         <div
           key={`tbl-${segIndex}-${i}`}
-          className="my-3 overflow-x-auto rounded-xl border"
-          style={{ borderColor: "var(--border-subtle)" }}
+          className="cds-prose-full my-3 overflow-x-auto rounded-xl border"
+          style={{ borderColor: "var(--border-hairline)" }}
         >
           <table className="w-full border-collapse text-left text-[13px]">
             <thead>
@@ -343,12 +380,18 @@ function renderProseBlock(seg: string, segIndex: number): ReactNode[] {
   return nodes;
 }
 
-export function MarkdownView({ content }: { content: string }) {
+export function MarkdownView({
+  content,
+  streaming = false,
+}: {
+  content: string;
+  streaming?: boolean;
+}) {
   const segments = content.split(/(```[\s\S]*?```)/g);
 
   return (
     <div
-      className="space-y-2.5 text-[14.5px] leading-[1.75] select-text"
+      className="space-y-2.5 text-[15px] leading-[1.7] select-text"
       style={{ color: "var(--text-primary)" }}
     >
       {segments.map((seg, i) => {
@@ -363,11 +406,16 @@ export function MarkdownView({ content }: { content: string }) {
         const blockNodes = renderProseBlock(seg, i);
         if (blockNodes.length === 0) return null;
         return (
-          <div key={i} className="space-y-2">
+          <div key={i} className="cds-assistant-prose space-y-2">
             {blockNodes}
           </div>
         );
       })}
+      {streaming && (
+        <div className="cds-assistant-prose">
+          <span className="cds-stream-caret" aria-hidden="true" />
+        </div>
+      )}
     </div>
   );
 }

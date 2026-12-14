@@ -646,3 +646,142 @@ func TestParseModelsListResponseExtendedContextFields(t *testing.T) {
 	}
 }
 
+func TestTranslateAnthropicServerToolsAndEmptySchemas(t *testing.T) {
+	// 1. Anthropic server-side built-in tool (web_search_20250305 without input_schema)
+	// must be omitted when translating to OpenAI Chat Completions (e.g., MiniMax).
+	serverOnlyReq := []byte(`{
+		"model":"claude-sonnet-4-5",
+		"max_tokens":512,
+		"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],
+		"messages":[{"role":"user","content":"what is kubernetes"}]
+	}`)
+	oaiBytes, _, _, err := translateAnthropicToOpenAIChatReq(serverOnlyReq, "MiniMax-M4", "minimax")
+	if err != nil {
+		t.Fatalf("translateAnthropicToOpenAIChatReq: %v", err)
+	}
+	var oaiOut openAIChatRequest
+	if err := json.Unmarshal(oaiBytes, &oaiOut); err != nil {
+		t.Fatalf("decode oaiOut: %v", err)
+	}
+	if len(oaiOut.Tools) != 0 {
+		t.Fatalf("expected web_search_20250305 to be stripped, got %d tools: %+v", len(oaiOut.Tools), oaiOut.Tools)
+	}
+
+	// 2. Custom tool with missing or empty {} input_schema must be normalized to {"type":"object","properties":{}}.
+	emptySchemaReq := []byte(`{
+		"model":"claude-sonnet-4-5",
+		"max_tokens":512,
+		"tools":[
+			{"type":"web_search_20250305","name":"web_search"},
+			{"name":"navis_workspace_info","description":"inspect workspace","input_schema":{}},
+			{"name":"ops_cluster_health","description":"health check"}
+		],
+		"messages":[{"role":"user","content":"check"}]
+	}`)
+	oaiBytes2, _, _, err := translateAnthropicToOpenAIChatReq(emptySchemaReq, "MiniMax-M4", "minimax")
+	if err != nil {
+		t.Fatalf("translate emptySchemaReq: %v", err)
+	}
+	var oaiOut2 openAIChatRequest
+	if err := json.Unmarshal(oaiBytes2, &oaiOut2); err != nil {
+		t.Fatalf("decode oaiOut2: %v", err)
+	}
+	if len(oaiOut2.Tools) != 2 {
+		t.Fatalf("expected 2 custom tools after stripping web_search_20250305, got %d", len(oaiOut2.Tools))
+	}
+	for _, tl := range oaiOut2.Tools {
+		var schema map[string]any
+		if err := json.Unmarshal(tl.Function.Parameters, &schema); err != nil {
+			t.Fatalf("invalid normalized schema for %s: %v", tl.Function.Name, err)
+		}
+		if schema["type"] != "object" {
+			t.Fatalf("expected type=object for %s, got %v", tl.Function.Name, schema)
+		}
+		if _, hasProps := schema["properties"]; !hasProps {
+			t.Fatalf("expected properties map for %s, got %v", tl.Function.Name, schema)
+		}
+	}
+
+	// 3. Mode 3 Anthropic passthrough: non-anthropic provider strips web_search_20250305 and matching tool_choice.
+	gw, st, _ := newTestGateway(t)
+	ctx := context.Background()
+
+	var seenCompatTools, seenAnthropicTools []map[string]any
+	var seenCompatToolChoice bool
+	fakeUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawTools, _ := body["tools"].([]any)
+		var list []map[string]any
+		for _, item := range rawTools {
+			if m, ok := item.(map[string]any); ok {
+				list = append(list, m)
+			}
+		}
+		if r.Header.Get("Authorization") == "Bearer sk-mm-anth" {
+			seenCompatTools = list
+			_, seenCompatToolChoice = body["tool_choice"]
+		} else {
+			seenAnthropicTools = list
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
+	}))
+	defer fakeUpstream.Close()
+
+	_ = st.UpsertProfile(ctx, store.ModelProfile{
+		ID:         "minimax-anth",
+		Name:       "MiniMax Anth",
+		Track:      store.TrackCodingPlan,
+		Provider:   "minimax",
+		Protocol:   store.ProtocolAnthropic,
+		BaseURL:    fakeUpstream.URL,
+		Model:      "MiniMax-M4",
+		AuthHeader: store.AuthBearer,
+		APIKey:     "sk-mm-anth",
+		Enabled:    true,
+	})
+	_ = st.UpsertProfile(ctx, store.ModelProfile{
+		ID:         "anthropic-api",
+		Name:       "Anthropic Official",
+		Track:      store.TrackAPIKey,
+		Provider:   "anthropic",
+		Protocol:   store.ProtocolAnthropic,
+		BaseURL:    fakeUpstream.URL,
+		Model:      "claude-sonnet-4-5",
+		AuthHeader: store.AuthXAPIKey,
+		APIKey:     "sk-ant-real",
+		Enabled:    true,
+	})
+
+	gwSrv := httptest.NewServer(gw.Handler())
+	defer gwSrv.Close()
+
+	payload := `{"model":"claude-sonnet-4-5","max_tokens":128,"tool_choice":{"type":"tool","name":"web_search"},"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":"hi"}]}`
+
+	leaseCompat, _ := gw.IssueLease(ctx, "minimax-anth", "s1")
+	req1, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/proxy/minimax-anth/v1/messages", strings.NewReader(payload))
+	req1.Header.Set("Authorization", "Bearer "+leaseCompat.Token)
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("compat POST: %v", err)
+	}
+	resp1.Body.Close()
+	if len(seenCompatTools) != 0 || seenCompatToolChoice {
+		t.Fatalf("expected compatible upstream to strip server tool and tool_choice, got tools=%+v tool_choice=%v", seenCompatTools, seenCompatToolChoice)
+	}
+
+	leaseAnth, _ := gw.IssueLease(ctx, "anthropic-api", "s2")
+	req2, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/proxy/anthropic-api/v1/messages", strings.NewReader(payload))
+	req2.Header.Set("Authorization", "Bearer "+leaseAnth.Token)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("anthropic POST: %v", err)
+	}
+	resp2.Body.Close()
+	if len(seenAnthropicTools) != 1 {
+		t.Fatalf("expected real anthropic provider to preserve web_search_20250305, got %+v", seenAnthropicTools)
+	}
+}
+
+

@@ -9,6 +9,8 @@
 ## 已完成
 
 ### 2026-12
+- [x] Navis Cowork × Claude Desktop 19.9903.1 对话页交互改版落地
+  - 计划详情：[2026-12-14-claude-conversation-ui.md](plan/2026-12-14-claude-conversation-ui.md)
 - [x] 模型动态拉取与能力表、主/子 Agent 两层路由配置与 Claude 风格子 Agent 对话树落地
   - 计划详情：[2026-12-14-model-discovery-subagent-ui.md](plan/2026-12-14-model-discovery-subagent-ui.md)
 - [x] 逆向还原 Codex 思考强度切换（ModelPickerPowerSlider + 双视图形变弹层）并落地到 Navis

@@ -334,6 +334,30 @@ function foldTimeline(
             }
           : e,
       );
+    case "approval.requested": {
+      let targetIdx = -1;
+      for (let i = next.length - 1; i >= 0; i--) {
+        const entry = next[i];
+        if (entry.kind === "tool" && entry.status === "running") {
+          if (entry.toolName === event.approval.toolName) {
+            targetIdx = i;
+            break;
+          }
+          if (targetIdx === -1) {
+            targetIdx = i;
+          }
+        }
+      }
+      if (targetIdx === -1) return next;
+      const targetEntry = next[targetIdx];
+      if (targetEntry && targetEntry.kind === "tool") {
+        next[targetIdx] = {
+          ...targetEntry,
+          status: "awaiting_approval",
+        };
+      }
+      return next;
+    }
     case "subagent.started":
       return [
         ...next,
@@ -1046,16 +1070,70 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async decideApproval(approvalId, decision, reason) {
     const api = getNavisApi();
-    await api.approval.decide({ approvalId, decision, reason });
-    set((s) => ({
-      pendingApprovals: s.pendingApprovals.filter((a) => a.id !== approvalId),
-    }));
-    const activeId = get().activeSessionId;
-    if (activeId) {
-      const refreshed = await api.cowork.getSession({ sessionId: activeId });
-      set({ activeSession: refreshed });
+    const target = get().pendingApprovals.find((a) => a.id === approvalId);
+
+    // Optimistic UI update: immediately dismiss the approval card and transition
+    // the matching timeline tool step out of `awaiting_approval` without waiting
+    // for IPC round-trips or overwriting live streaming state with getSession().
+    set((s) => {
+      const nextApprovals = s.pendingApprovals.filter((a) => a.id !== approvalId);
+      let nextActive = s.activeSession;
+      if (nextActive && (!target || nextActive.id === target.sessionId)) {
+        const nextTimeline = [...nextActive.timeline];
+        let matchedIdx = -1;
+        for (let i = nextTimeline.length - 1; i >= 0; i--) {
+          const entry = nextTimeline[i];
+          if (entry.kind === "tool" && entry.status === "awaiting_approval") {
+            if (!target || entry.toolName === target.toolName) {
+              matchedIdx = i;
+              break;
+            }
+            if (matchedIdx === -1) {
+              matchedIdx = i;
+            }
+          }
+        }
+        if (matchedIdx !== -1) {
+          const matched = nextTimeline[matchedIdx];
+          if (matched.kind === "tool") {
+            nextTimeline[matchedIdx] = {
+              ...matched,
+              status: decision === "deny" ? "denied" : "running",
+            };
+          }
+        }
+        const remainingForSession = nextApprovals.filter(
+          (a) => a.sessionId === nextActive!.id,
+        ).length;
+        nextActive = {
+          ...nextActive,
+          timeline: nextTimeline,
+          pendingApprovals: remainingForSession,
+          status:
+            remainingForSession === 0 && nextActive.status === "waiting_approval"
+              ? "running"
+              : nextActive.status,
+        };
+      }
+      return {
+        pendingApprovals: nextApprovals,
+        activeSession: nextActive,
+      };
+    });
+
+    try {
+      await api.approval.decide({ approvalId, decision, reason });
+      void get().refreshSessions();
+    } catch {
+      if (target) {
+        set((s) => ({
+          pendingApprovals: s.pendingApprovals.some((a) => a.id === approvalId)
+            ? s.pendingApprovals
+            : [...s.pendingApprovals, target],
+        }));
+      }
+      get().showToast("提交审批结果失败，请重试");
     }
-    await get().refreshSessions();
   },
 
   async answerDialog(dialogId, answer) {

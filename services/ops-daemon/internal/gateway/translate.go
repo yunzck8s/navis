@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ type anthropicRequest struct {
 	System        json.RawMessage    `json:"system,omitempty"`
 	Messages      []anthropicMessage `json:"messages"`
 	Tools         []anthropicTool    `json:"tools,omitempty"`
+	ToolChoice    json.RawMessage    `json:"tool_choice,omitempty"`
 	MaxTokens     int                `json:"max_tokens,omitempty"`
 	Temperature   *float64           `json:"temperature,omitempty"`
 	TopP          *float64           `json:"top_p,omitempty"`
@@ -46,9 +48,118 @@ type anthropicBlock struct {
 }
 
 type anthropicTool struct {
+	Type        string          `json:"type,omitempty"`
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+}
+
+func isEmptyJSONSchema(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}"))
+}
+
+// isAnthropicServerTool identifies Anthropic server-side built-in tools
+// (such as web_search_20250305, web_fetch_*, code_execution_*) that carry a
+// non-custom type and omit input_schema, which third-party compatible APIs reject.
+func isAnthropicServerTool(t anthropicTool) bool {
+	return t.Type != "" && t.Type != "custom" && isEmptyJSONSchema(t.InputSchema)
+}
+
+func normalizeToolSchema(raw json.RawMessage) json.RawMessage {
+	if isEmptyJSONSchema(raw) {
+		return json.RawMessage(`{"type":"object","properties":{}}`)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return raw
+	}
+	changed := false
+	if tp, ok := m["type"].(string); !ok || strings.TrimSpace(tp) == "" {
+		m["type"] = "object"
+		changed = true
+	}
+	if tp, _ := m["type"].(string); tp == "object" {
+		if _, hasProps := m["properties"]; !hasProps {
+			m["properties"] = map[string]any{}
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return b
+}
+
+func sanitizeAnthropicRequestForCompatibleUpstream(raw []byte) []byte {
+	var reqMap map[string]any
+	if err := json.Unmarshal(raw, &reqMap); err != nil || reqMap == nil {
+		return raw
+	}
+	rawTools, ok := reqMap["tools"].([]any)
+	if !ok || len(rawTools) == 0 {
+		return raw
+	}
+
+	strippedNames := map[string]bool{}
+	filtered := make([]any, 0, len(rawTools))
+	changed := false
+
+	for _, item := range rawTools {
+		toolMap, ok := item.(map[string]any)
+		if !ok {
+			filtered = append(filtered, item)
+			continue
+		}
+		tp, _ := toolMap["type"].(string)
+		name, _ := toolMap["name"].(string)
+		var schemaRaw json.RawMessage
+		if s, hasSchema := toolMap["input_schema"]; hasSchema && s != nil {
+			schemaRaw, _ = json.Marshal(s)
+		}
+		if tp != "" && tp != "custom" && isEmptyJSONSchema(schemaRaw) {
+			if name != "" {
+				strippedNames[name] = true
+			}
+			changed = true
+			continue
+		}
+		normalized := normalizeToolSchema(schemaRaw)
+		if !bytes.Equal(bytes.TrimSpace(schemaRaw), bytes.TrimSpace(normalized)) {
+			var normObj any
+			if json.Unmarshal(normalized, &normObj) == nil {
+				toolMap["input_schema"] = normObj
+				changed = true
+			}
+		}
+		filtered = append(filtered, toolMap)
+	}
+
+	if !changed {
+		return raw
+	}
+	if len(filtered) == 0 {
+		delete(reqMap, "tools")
+		delete(reqMap, "tool_choice")
+	} else {
+		reqMap["tools"] = filtered
+		if tc, ok := reqMap["tool_choice"].(map[string]any); ok {
+			tcType, _ := tc["type"].(string)
+			tcName, _ := tc["name"].(string)
+			if tcType == "tool" && strippedNames[tcName] {
+				delete(reqMap, "tool_choice")
+			}
+		}
+	}
+	b, err := json.Marshal(reqMap)
+	if err != nil {
+		return raw
+	}
+	return b
 }
 
 type openAIChatRequest struct {
@@ -215,12 +326,15 @@ func translateAnthropicToOpenAIChatReq(raw []byte, defaultModel, provider string
 		out.StreamOptions = map[string]any{"include_usage": true}
 	}
 	for _, t := range in.Tools {
+		if isAnthropicServerTool(t) {
+			continue
+		}
 		out.Tools = append(out.Tools, openAITool{
 			Type: "function",
 			Function: openAIToolDefSpec{
 				Name:        t.Name,
 				Description: t.Description,
-				Parameters:  t.InputSchema,
+				Parameters:  normalizeToolSchema(t.InputSchema),
 			},
 		})
 	}
@@ -541,7 +655,7 @@ func translateOpenAIChatToAnthropicReq(raw []byte, defaultModel, provider string
 			tools = append(tools, anthropicTool{
 				Name:        t.Function.Name,
 				Description: t.Function.Description,
-				InputSchema: t.Function.Parameters,
+				InputSchema: normalizeToolSchema(t.Function.Parameters),
 			})
 		}
 		req["tools"] = tools

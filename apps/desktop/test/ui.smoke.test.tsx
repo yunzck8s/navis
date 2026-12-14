@@ -901,4 +901,279 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     );
     expect(screen.getByTestId("fetch-models-claude-subscription")).toBeInTheDocument();
   });
+
+  it("hides session_init metadata row (MCP status, harness, model) in cowork timeline", async () => {
+    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    const composer = screen.getByTestId("cowork-composer");
+    fireEvent.change(composer, { target: { value: "你是谁" } });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+
+    await waitFor(() => expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument());
+
+    act(() => {
+      emit({
+        type: "session.init",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:07:00.000Z",
+        harness: "claude",
+        model: "MiniMax-M4",
+        mcpStatus: "connected",
+      });
+    });
+
+    const timeline = screen.getByTestId("cowork-timeline");
+    expect(screen.queryByTestId("session-init-row")).not.toBeInTheDocument();
+    expect(timeline).not.toHaveTextContent("MCP 已连接");
+    expect(timeline).not.toHaveTextContent("Claude");
+    expect(timeline).not.toHaveTextContent("MiniMax-M4");
+  });
+
+  it("optimistically dismisses approval card and flips timeline tool status awaiting_approval -> running", async () => {
+    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    let resolveDecide!: (v: { ok: boolean }) => void;
+    api.approval.decide = vi.fn(
+      () =>
+        new Promise<{ ok: boolean }>((res) => {
+          resolveDecide = res;
+        }),
+    );
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    const composer = screen.getByTestId("cowork-composer");
+    fireEvent.change(composer, { target: { value: "查一下什么是kubernetes" } });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+
+    await waitFor(() => expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument());
+
+    act(() => {
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:13:00.000Z",
+        toolId: "tl-ws-1",
+        toolName: "WebSearch",
+        input: { query: "kubernetes" },
+      });
+      emit({
+        type: "approval.requested",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:13:01.000Z",
+        approval: {
+          id: "apr-ws-1",
+          sessionId: "cw-demo-1",
+          requestId: "req-ws-1",
+          kind: "can_use_tool",
+          toolName: "WebSearch",
+          title: "确认检索网页",
+          summary: "检索 Kubernetes 官方文档",
+          input: { query: "kubernetes" },
+          riskLevel: "low",
+          createdAt: "2026-12-14T13:13:01.000Z",
+        },
+      });
+    });
+
+    const timeline = screen.getByTestId("cowork-timeline");
+    expect(await screen.findByTestId("approval-card-apr-ws-1")).toBeInTheDocument();
+    expect(timeline).toHaveTextContent("等待审批");
+
+    fireEvent.click(screen.getByText("允许本次"));
+
+    // Optimistic update: card disappears and tool status becomes 执行中 before IPC resolves
+    expect(screen.queryByTestId("approval-card-apr-ws-1")).not.toBeInTheDocument();
+    expect(timeline).toHaveTextContent("执行中");
+    expect(timeline).not.toHaveTextContent("等待审批");
+
+    await act(async () => {
+      resolveDecide({ ok: true });
+    });
+    expect(api.approval.decide).toHaveBeenCalledWith({
+      approvalId: "apr-ws-1",
+      decision: "allow",
+      reason: undefined,
+    });
+  });
+
+  it("renders TurnStatusGroup auto-collapse, ApprovalCard keyboard shortcuts, MessageActions visibility, and CodeBlock wrap toggle", async () => {
+    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    const composer = screen.getByTestId("cowork-composer");
+    fireEvent.change(composer, { target: { value: "解释 Kubernetes" } });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    await waitFor(() => expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument());
+
+    // 1. TurnStatusGroup: active while thinking/running -> auto-collapses when done -> click toggles open
+    act(() => {
+      emit({
+        type: "thinking.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:30:00.000Z",
+        delta: "先确认官方文档要点",
+      });
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:30:01.000Z",
+        toolId: "tl-wf-1",
+        toolName: "WebFetch",
+        input: { url: "https://kubernetes.io" },
+      });
+    });
+
+    const toggle = await screen.findByTestId("turn-status-toggle");
+    expect(toggle).toHaveAttribute("data-expanded", "true");
+    expect(toggle).toHaveTextContent("正在读取网页");
+
+    // 2. ApprovalCard keyboard shortcuts: `1` allows, `Escape` denies
+    act(() => {
+      emit({
+        type: "approval.requested",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:30:02.000Z",
+        approval: {
+          id: "apr-kb-1",
+          sessionId: "cw-demo-1",
+          requestId: "req-kb-1",
+          kind: "can_use_tool",
+          toolName: "WebFetch",
+          title: "确认读取网页",
+          summary: "读取 kubernetes.io",
+          input: { url: "https://kubernetes.io" },
+          riskLevel: "low",
+          createdAt: "2026-12-14T13:30:02.000Z",
+        },
+      });
+    });
+    expect(await screen.findByTestId("approval-card-apr-kb-1")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "1" });
+    await waitFor(() =>
+      expect(api.approval.decide).toHaveBeenCalledWith({
+        approvalId: "apr-kb-1",
+        decision: "allow",
+        reason: undefined,
+      }),
+    );
+
+    act(() => {
+      emit({
+        type: "approval.requested",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:30:03.000Z",
+        approval: {
+          id: "apr-kb-2",
+          sessionId: "cw-demo-1",
+          requestId: "req-kb-2",
+          kind: "can_use_tool",
+          toolName: "Bash",
+          title: "确认执行命令",
+          summary: "kubectl get pods",
+          input: { command: "kubectl get pods" },
+          riskLevel: "medium",
+          createdAt: "2026-12-14T13:30:03.000Z",
+        },
+      });
+    });
+    expect(await screen.findByTestId("approval-card-apr-kb-2")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(api.approval.decide).toHaveBeenCalledWith({
+        approvalId: "apr-kb-2",
+        decision: "deny",
+        reason: undefined,
+      }),
+    );
+
+    // Complete tool and stream an assistant message with a code block
+    act(() => {
+      emit({
+        type: "tool.result",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:30:04.000Z",
+        toolId: "tl-wf-1",
+        output: "ok",
+        isError: false,
+      });
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:30:05.000Z",
+        delta: "示例配置：\n```yaml\nkind: Pod\n```",
+      });
+      emit({
+        type: "turn.done",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:30:06.000Z",
+        durationMs: 2400,
+        isError: false,
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("turn-status-toggle")).toHaveAttribute(
+        "data-expanded",
+        "false",
+      ),
+    );
+    expect(screen.getByTestId("turn-status-toggle")).toHaveTextContent(
+      "已思考 · 执行了 1 个步骤",
+    );
+    fireEvent.click(screen.getByTestId("turn-status-toggle"));
+    expect(screen.getByTestId("turn-status-toggle")).toHaveAttribute(
+      "data-expanded",
+      "true",
+    );
+
+    // 3. CodeBlock wrap toggle
+    const wrapBtn = await screen.findByTestId("code-wrap-toggle");
+    expect(wrapBtn).toHaveTextContent("换行");
+    fireEvent.click(wrapBtn);
+    expect(wrapBtn).toHaveTextContent("不换行");
+
+    // 4. MessageActions visibility: first assistant message stays visible, then becomes deferred when a 2nd turn arrives
+    const firstActions = screen.getAllByTestId("message-actions");
+    expect(firstActions[0]).toHaveAttribute("data-always-visible", "true");
+
+    fireEvent.change(composer, { target: { value: "第二轮问题" } });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    act(() => {
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:30:10.000Z",
+        delta: "第二轮回答",
+      });
+      emit({
+        type: "turn.done",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:30:11.000Z",
+        durationMs: 1100,
+        isError: false,
+      });
+    });
+
+    await waitFor(() => {
+      const actionBars = screen.getAllByTestId("message-actions");
+      expect(actionBars).toHaveLength(2);
+      expect(actionBars[0]).toHaveAttribute("data-always-visible", "false");
+      expect(actionBars[1]).toHaveAttribute("data-always-visible", "true");
+    });
+  });
 });
