@@ -280,7 +280,7 @@ navis/
   - 为每个会话签发独立 256-bit 短效 Lease Token（`/proxy/<profileId>/...`），收到请求后仅在宿主机内存中替换真实上游 API Key 转发，会话结束立即吊销。
 - **内置本地 MCP Server（`internal/mcp`）**：
   - 基于 `github.com/modelcontextprotocol/go-sdk` 暴露 Streamable HTTP 端点 `/mcp`（校验 Bearer Token + `X-Navis-Session-Id`）；
-  - Phase 0-AI 注册 Cowork 工作区工具（`navis_workspace_info`、`navis_list_outputs`、`navis_read_context`）及示例运维工具（`ops_cluster_health` ReadOnly、`ops_apply_manifest` Mutating）以端到端验证 HITL 审批闭环；Phase 1-Ops 合入真实 K8s/Helm/SSH/SFTP 全套工具。
+  - 注册 Cowork 工作区工具（`navis_workspace_info`、`navis_list_outputs`、`navis_read_context`）；原 Phase 0 示例 mock 工具（`ops_cluster_health`、`ops_apply_manifest`）已移除，待 Phase 1-Ops 合入基于 `client-go` 的真实 K8s/Helm/SSH/SFTP 全套工具。
 - **HITL 安全护栏、SQLite 审计与 Cron 调度（`internal/policy` / `internal/store` / `internal/scheduler`）**：
   - 工具风险硬分级为 `ReadOnly` / `LowRisk` / `Mutating` / `Destructive`；所有 `Mutating`/`Destructive` 调用在 `ApprovalGate` 阻塞挂起，经 `/ws` 推送 `approval.requested` 事件，等待前端调用 `POST /api/approvals/:id/decide`（`allow`/`deny`）或超时拒绝；
   - 纯 Go `modernc.org/sqlite`（WAL 模式，免 CGo）持久化 `model_profiles`、`sessions`、`messages`、`approvals`、`audit_logs`、`token_usage`、`schedules`；

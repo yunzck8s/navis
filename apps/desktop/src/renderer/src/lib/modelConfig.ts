@@ -331,32 +331,161 @@ export const PERMISSION_MODE_OPTIONS: Array<{
   id: PermissionMode;
   label: string;
   description: string;
+  tone: "default" | "danger";
 }> = [
   {
     id: "ask",
-    label: "询问确认",
-    description: "执行写入或敏感命令前逐项请求人工审批",
+    label: "请求批准",
+    description: "编辑外部文件和使用互联网时始终询问",
+    tone: "default",
   },
   {
-    id: "auto-edit",
-    label: "自动编辑",
-    description: "自动允许修改已授权目录中的文件",
+    id: "auto",
+    label: "帮我批准",
+    description: "仅对检测到的风险操作请求批准",
+    tone: "default",
   },
   {
-    id: "plan",
-    label: "仅规划",
-    description: "只读分析与方案推演，不改动任何文件",
+    id: "bypass",
+    label: "完全访问权限",
+    description: "可不受限制地访问互联网和你电脑上的任何文件",
+    tone: "danger",
   },
 ];
 
 export function getPermissionModeLabel(mode: PermissionMode): string {
-  return PERMISSION_MODE_OPTIONS.find((m) => m.id === mode)?.label ?? "询问确认";
+  return (
+    PERMISSION_MODE_OPTIONS.find((m) => m.id === mode)?.label ?? "帮我批准"
+  );
 }
 
-export function formatToolAction(toolName: string, input: unknown): {
+export type ToolActionCategory =
+  | "bash"
+  | "read"
+  | "write"
+  | "edit"
+  | "glob"
+  | "grep"
+  | "web_search"
+  | "web_fetch"
+  | "task"
+  | "share"
+  | "skill"
+  | "schedule"
+  | "other";
+
+export interface FormattedToolAction {
   label: string;
+  liveLabel: string;
   detail?: string;
-} {
+  fromDescription?: boolean;
+  category: ToolActionCategory;
+  resourceKey?: string;
+}
+
+const GENERIC_BASENAMES = new Set([
+  "index.ts",
+  "index.tsx",
+  "index.js",
+  "index.jsx",
+  "index.mjs",
+  "index.cjs",
+  "mod.rs",
+  "main.go",
+  "main.ts",
+  "main.py",
+  "__init__.py",
+  "page.tsx",
+  "layout.tsx",
+  "route.ts",
+  "skill.md",
+  "package.json",
+  "readme.md",
+]);
+
+function truncateInline(value: string, max: number): string {
+  const collapsed = value.trim().replace(/\s+/g, " ");
+  if (collapsed.length <= max) return collapsed;
+  return `${collapsed.slice(0, max).trimEnd()}…`;
+}
+
+function shortenPathName(filePath: string): string {
+  const parts = filePath.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return filePath;
+  const base = parts[parts.length - 1];
+  if (parts.length >= 2 && GENERIC_BASENAMES.has(base.toLowerCase())) {
+    return `${parts[parts.length - 2]}/${base}`;
+  }
+  return base;
+}
+
+function extractHostname(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.host.replace(/^www\./, "");
+    return host || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Claude Desktop `LLZ`: extracts a clean single-line `description` from tool
+ * input, rejecting empty strings, multi-line strings, and `<cc-memory>` tags.
+ */
+export function extractCleanDescription(input: unknown): string | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const raw = (input as Record<string, unknown>).description;
+  if (typeof raw !== "string") return undefined;
+  if (raw.includes("<cc-memory") || raw.includes("</cc-memory")) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || /[\n\r]/.test(trimmed)) return undefined;
+  const cleaned = trimmed
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || undefined;
+}
+
+/**
+ * Claude Desktop `h1v`: returns true when `description` is just a literal
+ * command prefix of `input.command`, preventing redundant command echoes.
+ */
+export function isCommandPrefixDescription(
+  desc: string,
+  input: unknown,
+): boolean {
+  if (!input || typeof input !== "object") return false;
+  const cmd = (input as Record<string, unknown>).command;
+  if (typeof cmd !== "string") return false;
+  const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
+  const normDesc = norm(desc);
+  const normCmd = norm(cmd);
+  return (
+    normCmd !== "" &&
+    normDesc !== "" &&
+    normCmd.startsWith(normDesc) &&
+    (normCmd.length === normDesc.length ||
+      /[^a-z0-9_]/.test(normCmd.charAt(normDesc.length)))
+  );
+}
+
+/**
+ * Claude Desktop `Z_H`: returns the clean shell `description` to promote into
+ * the TurnStatus header & step label when it adds human meaning over `command`.
+ */
+export function extractShellNoteLabel(input: unknown): string | undefined {
+  const desc = extractCleanDescription(input);
+  if (desc === undefined) return undefined;
+  return isCommandPrefixDescription(desc, input) ? undefined : desc;
+}
+
+export function formatToolAction(
+  toolName: string,
+  input: unknown,
+): FormattedToolAction {
   const clean = toolName.replace(/^mcp__navis__/, "");
   const obj =
     input && typeof input === "object" ? (input as Record<string, unknown>) : null;
@@ -371,51 +500,260 @@ export function formatToolAction(toolName: string, input: unknown): {
   const cmdVal = typeof obj?.command === "string" ? obj.command : undefined;
   const queryVal = typeof obj?.query === "string" ? obj.query : undefined;
 
-  if (toolName.startsWith("mcp__navis__")) {
+  if (toolName.startsWith("mcp__cowork__")) {
+    const coworkTool = toolName.slice("mcp__cowork__".length);
+    switch (coworkTool) {
+      case "present_files": {
+        const files = Array.isArray(obj?.filepaths)
+          ? obj.filepaths
+              .filter((p): p is string => typeof p === "string")
+              .map((p) => p.split(/[\\/]/).pop() || p)
+              .join("、")
+          : undefined;
+        return {
+          label: "交付产出物",
+          liveLabel: "正在交付产出物…",
+          detail: files,
+          category: "share",
+        };
+      }
+      case "request_cowork_directory":
+        return {
+          label: "申请目录权限",
+          liveLabel: "正在申请目录权限…",
+          detail: pathVal,
+          category: "other",
+        };
+      case "allow_cowork_file_delete":
+        return {
+          label: "申请删除权限",
+          liveLabel: "正在申请删除权限…",
+          detail: pathVal,
+          category: "other",
+        };
+      case "list_session_workspace":
+        return {
+          label: "查看工作区状态",
+          liveLabel: "正在查看工作区状态…",
+          category: "other",
+        };
+      default: {
+        const label = `Cowork · ${coworkTool}`;
+        return {
+          label,
+          liveLabel: `正在${label}…`,
+          detail: pathVal,
+          category: "other",
+        };
+      }
+    }
+  }
+
+  if (toolName.startsWith("mcp__scheduled-tasks__")) {
+    const taskTool = toolName.slice("mcp__scheduled-tasks__".length);
+    switch (taskTool) {
+      case "list_scheduled_tasks":
+        return {
+          label: "查看定时任务",
+          liveLabel: "正在查看定时任务…",
+          category: "schedule",
+        };
+      case "create_scheduled_task": {
+        const detail = typeof obj?.name === "string" ? obj.name : undefined;
+        return {
+          label: "创建定时任务",
+          liveLabel: "正在创建定时任务…",
+          detail,
+          category: "schedule",
+        };
+      }
+      case "toggle_scheduled_task": {
+        const detail =
+          typeof obj?.scheduleId === "string" ? obj.scheduleId : undefined;
+        return {
+          label: "切换定时任务",
+          liveLabel: "正在切换定时任务…",
+          detail,
+          category: "schedule",
+        };
+      }
+      default: {
+        const label = `定时任务 · ${taskTool}`;
+        return {
+          label,
+          liveLabel: `正在${label}…`,
+          category: "schedule",
+        };
+      }
+    }
+  }
+
+  if (toolName.startsWith("mcp__skills__")) {
+    const skillTool = toolName.slice("mcp__skills__".length);
+    if (skillTool === "list_skills") {
+      return {
+        label: "查看协作技能",
+        liveLabel: "正在查看协作技能…",
+        category: "skill",
+      };
+    }
+    const label = `技能 · ${skillTool}`;
     return {
-      label: `调用 Navis 工具 · ${clean}`,
-      detail: pathVal ?? cmdVal ?? queryVal,
+      label,
+      liveLabel: `正在${label}…`,
+      category: "skill",
     };
   }
 
+  if (toolName.startsWith("mcp__navis__")) {
+    const desc = extractCleanDescription(obj);
+    const label = `调用 Navis 工具 · ${clean}`;
+    return {
+      label,
+      liveLabel: desc ?? `正在${label}…`,
+      detail: pathVal ?? cmdVal ?? queryVal,
+      ...(desc ? { fromDescription: true } : {}),
+      category: "other",
+    };
+  }
+
+  if (toolName.startsWith("mcp__")) {
+    const rest = toolName.slice("mcp__".length);
+    const sepIdx = rest.indexOf("__");
+    if (sepIdx !== -1) {
+      const server = rest.slice(0, sepIdx);
+      const tool = rest.slice(sepIdx + 2);
+      const desc = extractCleanDescription(obj);
+      const label = `调用 ${server} · ${tool}`;
+      return {
+        label,
+        liveLabel: desc ?? `正在${label}…`,
+        detail: pathVal ?? cmdVal ?? queryVal,
+        ...(desc ? { fromDescription: true } : {}),
+        category: "other",
+      };
+    }
+  }
+
+  const fileName = pathVal ? shortenPathName(pathVal) : undefined;
   switch (clean.toLowerCase()) {
     case "read":
     case "read_file":
-      return { label: "读取文件", detail: pathVal };
+    case "view":
+      return {
+        label: "读取文件",
+        liveLabel: fileName ? `正在读取 ${fileName}…` : "正在读取文件…",
+        detail: pathVal,
+        category: "read",
+        resourceKey: pathVal,
+      };
     case "write":
     case "write_file":
-      return { label: "写入文件", detail: pathVal };
+      return {
+        label: "写入文件",
+        liveLabel: fileName ? `正在创建 ${fileName}…` : "正在写入文件…",
+        detail: pathVal,
+        category: "write",
+        resourceKey: pathVal,
+      };
     case "edit":
     case "edit_file":
     case "multiedit":
-      return { label: "编辑文件", detail: pathVal };
+      return {
+        label: "编辑文件",
+        liveLabel: fileName ? `正在编辑 ${fileName}…` : "正在编辑文件…",
+        detail: pathVal,
+        category: "edit",
+        resourceKey: pathVal,
+      };
     case "bash":
     case "shell":
-    case "run_command":
-      return { label: "执行命令", detail: cmdVal };
+    case "run_command": {
+      const shellDesc = extractShellNoteLabel(obj);
+      if (shellDesc) {
+        return {
+          label: shellDesc,
+          liveLabel: shellDesc,
+          detail: cmdVal,
+          fromDescription: true,
+          category: "bash",
+        };
+      }
+      return {
+        label: "执行命令",
+        liveLabel: "正在执行命令…",
+        detail: cmdVal,
+        category: "bash",
+      };
+    }
     case "glob":
     case "list_dir":
-      return { label: "查找文件", detail: pathVal };
+      return {
+        label: "查找文件",
+        liveLabel: pathVal
+          ? `正在查找 ${truncateInline(pathVal, 40)}…`
+          : "正在查找文件…",
+        detail: pathVal,
+        category: "glob",
+      };
     case "grep":
-    case "search":
-      return { label: "搜索内容", detail: pathVal ?? queryVal };
+    case "search": {
+      const target =
+        queryVal ?? (typeof obj?.pattern === "string" ? obj.pattern : undefined);
+      return {
+        label: "搜索内容",
+        liveLabel: target
+          ? `正在搜索「${truncateInline(target, 36)}」…`
+          : "正在搜索内容…",
+        detail: pathVal ?? queryVal,
+        category: "grep",
+      };
+    }
     case "websearch":
     case "web_search":
-      return { label: "检索网页", detail: queryVal };
+      return {
+        label: "检索网页",
+        liveLabel: "正在检索网页…",
+        detail: queryVal,
+        category: "web_search",
+      };
     case "webfetch":
-    case "web_fetch":
-      return { label: "读取网页", detail: typeof obj?.url === "string" ? obj.url : undefined };
+    case "web_fetch": {
+      const urlVal = typeof obj?.url === "string" ? obj.url : undefined;
+      const host = urlVal ? extractHostname(urlVal) : undefined;
+      return {
+        label: "读取网页",
+        liveLabel: host ? `正在读取网页 · ${host}` : "正在读取网页…",
+        detail: urlVal,
+        category: "web_fetch",
+      };
+    }
     case "task":
-    case "agent":
+    case "agent": {
+      const desc = extractCleanDescription(obj);
+      const promptSnippet =
+        typeof obj?.prompt === "string"
+          ? truncateInline(obj.prompt, 48)
+          : undefined;
       return {
-        label: "委派子任务",
-        detail: typeof obj?.description === "string" ? obj.description : undefined,
+        label: desc ?? "委派子任务",
+        liveLabel: desc ?? "正在委派子任务…",
+        detail: desc ? undefined : promptSnippet,
+        ...(desc ? { fromDescription: true } : {}),
+        category: "task",
       };
-    default:
+    }
+    default: {
+      const desc = extractCleanDescription(obj);
+      const label = `调用工具 · ${clean}`;
       return {
-        label: `调用工具 · ${clean}`,
+        label,
+        liveLabel: desc ?? `正在${label}…`,
         detail: pathVal ?? cmdVal ?? queryVal,
+        ...(desc ? { fromDescription: true } : {}),
+        category: "other",
       };
+    }
   }
 }
 

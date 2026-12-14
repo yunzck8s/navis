@@ -19,6 +19,11 @@ type usageMetrics struct {
 
 // --- Anthropic -> OpenAI Chat Completions Translation ---
 
+type anthropicThinking struct {
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
+}
+
 type anthropicRequest struct {
 	Model         string             `json:"model"`
 	System        json.RawMessage    `json:"system,omitempty"`
@@ -30,6 +35,10 @@ type anthropicRequest struct {
 	TopP          *float64           `json:"top_p,omitempty"`
 	StopSequences []string           `json:"stop_sequences,omitempty"`
 	Stream        bool               `json:"stream,omitempty"`
+	Thinking      *anthropicThinking `json:"thinking,omitempty"`
+	OutputConfig  *struct {
+		Effort string `json:"effort,omitempty"`
+	} `json:"output_config,omitempty"`
 }
 
 type anthropicMessage struct {
@@ -40,6 +49,7 @@ type anthropicMessage struct {
 type anthropicBlock struct {
 	Type      string          `json:"type"`
 	Text      string          `json:"text,omitempty"`
+	Thinking  string          `json:"thinking,omitempty"`
 	ID        string          `json:"id,omitempty"`
 	Name      string          `json:"name,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`
@@ -162,23 +172,33 @@ func sanitizeAnthropicRequestForCompatibleUpstream(raw []byte) []byte {
 	return b
 }
 
+type openAIReasoningDetail struct {
+	Type    string `json:"type,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
 type openAIChatRequest struct {
-	Model         string            `json:"model"`
-	Messages      []openAIMessage   `json:"messages"`
-	Tools         []openAITool      `json:"tools,omitempty"`
-	MaxTokens     int               `json:"max_tokens,omitempty"`
-	Temperature   *float64          `json:"temperature,omitempty"`
-	TopP          *float64          `json:"top_p,omitempty"`
-	Stop          []string          `json:"stop,omitempty"`
-	Stream        bool              `json:"stream,omitempty"`
-	StreamOptions map[string]any    `json:"stream_options,omitempty"`
+	Model           string          `json:"model"`
+	Messages        []openAIMessage `json:"messages"`
+	Tools           []openAITool    `json:"tools,omitempty"`
+	MaxTokens       int             `json:"max_tokens,omitempty"`
+	Temperature     *float64        `json:"temperature,omitempty"`
+	TopP            *float64        `json:"top_p,omitempty"`
+	Stop            []string        `json:"stop,omitempty"`
+	Stream          bool            `json:"stream,omitempty"`
+	StreamOptions   map[string]any  `json:"stream_options,omitempty"`
+	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
 }
 
 type openAIMessage struct {
-	Role       string           `json:"role"`
-	Content    any              `json:"content,omitempty"`
-	ToolCallID string           `json:"tool_call_id,omitempty"`
-	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+	Role             string                  `json:"role"`
+	Content          any                     `json:"content,omitempty"`
+	ReasoningContent string                  `json:"reasoning_content,omitempty"`
+	Reasoning        string                  `json:"reasoning,omitempty"`
+	ReasoningDetails []openAIReasoningDetail `json:"reasoning_details,omitempty"`
+	ToolCallID       string                  `json:"tool_call_id,omitempty"`
+	ToolCalls        []openAIToolCall        `json:"tool_calls,omitempty"`
 }
 
 type openAIToolCall struct {
@@ -322,6 +342,15 @@ func translateAnthropicToOpenAIChatReq(raw []byte, defaultModel, provider string
 		Stop:        in.StopSequences,
 		Stream:      in.Stream,
 	}
+	provLower := strings.ToLower(provider)
+	if (provLower == "openai" || provLower == "openrouter") && in.OutputConfig != nil && in.OutputConfig.Effort != "" {
+		switch strings.ToLower(strings.TrimSpace(in.OutputConfig.Effort)) {
+		case "low", "medium", "high":
+			out.ReasoningEffort = strings.ToLower(strings.TrimSpace(in.OutputConfig.Effort))
+		case "xhigh", "max":
+			out.ReasoningEffort = "high"
+		}
+	}
 	if in.Stream {
 		out.StreamOptions = map[string]any{"include_usage": true}
 	}
@@ -343,6 +372,161 @@ func translateAnthropicToOpenAIChatReq(raw []byte, defaultModel, provider string
 	return b, in.Stream, model, err
 }
 
+func extractOpenAIReasoningText(rc, r string, details []openAIReasoningDetail) string {
+	if rc != "" {
+		return rc
+	}
+	if r != "" {
+		return r
+	}
+	if len(details) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, d := range details {
+		if d.Text != "" {
+			sb.WriteString(d.Text)
+		} else if d.Summary != "" {
+			sb.WriteString(d.Summary)
+		}
+	}
+	return sb.String()
+}
+
+type thinkTagMode uint8
+
+const (
+	thinkModeInit thinkTagMode = iota
+	thinkModeInThink
+	thinkModePassthrough
+)
+
+// thinkTagParser extracts a leading `<think>...</think>` reasoning section from
+// streamed OpenAI-compatible `delta.content` chunks without splitting multi-byte UTF-8 runes.
+type thinkTagParser struct {
+	mode                 thinkTagMode
+	buf                  string
+	stripLeadingNewlines bool
+	onThinking           func(string)
+	onText               func(string)
+}
+
+func newThinkTagParser(onThinking, onText func(string)) *thinkTagParser {
+	return &thinkTagParser{
+		mode:       thinkModeInit,
+		onThinking: onThinking,
+		onText:     onText,
+	}
+}
+
+func (p *thinkTagParser) Disable() {
+	if p.mode == thinkModeInit && p.buf != "" {
+		p.onText(p.buf)
+		p.buf = ""
+	}
+	p.mode = thinkModePassthrough
+	p.stripLeadingNewlines = false
+}
+
+func (p *thinkTagParser) Feed(chunk string) {
+	if chunk == "" {
+		return
+	}
+	switch p.mode {
+	case thinkModePassthrough:
+		p.emitPassthrough(chunk)
+		return
+	case thinkModeInit:
+		p.buf += chunk
+		trimmed := strings.TrimLeft(p.buf, " \t\r\n")
+		if trimmed == "" {
+			return
+		}
+		const openTag = "<think>"
+		if strings.HasPrefix(trimmed, openTag) {
+			p.mode = thinkModeInThink
+			p.buf = trimmed[len(openTag):]
+			p.drainThink()
+			return
+		}
+		if strings.HasPrefix(openTag, trimmed) {
+			return
+		}
+		p.mode = thinkModePassthrough
+		out := p.buf
+		p.buf = ""
+		p.emitPassthrough(out)
+		return
+	case thinkModeInThink:
+		p.buf += chunk
+		p.drainThink()
+	}
+}
+
+func (p *thinkTagParser) drainThink() {
+	const closeTag = "</think>"
+	if idx := strings.Index(p.buf, closeTag); idx >= 0 {
+		if idx > 0 {
+			p.onThinking(p.buf[:idx])
+		}
+		rest := p.buf[idx+len(closeTag):]
+		p.buf = ""
+		p.mode = thinkModePassthrough
+		p.stripLeadingNewlines = true
+		if rest != "" {
+			p.emitPassthrough(rest)
+		}
+		return
+	}
+	hold := 0
+	for n := len(closeTag) - 1; n >= 1; n-- {
+		if len(p.buf) >= n && p.buf[len(p.buf)-n:] == closeTag[:n] {
+			hold = n
+			break
+		}
+	}
+	if len(p.buf) > hold {
+		emit := p.buf[:len(p.buf)-hold]
+		p.buf = p.buf[len(p.buf)-hold:]
+		p.onThinking(emit)
+	}
+}
+
+func (p *thinkTagParser) emitPassthrough(s string) {
+	if p.stripLeadingNewlines {
+		s = strings.TrimLeft(s, "\r\n")
+		if s == "" {
+			return
+		}
+		p.stripLeadingNewlines = false
+	}
+	p.onText(s)
+}
+
+func (p *thinkTagParser) Flush() {
+	if p.buf == "" {
+		return
+	}
+	out := p.buf
+	p.buf = ""
+	if p.mode == thinkModeInThink {
+		p.onThinking(out)
+	} else {
+		p.emitPassthrough(out)
+	}
+}
+
+func splitLeadingThinkTag(content string) (string, string) {
+	var thinking, text strings.Builder
+	p := newThinkTagParser(
+		func(s string) { thinking.WriteString(s) },
+		func(s string) { text.WriteString(s) },
+	)
+	p.Feed(content)
+	p.Flush()
+	return thinking.String(), text.String()
+}
+
 func translateOpenAIChatToAnthropicResp(raw []byte, fallbackModel string) ([]byte, usageMetrics, error) {
 	var in openAIChatResponse
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -357,12 +541,26 @@ func translateOpenAIChatToAnthropicResp(raw []byte, fallbackModel string) ([]byt
 		id = "msg_navis_shim"
 	}
 
-	blocks := make([]map[string]any, 0, 2)
+	blocks := make([]map[string]any, 0, 3)
 	stopReason := "end_turn"
 	if len(in.Choices) > 0 {
 		ch := in.Choices[0]
-		if text, ok := ch.Message.Content.(string); ok && text != "" {
-			blocks = append(blocks, map[string]any{"type": "text", "text": text})
+		reasoning := extractOpenAIReasoningText(
+			ch.Message.ReasoningContent,
+			ch.Message.Reasoning,
+			ch.Message.ReasoningDetails,
+		)
+		textContent, hasText := ch.Message.Content.(string)
+		if reasoning == "" && hasText && textContent != "" {
+			var splitText string
+			reasoning, splitText = splitLeadingThinkTag(textContent)
+			textContent = splitText
+		}
+		if reasoning != "" {
+			blocks = append(blocks, map[string]any{"type": "thinking", "thinking": reasoning})
+		}
+		if hasText && textContent != "" {
+			blocks = append(blocks, map[string]any{"type": "text", "text": textContent})
 		}
 		for _, tc := range ch.Message.ToolCalls {
 			var inp json.RawMessage
@@ -419,6 +617,8 @@ func streamOpenAIChatAsAnthropicSSE(w http.ResponseWriter, body io.Reader, fallb
 
 	usage := usageMetrics{Model: fallbackModel}
 	started := false
+	thinkingBlockOpen := false
+	thinkingBlockIndex := 0
 	textBlockOpen := false
 	textBlockIndex := 0
 	nextBlockIndex := 0
@@ -459,6 +659,66 @@ func streamOpenAIChatAsAnthropicSSE(w http.ResponseWriter, body io.Reader, fallb
 		})
 	}
 
+	closeThinkingBlock := func() {
+		if thinkingBlockOpen {
+			send("content_block_stop", map[string]any{"type": "content_block_stop", "index": thinkingBlockIndex})
+			thinkingBlockOpen = false
+		}
+	}
+
+	closeTextBlock := func() {
+		if textBlockOpen {
+			send("content_block_stop", map[string]any{"type": "content_block_stop", "index": textBlockIndex})
+			textBlockOpen = false
+		}
+	}
+
+	emitThinking := func(s string) {
+		if s == "" {
+			return
+		}
+		closeTextBlock()
+		if !thinkingBlockOpen {
+			thinkingBlockOpen = true
+			thinkingBlockIndex = nextBlockIndex
+			nextBlockIndex++
+			send("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         thinkingBlockIndex,
+				"content_block": map[string]any{"type": "thinking", "thinking": ""},
+			})
+		}
+		send("content_block_delta", map[string]any{
+			"type":  "content_block_delta",
+			"index": thinkingBlockIndex,
+			"delta": map[string]any{"type": "thinking_delta", "thinking": s},
+		})
+	}
+
+	emitText := func(s string) {
+		if s == "" {
+			return
+		}
+		closeThinkingBlock()
+		if !textBlockOpen {
+			textBlockOpen = true
+			textBlockIndex = nextBlockIndex
+			nextBlockIndex++
+			send("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         textBlockIndex,
+				"content_block": map[string]any{"type": "text", "text": ""},
+			})
+		}
+		send("content_block_delta", map[string]any{
+			"type":  "content_block_delta",
+			"index": textBlockIndex,
+			"delta": map[string]any{"type": "text_delta", "text": s},
+		})
+	}
+
+	parser := newThinkTagParser(emitThinking, emitText)
+
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -475,8 +735,11 @@ func streamOpenAIChatAsAnthropicSSE(w http.ResponseWriter, body io.Reader, fallb
 			Model   string `json:"model"`
 			Choices []struct {
 				Delta struct {
-					Content   string           `json:"content"`
-					ToolCalls []openAIToolCall `json:"tool_calls"`
+					Content          string                  `json:"content"`
+					ReasoningContent string                  `json:"reasoning_content"`
+					Reasoning        string                  `json:"reasoning"`
+					ReasoningDetails []openAIReasoningDetail `json:"reasoning_details"`
+					ToolCalls        []openAIToolCall        `json:"tool_calls"`
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
@@ -494,22 +757,12 @@ func streamOpenAIChatAsAnthropicSSE(w http.ResponseWriter, body io.Reader, fallb
 			usage.OutputTokens = chunk.Usage.CompletionTokens
 		}
 		for _, ch := range chunk.Choices {
+			if r := extractOpenAIReasoningText(ch.Delta.ReasoningContent, ch.Delta.Reasoning, ch.Delta.ReasoningDetails); r != "" {
+				parser.Disable()
+				emitThinking(r)
+			}
 			if ch.Delta.Content != "" {
-				if !textBlockOpen {
-					textBlockOpen = true
-					textBlockIndex = nextBlockIndex
-					nextBlockIndex++
-					send("content_block_start", map[string]any{
-						"type":          "content_block_start",
-						"index":         textBlockIndex,
-						"content_block": map[string]any{"type": "text", "text": ""},
-					})
-				}
-				send("content_block_delta", map[string]any{
-					"type":  "content_block_delta",
-					"index": textBlockIndex,
-					"delta": map[string]any{"type": "text_delta", "text": ch.Delta.Content},
-				})
+				parser.Feed(ch.Delta.Content)
 			}
 			for i, tc := range ch.Delta.ToolCalls {
 				idx := i
@@ -518,10 +771,9 @@ func streamOpenAIChatAsAnthropicSSE(w http.ResponseWriter, body io.Reader, fallb
 				}
 				st, exists := toolBlocks[idx]
 				if !exists {
-					if textBlockOpen {
-						send("content_block_stop", map[string]any{"type": "content_block_stop", "index": textBlockIndex})
-						textBlockOpen = false
-					}
+					parser.Flush()
+					closeThinkingBlock()
+					closeTextBlock()
 					st = &openToolState{
 						blockIndex: nextBlockIndex,
 						id:         tc.ID,
@@ -561,9 +813,9 @@ func streamOpenAIChatAsAnthropicSSE(w http.ResponseWriter, body io.Reader, fallb
 	}
 
 	ensureStart("msg_navis_stream", fallbackModel)
-	if textBlockOpen {
-		send("content_block_stop", map[string]any{"type": "content_block_stop", "index": textBlockIndex})
-	}
+	parser.Flush()
+	closeThinkingBlock()
+	closeTextBlock()
 	for _, st := range toolBlocks {
 		send("content_block_stop", map[string]any{"type": "content_block_stop", "index": st.blockIndex})
 	}

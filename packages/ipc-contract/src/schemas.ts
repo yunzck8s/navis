@@ -7,8 +7,15 @@ import { z } from "zod";
 export const MountModeSchema = z.enum(["ro", "rw", "rwd", "off"]);
 export type MountMode = z.infer<typeof MountModeSchema>;
 
-export const PermissionModeSchema = z.enum(["ask", "auto-edit", "plan"]);
+export const PermissionModeSchema = z.enum(["ask", "auto", "bypass"]);
 export type PermissionMode = z.infer<typeof PermissionModeSchema>;
+
+export function normalizePermissionMode(raw: unknown): PermissionMode {
+  if (raw === "ask" || raw === "default" || raw === "plan") return "ask";
+  if (raw === "auto" || raw === "auto-edit" || raw === "acceptEdits") return "auto";
+  if (raw === "bypass" || raw === "bypassPermissions") return "bypass";
+  return "auto";
+}
 
 export const HarnessKindSchema = z.enum(["claude", "codex"]);
 export type HarnessKind = z.infer<typeof HarnessKindSchema>;
@@ -182,6 +189,8 @@ export const TimelineEntrySchema = z.discriminatedUnion("kind", [
     kind: z.literal("thinking"),
     text: z.string(),
     streaming: z.boolean().optional(),
+    startedAt: z.string().optional(),
+    durationMs: z.number().optional(),
     timestamp: z.string(),
   }),
   z.object({
@@ -270,6 +279,8 @@ export type CoworkSessionSummary = z.infer<typeof CoworkSessionSummarySchema>;
 
 export const CoworkSessionSchema = CoworkSessionSummarySchema.extend({
   cliSessionId: z.string().optional(),
+  thinkingEnabled: z.boolean().optional(),
+  thinkingEffort: ThinkingEffortLevelSchema.optional(),
   workspaceDir: z.string(),
   uploads: z.array(UploadedFileSchema),
   mounts: z.array(FolderMountSchema),
@@ -284,6 +295,8 @@ export const CreateSessionRequestSchema = z.object({
   profileId: z.string().optional(),
   model: z.string().optional(),
   permissionMode: PermissionModeSchema.optional(),
+  thinkingEnabled: z.boolean().optional(),
+  thinkingEffort: ThinkingEffortLevelSchema.optional(),
   initialFolderPath: z.string().optional(),
   initialFolderMode: MountModeSchema.optional(),
 });
@@ -298,6 +311,8 @@ export const SendMessageRequestSchema = z.object({
   sessionId: z.string().min(1),
   text: z.string().min(1),
   attachments: z.array(z.string()).optional(),
+  thinkingEnabled: z.boolean().optional(),
+  thinkingEffort: ThinkingEffortLevelSchema.optional(),
 });
 export type SendMessageRequest = z.infer<typeof SendMessageRequestSchema>;
 
@@ -315,6 +330,15 @@ export const SetPermissionModeRequestSchema = z.object({
 });
 export type SetPermissionModeRequest = z.infer<
   typeof SetPermissionModeRequestSchema
+>;
+
+export const SetThinkingConfigRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  thinkingEnabled: z.boolean(),
+  thinkingEffort: ThinkingEffortLevelSchema,
+});
+export type SetThinkingConfigRequest = z.infer<
+  typeof SetThinkingConfigRequestSchema
 >;
 
 export const AddFolderMountRequestSchema = z.object({
@@ -717,6 +741,12 @@ export type ToggleSkillRequest = z.infer<typeof ToggleSkillRequestSchema>;
 /*  navis.mcp                                                                 */
 /* -------------------------------------------------------------------------- */
 
+export const McpToolInfoSchema = z.object({
+  name: z.string(),
+  description: z.string().optional(),
+});
+export type McpToolInfo = z.infer<typeof McpToolInfoSchema>;
+
 export const McpServerConfigSchema = z.object({
   id: z.string(),
   name: z.string().min(1),
@@ -729,6 +759,7 @@ export const McpServerConfigSchema = z.object({
   builtIn: z.boolean().default(false),
   status: z.enum(["connected", "stopped", "error", "starting"]),
   toolCount: z.number().int().nonnegative().default(0),
+  tools: z.array(McpToolInfoSchema).default([]),
   lastError: z.string().optional(),
 });
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
@@ -756,6 +787,13 @@ export const ToggleMcpServerRequestSchema = z.object({
 });
 export type ToggleMcpServerRequest = z.infer<
   typeof ToggleMcpServerRequestSchema
+>;
+
+export const ReloadMcpServerRequestSchema = z.object({
+  serverId: z.string().min(1),
+});
+export type ReloadMcpServerRequest = z.infer<
+  typeof ReloadMcpServerRequestSchema
 >;
 
 /* -------------------------------------------------------------------------- */

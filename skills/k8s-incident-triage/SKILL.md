@@ -1,6 +1,6 @@
 ---
 name: k8s-incident-triage
-description: Structured Kubernetes incident troubleshooting SOP for CrashLoopBackOff, OOMKilled, Pending, and Network/DNS failures via Navis MCP tools with read-only evidence first and approval-gated remediation.
+description: Structured Kubernetes incident troubleshooting SOP for CrashLoopBackOff, OOMKilled, Pending, and Network/DNS failures using real Kubernetes clusters (local kubeconfig / kubectl or user-configured K8s MCP tools) with read-only evidence first and approval-gated remediation.
 tier: bundled
 category: kubernetes
 version: "1.0.0"
@@ -8,12 +8,12 @@ version: "1.0.0"
 
 # Kubernetes Incident Triage SOP
 
-Follow this structured, evidence-first workflow whenever diagnosing Kubernetes pod, workload, node, or networking incidents through Navis MCP tools.
+Follow this structured, evidence-first workflow whenever diagnosing Kubernetes pod, workload, node, or networking incidents against real Kubernetes clusters (via local kubeconfig / `kubectl` or user-configured Kubernetes MCP tools). Never rely on or fabricate mock cluster data.
 
 ## Core Safety & Triage Rules
 
-1. **Read-Only Evidence First**: Start with read-only Navis MCP inspection tools (e.g., `ops_cluster_health`, pod/event/log listing tools, `mock_list_pods` in dev environments) before proposing any change.
-2. **Never Auto-Mutate**: Any mutating operation (e.g., `ops_apply_manifest`, rollout restart, scaling replicas, deleting pods, cordoning nodes) MUST wait for Navis's HITL approval gate. Always present:
+1. **Read-Only Evidence First**: Start with real read-only inspection (e.g., `kubectl config get-contexts`, `kubectl get nodes/pods`, `kubectl describe`, `kubectl get events`, `kubectl logs`, or user-configured read-only Kubernetes MCP tools) before proposing any change. When operating in an isolated workspace and local kubeconfig access is needed, request read-only (`ro`) access to `~/.kube` or confirm the target context first.
+2. **Never Auto-Mutate**: Any mutating operation (e.g., `kubectl apply`, `kubectl rollout restart`, scaling replicas, deleting pods, cordoning nodes) MUST wait for Navis's HITL approval gate. Always present:
    - Exact target (`cluster` / `namespace` / `kind` / `name`)
    - Root cause supported by observed events/logs
    - Blast radius & rollback command

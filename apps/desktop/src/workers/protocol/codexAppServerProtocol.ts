@@ -4,7 +4,31 @@ import type {
   CoworkEvent,
   PendingApproval,
   PermissionMode,
+  ThinkingEffortLevel,
 } from "@navis/ipc-contract";
+
+export function mapEffortToCodex(
+  thinkingEnabled?: boolean,
+  effort?: ThinkingEffortLevel,
+): string | undefined {
+  if (thinkingEnabled === false || effort === "off") {
+    return "none";
+  }
+  switch (effort) {
+    case "min":
+      return "minimal";
+    case "low":
+      return "low";
+    case "med":
+      return "medium";
+    case "high":
+      return "high";
+    case "max":
+      return "xhigh";
+    default:
+      return undefined;
+  }
+}
 
 export interface CodexProtocolCallbacks {
   writeLine: (jsonLine: string) => void;
@@ -82,16 +106,16 @@ export class CodexAppServerProtocol {
     this.notify("initialized");
 
     const approvalPolicy =
-      opts.permissionMode === "auto-edit"
-        ? "on-failure"
-        : opts.permissionMode === "plan"
-          ? "never"
+      opts.permissionMode === "bypass"
+        ? "never"
+        : opts.permissionMode === "auto"
+          ? "on-request"
           : "untrusted";
 
     const threadRes = (await this.call("thread/start", {
       ephemeral: false,
       approvalPolicy,
-      sandbox: opts.permissionMode === "plan" ? "read-only" : "workspace-write",
+      sandbox: opts.permissionMode === "bypass" ? "danger-full-access" : "workspace-write",
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
     })) as {
@@ -136,7 +160,7 @@ export class CodexAppServerProtocol {
     return threadId;
   }
 
-  async sendTurn(text: string): Promise<void> {
+  async sendTurn(text: string, opts?: { effort?: string }): Promise<void> {
     if (!this.threadId) {
       throw new Error("Codex thread has not been initialized");
     }
@@ -145,6 +169,7 @@ export class CodexAppServerProtocol {
     await this.call("turn/start", {
       threadId: this.threadId,
       input: [{ type: "text", text }],
+      ...(opts?.effort ? { effort: opts.effort } : {}),
     });
   }
 

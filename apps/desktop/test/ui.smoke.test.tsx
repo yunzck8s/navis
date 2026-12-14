@@ -18,6 +18,7 @@ import type {
 } from "@navis/ipc-contract";
 import { getDefaultModelProfiles } from "../src/main/authEnvBuilder";
 import { App } from "../src/renderer/src/App";
+import { turnExpansionStore } from "../src/renderer/src/components/TurnStatus";
 import { getConfiguredProfiles } from "../src/renderer/src/lib/modelConfig";
 import { useAppStore } from "../src/renderer/src/store/useAppStore";
 
@@ -128,6 +129,11 @@ function createMockNavisApi(opts?: {
       interruptSession: vi.fn(async () => ({ ok: true })),
       setModel: vi.fn(async () => mockSession),
       setPermissionMode: vi.fn(async () => mockSession),
+      setThinkingConfig: vi.fn(async (req) => ({
+        ...mockSession,
+        thinkingEnabled: req.thinkingEnabled,
+        thinkingEffort: req.thinkingEffort,
+      })),
       addFolderMount: vi.fn(async () => mockSession.mounts[0]),
       updateFolderMountMode: vi.fn(async () => mockSession.mounts[0]),
       uploadFiles: vi.fn(async () => []),
@@ -273,24 +279,26 @@ function createMockNavisApi(opts?: {
       })),
     },
     mcp: {
-      listServers: vi.fn(async () => [
-        {
-          id: "navis-builtin",
-          name: "Navis Built-in MCP",
-          transport: "http" as const,
-          url: "http://127.0.0.1:8080/mcp",
-          envKeys: [],
-          enabled: true,
-          builtIn: true,
-          status: "connected" as const,
-          toolCount: 5,
-        },
-      ]),
-      addServer: vi.fn(async () => {
-        throw new Error("not called");
-      }),
+      listServers: vi.fn(async () => []),
+      addServer: vi.fn(async (req) => ({
+        id: "mcp-ext-1",
+        name: req.name,
+        transport: req.transport,
+        command: req.command,
+        args: req.args,
+        url: req.url,
+        envKeys: Object.keys(req.env ?? {}),
+        enabled: true,
+        builtIn: false,
+        status: "connected" as const,
+        toolCount: 1,
+        tools: [{ name: "ping", description: "Ping remote endpoint" }],
+      })),
       removeServer: vi.fn(async () => ({ ok: true })),
       toggleServer: vi.fn(async () => {
+        throw new Error("not called");
+      }),
+      reloadServer: vi.fn(async () => {
         throw new Error("not called");
       }),
     },
@@ -344,6 +352,7 @@ afterEach(() => {
     previewModalOpen: false,
     toastMessage: null,
   });
+  turnExpansionStore.reset();
 });
 
 describe("getConfiguredProfiles pure filter", () => {
@@ -544,11 +553,96 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     fireEvent.click(screen.getByTestId("nav-skills-mcp"));
     expect(await screen.findByText("协作技能包")).toBeInTheDocument();
     expect(screen.getByText("协作工作区规范")).toBeInTheDocument();
+    // Cowork-style UI: built-in SDK MCPs are completely hidden from user MCP list
+    expect(screen.queryByText("Navis 内置 MCP")).not.toBeInTheDocument();
+    expect(screen.queryByText(/127\.0\.0\.1/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("mcp-empty-state")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("nav-schedules"));
     expect(
       await screen.findByRole("heading", { name: "定时任务" }),
     ).toBeInTheDocument();
+  });
+
+  it("manages external MCP servers without built-in noise and auto-opens Outputs on present_files", async () => {
+    const { api, emit } = createMockNavisApi();
+    const addedServers: Array<{
+      id: string;
+      name: string;
+      transport: "stdio" | "http";
+      url?: string;
+      envKeys: string[];
+      enabled: boolean;
+      builtIn: boolean;
+      status: "connected";
+      toolCount: number;
+      tools: Array<{ name: string; description?: string }>;
+    }> = [];
+    api.mcp.listServers = vi.fn(async () => [...addedServers]);
+    api.mcp.addServer = vi.fn(async (req) => {
+      const created = {
+        id: "mcp-gh-1",
+        name: req.name,
+        transport: req.transport,
+        url: req.url,
+        envKeys: Object.keys(req.env ?? {}),
+        enabled: true,
+        builtIn: false,
+        status: "connected" as const,
+        toolCount: 1,
+        tools: [{ name: "search_issues", description: "Search issues" }],
+      };
+      addedServers.push(created);
+      return created;
+    });
+
+    window.navis = api;
+    render(<App />);
+
+    fireEvent.click(await screen.findByTestId("nav-skills-mcp"));
+    expect(await screen.findByTestId("mcp-empty-state")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("add-external-mcp-btn"));
+    fireEvent.change(screen.getByPlaceholderText("服务名称（如 github）"), {
+      target: { value: "github" },
+    });
+    fireEvent.change(screen.getByDisplayValue("本地子进程（stdio）"), {
+      target: { value: "http" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("https://mcp.example.com/mcp"), {
+      target: { value: "https://mcp.github.example/mcp" },
+    });
+    fireEvent.click(screen.getByText("确认添加"));
+
+    expect(await screen.findByTestId("mcp-server-card-github")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("已连接 · 1 个工具"));
+    expect(await screen.findByText("search_issues")).toBeInTheDocument();
+
+    // Return to Cowork and simulate present_files output.updated -> opens Outputs tab automatically
+    fireEvent.click(screen.getByTestId("nav-mode-cowork"));
+    act(() => {
+      emit({
+        type: "output.updated",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T14:00:00.000Z",
+        presentedPaths: ["summary.md"],
+        outputs: [
+          {
+            relativePath: "summary.md",
+            name: "summary.md",
+            sizeBytes: 128,
+            mimeType: "text/markdown",
+            modifiedAt: "2026-12-14T14:00:00.000Z",
+            previewUrl: "navis-file://cw-demo-1/outputs/summary.md",
+            isPreviewableText: true,
+            isPreviewableImage: false,
+          },
+        ],
+      });
+    });
+
+    expect(await screen.findByTestId("inspector-drawer")).toBeInTheDocument();
+    expect(screen.getByText("summary.md")).toBeInTheDocument();
   });
 
   it("shows '配置模型 →' CTA when zero models are configured and opens Settings modal on click", async () => {
@@ -686,15 +780,58 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(screen.getByTestId("model-picker-trigger")).toHaveTextContent(altModel);
     expect(menu).toHaveAttribute("data-model-picker-view", "simple");
 
-    // 4. Optimistic permission mode click updates immediately before IPC resolves
+    // 4. Optimistic permission mode click updates immediately before IPC resolves (3 Claude modes)
     fireEvent.click(screen.getByTestId("permission-mode-trigger"));
-    fireEvent.click(screen.getByTestId("permission-option-auto-edit"));
+    const permMenu = screen.getByTestId("permission-mode-menu");
+    expect(screen.getByTestId("permission-option-ask")).toHaveAttribute(
+      "data-selected",
+      "true",
+    );
+    expect(permMenu).toHaveTextContent("请求批准");
+    expect(permMenu).toHaveTextContent("编辑外部文件和使用互联网时始终询问");
+    expect(permMenu).toHaveTextContent("帮我批准");
+    expect(permMenu).toHaveTextContent("仅对检测到的风险操作请求批准");
+    expect(permMenu).toHaveTextContent("完全访问权限");
+    expect(permMenu).toHaveTextContent("可不受限制地访问互联网和你电脑上的任何文件");
+
+    // Clicking inside the composer textarea (outside the popover root) dismisses the popover
+    fireEvent.mouseDown(screen.getByTestId("cowork-composer"));
+    expect(
+      screen.queryByTestId("permission-mode-menu"),
+    ).not.toBeInTheDocument();
+
+    // Reopen, verify clicking the trigger again toggles closed without mouseDown+click reopen race, then reopen
+    fireEvent.click(screen.getByTestId("permission-mode-trigger"));
+    expect(screen.getByTestId("permission-mode-menu")).toBeInTheDocument();
+    const trigger = screen.getByTestId("permission-mode-trigger");
+    fireEvent.mouseDown(trigger);
+    fireEvent.click(trigger);
+    expect(
+      screen.queryByTestId("permission-mode-menu"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("permission-mode-trigger"));
+    fireEvent.click(screen.getByTestId("permission-option-auto"));
     expect(screen.getByTestId("permission-mode-trigger")).toHaveTextContent(
-      "自动编辑",
+      "帮我批准",
     );
     expect(api.cowork.setPermissionMode).toHaveBeenCalledWith({
       sessionId: "cw-demo-1",
-      mode: "auto-edit",
+      mode: "auto",
+    });
+
+    fireEvent.click(screen.getByTestId("permission-mode-trigger"));
+    expect(screen.getByTestId("permission-option-auto")).toHaveAttribute(
+      "data-selected",
+      "true",
+    );
+    fireEvent.click(screen.getByTestId("permission-option-bypass"));
+    expect(screen.getByTestId("permission-mode-trigger")).toHaveTextContent(
+      "完全访问权限",
+    );
+    expect(api.cowork.setPermissionMode).toHaveBeenCalledWith({
+      sessionId: "cw-demo-1",
+      mode: "bypass",
     });
     resolvePerm?.();
   });
@@ -858,6 +995,13 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       });
     });
 
+    const group = await screen.findByTestId("turn-status-group");
+    const toggle = screen.getByTestId("turn-status-toggle");
+    expect(group).toHaveAttribute("data-state", "busy");
+    expect(toggle).toHaveAttribute("data-expanded", "false");
+    expect(toggle).toHaveTextContent("正在调度子代理 · Review");
+
+    fireEvent.click(toggle);
     await waitFor(() =>
       expect(screen.getByTestId("parallel-subagent-group")).toBeInTheDocument(),
     );
@@ -991,9 +1135,10 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
 
     fireEvent.click(screen.getByText("允许本次"));
 
-    // Optimistic update: card disappears and tool status becomes 执行中 before IPC resolves
+    // Optimistic update: card disappears and TurnStatus returns to busy without waiting badge
     expect(screen.queryByTestId("approval-card-apr-ws-1")).not.toBeInTheDocument();
-    expect(timeline).toHaveTextContent("执行中");
+    expect(screen.getByTestId("turn-status-group")).toHaveAttribute("data-state", "busy");
+    expect(timeline).toHaveTextContent("正在检索网页");
     expect(timeline).not.toHaveTextContent("等待审批");
 
     await act(async () => {
@@ -1020,7 +1165,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     fireEvent.click(screen.getByTestId("cowork-send-btn"));
     await waitFor(() => expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument());
 
-    // 1. TurnStatusGroup: active while thinking/running -> auto-collapses when done -> click toggles open
+    // 1. TurnStatusGroup: defaults collapsed (user-controlled) while running & done -> click toggles open
     act(() => {
       emit({
         type: "thinking.delta",
@@ -1039,7 +1184,10 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     });
 
     const toggle = await screen.findByTestId("turn-status-toggle");
-    expect(toggle).toHaveAttribute("data-expanded", "true");
+    const group = screen.getByTestId("turn-status-group");
+    expect(toggle).toHaveAttribute("data-expanded", "false");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(group).toHaveAttribute("data-state", "busy");
     expect(toggle).toHaveTextContent("正在读取网页");
 
     // 2. ApprovalCard keyboard shortcuts: `1` allows, `Escape` denies
@@ -1133,7 +1281,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       ),
     );
     expect(screen.getByTestId("turn-status-toggle")).toHaveTextContent(
-      "已思考 · 执行了 1 个步骤",
+      "读取了 1 个网页",
     );
     fireEvent.click(screen.getByTestId("turn-status-toggle"));
     expect(screen.getByTestId("turn-status-toggle")).toHaveAttribute(
@@ -1175,5 +1323,499 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       expect(actionBars[0]).toHaveAttribute("data-always-visible", "false");
       expect(actionBars[1]).toHaveAttribute("data-always-visible", "true");
     });
+  });
+
+  it("keeps pending thinking indicator visible across session.init, renders pure thinking duration, and pushes live thinking config", async () => {
+    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    const composer = screen.getByTestId("cowork-composer");
+    fireEvent.change(composer, { target: { value: "检查 k6 集群状态" } });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+
+    await waitFor(() => expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument());
+    expect(api.cowork.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "cw-demo-1",
+        text: "检查 k6 集群状态",
+        thinkingEnabled: true,
+      }),
+    );
+
+    // session.init arrives before any thinking/text delta -> pending indicator MUST remain visible
+    act(() => {
+      emit({
+        type: "session.init",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T14:50:01.000Z",
+        harness: "claude",
+        model: "claude-sonnet-4-5",
+        cliSessionId: "cli-1",
+        mcpStatus: "connected",
+      });
+    });
+    expect(screen.getByTestId("pending-thinking-indicator")).toHaveTextContent("正在思考…");
+
+    // thinking.delta -> user clicks to inspect merged single thought -> collapses -> text.delta + turn.done shows duration
+    act(() => {
+      emit({
+        type: "thinking.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T14:50:02.000Z",
+        delta: "先确认本地 kubeconfig 里的 k6 上下文。",
+      });
+    });
+    expect(screen.queryByTestId("pending-thinking-indicator")).not.toBeInTheDocument();
+    const thinkingToggle = screen.getByTestId("turn-status-toggle");
+    expect(thinkingToggle).toHaveAttribute("data-expanded", "false");
+    expect(thinkingToggle).toHaveTextContent("正在思考…");
+
+    // Click to open merged single thinking block
+    fireEvent.click(thinkingToggle);
+    expect(thinkingToggle).toHaveAttribute("data-expanded", "true");
+    expect(screen.getByTestId("thinking-block")).toHaveTextContent(
+      "先确认本地 kubeconfig 里的 k6 上下文。",
+    );
+    fireEvent.click(thinkingToggle);
+    expect(thinkingToggle).toHaveAttribute("data-expanded", "false");
+
+    act(() => {
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T14:50:05.000Z",
+        delta: "已完成检查。",
+      });
+      emit({
+        type: "turn.done",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T14:50:06.000Z",
+        durationMs: 5000,
+        isError: false,
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("turn-status-toggle")).toHaveTextContent("已思考 3 秒"),
+    );
+    expect(screen.getByTestId("turn-status-toggle")).toHaveAttribute(
+      "data-expanded",
+      "false",
+    );
+    expect(screen.getByTestId("turn-status-group")).toHaveAttribute(
+      "data-state",
+      "done",
+    );
+
+    // Toggling thinking off in active session pushes setThinkingConfig IPC
+    useAppStore.getState().setThinkingEnabled(false);
+    await waitFor(() =>
+      expect(api.cowork.setThinkingConfig).toHaveBeenCalledWith({
+        sessionId: "cw-demo-1",
+        thinkingEnabled: false,
+        thinkingEffort: useAppStore.getState().thinkingEffort,
+      }),
+    );
+  });
+
+  it("allows editing provider protocol and infers protocol from /anthropic or /v1 baseUrl", async () => {
+    const minimaxProfiles = getDefaultModelProfiles().map((p) =>
+      p.id === "minimax"
+        ? {
+            ...p,
+            protocol: "openai-chat" as const,
+            baseUrl: "https://api.minimax.chat/v1",
+            model: "MiniMax-M4",
+            hasApiKey: true,
+          }
+        : p,
+    );
+    const { api } = createMockNavisApi({
+      claudeAuthenticated: false,
+      codexAuthenticated: false,
+      profiles: minimaxProfiles,
+    });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("open-settings-btn")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByTestId("open-settings-btn"));
+    expect(await screen.findByTestId("settings-modal")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    const protocolSelect = (await screen.findByTestId(
+      "edit-protocol-select-minimax",
+    )) as HTMLSelectElement;
+    expect(protocolSelect.value).toBe("openai-chat");
+
+    const baseUrlInput = screen.getByTestId(
+      "edit-baseurl-input-minimax",
+    ) as HTMLInputElement;
+    fireEvent.change(baseUrlInput, {
+      target: { value: "https://api.minimaxi.com/anthropic" },
+    });
+    expect(protocolSelect.value).toBe("anthropic");
+
+    fireEvent.change(protocolSelect, { target: { value: "openai-responses" } });
+    expect(protocolSelect.value).toBe("openai-responses");
+
+    fireEvent.change(protocolSelect, { target: { value: "anthropic" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存修改" }));
+
+    await waitFor(() =>
+      expect(api.models.saveProfile).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: "minimax",
+          protocol: "anthropic",
+          baseUrl: "https://api.minimaxi.com/anthropic",
+        }),
+      ),
+    );
+  });
+
+  it("never oscillates open/closed or flashes pending indicator during multi-step tool gaps", async () => {
+    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    fireEvent.change(screen.getByTestId("cowork-composer"), {
+      target: { value: "看下ms kubernetes集群的信息" },
+    });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument(),
+    );
+
+    // Thinking #1 -> Tool #1 -> Tool #1 result (gap before Tool #2)
+    act(() => {
+      emit({
+        type: "thinking.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:15:24.000Z",
+        delta: "Check workspace and kubectl context.",
+      });
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:15:25.000Z",
+        toolId: "tl-1",
+        toolName: "mcp__cowork__list_session_workspace",
+        input: {},
+      });
+      emit({
+        type: "tool.result",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:15:25.500Z",
+        toolId: "tl-1",
+        output: "{}",
+        isError: false,
+      });
+    });
+
+    const toggle = screen.getByTestId("turn-status-toggle");
+    const group = screen.getByTestId("turn-status-group");
+    // Gap after tool.result #1: MUST remain collapsed, MUST stay busy, MUST NOT show duplicate pending indicator
+    expect(toggle).toHaveAttribute("data-expanded", "false");
+    expect(group).toHaveAttribute("data-state", "busy");
+    expect(screen.queryByTestId("pending-thinking-indicator")).not.toBeInTheDocument();
+
+    // User clicks to expand mid-turn; subsequent tool.call / tool.result / thinking / text.delta / turn.done MUST preserve open state!
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("data-expanded", "true");
+
+    act(() => {
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:15:25.700Z",
+        toolId: "tl-2",
+        toolName: "Bash",
+        input: { command: "kubectl get nodes" },
+      });
+      emit({
+        type: "tool.result",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:15:26.000Z",
+        toolId: "tl-2",
+        output: "node-1 Ready",
+        isError: false,
+      });
+    });
+
+    expect(toggle).toHaveAttribute("data-expanded", "true");
+    expect(group).toHaveAttribute("data-state", "busy");
+    expect(screen.queryByTestId("pending-thinking-indicator")).not.toBeInTheDocument();
+
+    // Verify nested TurnStatusStep rows remain collapsed with independent DisclosureCarets
+    const stepToggles = group.querySelectorAll('[data-cds="TurnStatusStep"] [data-cds-row-toggle]');
+    expect(stepToggles.length).toBeGreaterThanOrEqual(2);
+    for (const st of Array.from(stepToggles)) {
+      expect(st).toHaveAttribute("aria-expanded", "false");
+      const caret = st.querySelector("svg");
+      expect(caret).not.toHaveAttribute("data-open");
+    }
+
+    // Thinking #2 -> Tool #3 -> Tool #3 result -> final text + turn.done
+    act(() => {
+      emit({
+        type: "thinking.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:15:28.000Z",
+        delta: "Summarize cluster nodes.",
+      });
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:15:29.000Z",
+        toolId: "tl-3",
+        toolName: "Bash",
+        input: { command: "kubectl get pods -A" },
+      });
+      emit({
+        type: "tool.result",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:15:30.000Z",
+        toolId: "tl-3",
+        output: "ok",
+        isError: false,
+      });
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:15:31.000Z",
+        delta: "集群节点状态正常。",
+      });
+      emit({
+        type: "turn.done",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:15:32.000Z",
+        durationMs: 8000,
+        isError: false,
+      });
+    });
+
+    // User-opened group remains open after turn completes, and settles to "done"
+    expect(toggle).toHaveAttribute("data-expanded", "true");
+    expect(group).toHaveAttribute("data-state", "done");
+    expect(toggle).toHaveTextContent("执行了 2 条命令，完成了 1 项操作");
+  });
+
+  it("folds intermediate narration text between tool steps into single TurnStatusGroup (collapseTransientText + turnStatusShellNoteLabels)", async () => {
+    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    fireEvent.change(screen.getByTestId("cowork-composer"), {
+      target: { value: "看下监控组件体系" },
+    });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument(),
+    );
+
+    act(() => {
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:50:00.000Z",
+        toolId: "tl-vmks-1",
+        toolName: "Bash",
+        input: {
+          command: "kubectl -n vmks get deploy",
+          description: "Inspect vmks workloads",
+        },
+      });
+      emit({
+        type: "tool.result",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:50:01.000Z",
+        toolId: "tl-vmks-1",
+        output: "vmks-grafana 1/1",
+        isError: false,
+      });
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:50:02.000Z",
+        delta: "接下来我继续检查 Grafana 配置。",
+      });
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:50:03.000Z",
+        toolId: "tl-vmks-2",
+        toolName: "Bash",
+        input: {
+          command: "kubectl -n vmks get cm",
+          description: "Show Grafana datasources",
+        },
+      });
+      emit({
+        type: "tool.result",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:50:04.000Z",
+        toolId: "tl-vmks-2",
+        output: "datasource=vm",
+        isError: false,
+      });
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:50:05.000Z",
+        delta: "## 最终监控体系报告",
+      });
+      emit({
+        type: "turn.done",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T15:50:06.000Z",
+        durationMs: 6000,
+        isError: false,
+      });
+    });
+
+    const groups = screen.getAllByTestId("turn-status-group");
+    expect(groups).toHaveLength(1);
+    const toggle = screen.getByTestId("turn-status-toggle");
+    expect(toggle).toHaveTextContent("执行了 2 条命令");
+
+    // Only the final answer renders as an AssistantMessage outside TurnStatusGroup
+    const messages = screen
+      .getByTestId("cowork-timeline")
+      .querySelectorAll('[data-cds="AssistantMessage"]');
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toHaveTextContent("最终监控体系报告");
+    expect(messages[0]).not.toHaveTextContent("接下来我继续检查");
+
+    // Expanding reveals Bash descriptions and folded intermediate narration
+    fireEvent.click(toggle);
+    expect(groups[0]).toHaveTextContent("Inspect vmks workloads");
+    expect(groups[0]).toHaveTextContent("接下来我继续检查 Grafana 配置。");
+    expect(groups[0]).toHaveTextContent("Show Grafana datasources");
+  });
+
+  it("keeps substantive intermediate report outside TurnStatusGroup while holding busy during tentative streaming tail", async () => {
+    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    fireEvent.change(screen.getByTestId("cowork-composer"), {
+      target: { value: "排查监控体系" },
+    });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument(),
+    );
+
+    // 1. First tool runs and finishes, then a short tentative continuation prefix streams in
+    act(() => {
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T16:10:00.000Z",
+        toolId: "tl-s1",
+        toolName: "Bash",
+        input: {
+          command: "kubectl -n vmks get deploy",
+          description: "Inspect vmks workloads",
+        },
+      });
+      emit({
+        type: "tool.result",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T16:10:01.000Z",
+        toolId: "tl-s1",
+        output: "vmks-grafana 1/1",
+        isError: false,
+      });
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T16:10:02.000Z",
+        delta: "接下来",
+      });
+    });
+
+    // pendingProseAfter keeps TurnStatusGroup busy (no premature done flicker) and marks AssistantMessage pendingFold
+    const busyGroup = screen.getByTestId("turn-status-group");
+    expect(busyGroup).toHaveAttribute("data-state", "busy");
+    const pendingMsg = screen
+      .getByTestId("cowork-timeline")
+      .querySelector('[data-cds="AssistantMessage"]');
+    expect(pendingMsg).toHaveAttribute("data-pending-fold", "true");
+
+    // 2. Same text expands into a substantive structured phase report, followed by a second tool and final report
+    act(() => {
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T16:10:03.000Z",
+        delta:
+          "\n## 第一阶段排查结果\n- vmks 命名空间共 12 个工作负载正常\n- Grafana 数据源指向 VictoriaMetrics\n\n下面继续核对告警规则配置与保留策略。",
+      });
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T16:10:04.000Z",
+        toolId: "tl-s2",
+        toolName: "Bash",
+        input: {
+          command: "kubectl -n vmks get cm",
+          description: "Show Grafana datasources",
+        },
+      });
+      emit({
+        type: "tool.result",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T16:10:05.000Z",
+        toolId: "tl-s2",
+        output: "datasource=vm",
+        isError: false,
+      });
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T16:10:06.000Z",
+        delta: "## 最终监控体系报告",
+      });
+      emit({
+        type: "turn.done",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T16:10:07.000Z",
+        durationMs: 7000,
+        isError: false,
+      });
+    });
+
+    // Two TurnStatusGroups wrap the substantive intermediate report, so both messages remain visible
+    const groups = screen.getAllByTestId("turn-status-group");
+    expect(groups).toHaveLength(2);
+    expect(groups[0]).toHaveAttribute("data-state", "done");
+    expect(groups[1]).toHaveAttribute("data-state", "done");
+
+    const messages = screen
+      .getByTestId("cowork-timeline")
+      .querySelectorAll('[data-cds="AssistantMessage"]');
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toHaveTextContent("第一阶段排查结果");
+    expect(messages[1]).toHaveTextContent("最终监控体系报告");
   });
 });

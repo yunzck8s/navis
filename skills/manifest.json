@@ -19,7 +19,7 @@
     },
     {
       "name": "k8s-incident-triage",
-      "description": "Structured Kubernetes incident troubleshooting SOP for CrashLoopBackOff, OOMKilled, Pending, and Network/DNS failures via Navis MCP tools with read-only evidence first and approval-gated remediation.",
+      "description": "Structured Kubernetes incident troubleshooting SOP for CrashLoopBackOff, OOMKilled, Pending, and Network/DNS failures using real Kubernetes clusters (local kubeconfig / kubectl or user-configured K8s MCP tools) with read-only evidence first and approval-gated remediation.",
       "tier": "bundled",
       "category": "kubernetes",
       "entry": "k8s-incident-triage/SKILL.md",

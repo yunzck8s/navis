@@ -13,7 +13,6 @@ import {
   BarChart3,
   CalendarClock,
   Check,
-  ChevronRight,
   Copy,
   FileText,
   FlaskConical,
@@ -28,7 +27,8 @@ import {
   Upload,
 } from "lucide-react";
 import type { TimelineEntry } from "@navis/ipc-contract";
-import { formatToolAction, getTimeGreeting } from "../lib/modelConfig";
+import { getTimeGreeting } from "../lib/modelConfig";
+import { classifyTurnNarration } from "../lib/narrationClassifier";
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
@@ -36,10 +36,10 @@ import { ComposerCard } from "./ComposerCard";
 import { MarkdownView } from "./MarkdownView";
 import { NavisLogo } from "./NavisLogo";
 import {
-  ParallelSubagentGroup,
-  SubagentTreeCard,
-  type SubagentTimelineEntry,
-} from "./SubagentTreeCard";
+  PendingTurnStatus,
+  TurnStatusGroup,
+  type WorkEntry,
+} from "./TurnStatus";
 
 const SUGGESTION_SETS = [
   [
@@ -96,424 +96,132 @@ const SUGGESTION_SETS = [
   ],
 ];
 
-type WorkEntry = Extract<
-  TimelineEntry,
-  { kind: "thinking" | "tool" | "subagent" }
->;
 type DoneMeta = Extract<TimelineEntry, { kind: "turn_done" }>;
 
 type RenderBlock =
   | { kind: "user"; entry: Extract<TimelineEntry, { kind: "user" }> }
-  | { kind: "work_group"; id: string; entries: WorkEntry[] }
+  | {
+      kind: "work_group";
+      id: string;
+      entries: WorkEntry[];
+      pendingProseAfter?: boolean;
+    }
   | {
       kind: "assistant_text";
       entry: Extract<TimelineEntry, { kind: "text" }>;
       doneMeta?: DoneMeta;
       retryPrompt?: string;
+      pendingFold?: boolean;
     }
   | { kind: "error"; entry: Extract<TimelineEntry, { kind: "error" }> }
   | { kind: "turn_error"; entry: DoneMeta };
 
-function ClaudeStarburst({ spinning = false }: { spinning?: boolean }) {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
-      strokeLinecap="round"
-      className={cn("size-4 shrink-0", spinning && "cds-starburst-active")}
-      style={{ color: "var(--claude)" }}
-    >
-      <path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5L4.2 16.5" />
-    </svg>
-  );
-}
+function buildRenderBlocks(
+  timeline: TimelineEntry[],
+  isTurnRunning: boolean,
+): RenderBlock[] {
+  type TimelineSlice =
+    | { kind: "user"; entry: Extract<TimelineEntry, { kind: "user" }> }
+    | { kind: "turn"; entries: TimelineEntry[]; endsWithDone: boolean };
 
-function buildRenderBlocks(timeline: TimelineEntry[]): RenderBlock[] {
+  const slices: TimelineSlice[] = [];
+  let curTurn: TimelineEntry[] = [];
+  const flushTurn = (endsWithDone = false) => {
+    if (curTurn.length === 0) return;
+    const ended =
+      endsWithDone ||
+      curTurn.some((e) => e.kind === "turn_done" || e.kind === "error");
+    slices.push({ kind: "turn", entries: curTurn, endsWithDone: ended });
+    curTurn = [];
+  };
+
+  for (const entry of timeline) {
+    if (entry.kind === "user") {
+      flushTurn();
+      slices.push({ kind: "user", entry });
+    } else if (entry.kind === "turn_done") {
+      curTurn.push(entry);
+      flushTurn(true);
+    } else {
+      curTurn.push(entry);
+    }
+  }
+  flushTurn();
+
   const blocks: RenderBlock[] = [];
   let lastUserText: string | undefined;
 
-  for (const entry of timeline) {
-    if (entry.kind === "session_init") {
+  for (let sIdx = 0; sIdx < slices.length; sIdx++) {
+    const slice = slices[sIdx];
+    if (slice.kind === "user") {
+      lastUserText = slice.entry.text;
+      blocks.push({ kind: "user", entry: slice.entry });
       continue;
     }
-    if (entry.kind === "user") {
-      lastUserText = entry.text;
-      blocks.push({ kind: "user", entry });
-      continue;
-    }
-    if (
-      entry.kind === "thinking" ||
-      entry.kind === "tool" ||
-      entry.kind === "subagent"
-    ) {
-      const prev = blocks[blocks.length - 1];
-      if (prev && prev.kind === "work_group") {
-        prev.entries.push(entry);
-      } else {
-        blocks.push({ kind: "work_group", id: entry.id, entries: [entry] });
+
+    const isLastSlice = sIdx === slices.length - 1;
+    const turnIsStreaming = isTurnRunning && isLastSlice && !slice.endsWithDone;
+    const { foldableIds, pendingIds } = classifyTurnNarration(slice.entries, {
+      isStreaming: turnIsStreaming,
+      earlyShown: true,
+    });
+
+    for (const entry of slice.entries) {
+      if (entry.kind === "session_init") {
+        continue;
       }
-      continue;
-    }
-    if (entry.kind === "text") {
-      blocks.push({
-        kind: "assistant_text",
-        entry,
-        retryPrompt: lastUserText,
-      });
-      continue;
-    }
-    if (entry.kind === "turn_done") {
-      const prev = blocks[blocks.length - 1];
-      if (prev && prev.kind === "assistant_text") {
-        prev.doneMeta = entry;
-      } else if (entry.isError) {
-        blocks.push({ kind: "turn_error", entry });
+      if (
+        entry.kind === "thinking" ||
+        entry.kind === "tool" ||
+        entry.kind === "subagent"
+      ) {
+        const prev = blocks[blocks.length - 1];
+        if (prev && prev.kind === "work_group") {
+          prev.entries.push(entry);
+        } else {
+          blocks.push({ kind: "work_group", id: entry.id, entries: [entry] });
+        }
+        continue;
       }
-      continue;
-    }
-    if (entry.kind === "error") {
-      blocks.push({ kind: "error", entry });
+      if (entry.kind === "text") {
+        if (foldableIds.has(entry.id)) {
+          const prev = blocks[blocks.length - 1];
+          if (prev && prev.kind === "work_group") {
+            prev.entries.push(entry);
+          } else {
+            blocks.push({ kind: "work_group", id: entry.id, entries: [entry] });
+          }
+          continue;
+        }
+        const pendingFold = turnIsStreaming && pendingIds.has(entry.id);
+        const prev = blocks[blocks.length - 1];
+        if (pendingFold && prev && prev.kind === "work_group") {
+          prev.pendingProseAfter = true;
+        }
+        blocks.push({
+          kind: "assistant_text",
+          entry,
+          retryPrompt: lastUserText,
+          pendingFold,
+        });
+        continue;
+      }
+      if (entry.kind === "turn_done") {
+        const prev = blocks[blocks.length - 1];
+        if (prev && prev.kind === "assistant_text") {
+          prev.doneMeta = entry;
+        } else if (entry.isError) {
+          blocks.push({ kind: "turn_error", entry });
+        }
+        continue;
+      }
+      if (entry.kind === "error") {
+        blocks.push({ kind: "error", entry });
+      }
     }
   }
 
   return blocks;
-}
-
-function ToolStepRow({
-  entry,
-  hasNext,
-}: {
-  entry: Extract<TimelineEntry, { kind: "tool" }>;
-  hasNext: boolean;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const { label, detail } = formatToolAction(entry.toolName, entry.input);
-
-  const dotColor =
-    entry.status === "running"
-      ? "var(--accent)"
-      : entry.status === "awaiting_approval"
-        ? "var(--warning)"
-        : entry.status === "error" || entry.status === "denied"
-          ? "var(--danger)"
-          : "var(--success)";
-
-  const statusText =
-    entry.status === "running"
-      ? "执行中"
-      : entry.status === "awaiting_approval"
-        ? "等待审批"
-        : entry.status === "denied"
-          ? "已拒绝"
-          : entry.status === "error"
-            ? "失败"
-            : "完成";
-
-  const errorPreview =
-    entry.status === "error" && entry.output
-      ? entry.output.split(/\r?\n/)[0].slice(0, 120)
-      : undefined;
-
-  return (
-    <div className="relative flex gap-2.5">
-      <div className="flex w-3.5 shrink-0 flex-col items-center">
-        <span className="relative mt-[9px] flex size-2.5 shrink-0 items-center justify-center">
-          {entry.status === "running" && (
-            <span
-              className="cds-working-halo absolute inset-0 rounded-full"
-              style={{ backgroundColor: dotColor }}
-            />
-          )}
-          <span
-            className="size-2 rounded-full"
-            style={{ backgroundColor: dotColor }}
-          />
-        </span>
-        {hasNext && (
-          <span
-            className="mt-1 w-[1px] flex-1"
-            style={{ backgroundColor: "var(--border-hairline)" }}
-          />
-        )}
-      </div>
-
-      <div className={cn("min-w-0 flex-1", hasNext ? "pb-2" : "pb-0.5")}>
-        <div
-          className="rounded-xl border px-2.5 py-1.5"
-          style={{
-            borderColor: "var(--border-hairline)",
-            backgroundColor: "var(--bg-elevated)",
-          }}
-        >
-          <button
-            type="button"
-            data-expanded={expanded}
-            onClick={() => setExpanded((v) => !v)}
-            className="flex w-full items-center gap-2 text-left text-[12px]"
-          >
-            <span
-              className={cn(
-                "shrink-0 font-medium",
-                entry.status === "running" && "cds-shimmer-text",
-              )}
-              style={
-                entry.status === "running"
-                  ? undefined
-                  : { color: "var(--text-primary)" }
-              }
-            >
-              {label}
-            </span>
-            {detail && (
-              <span
-                className="min-w-0 flex-1 truncate font-mono text-[11.5px]"
-                style={{ color: "var(--text-muted)" }}
-              >
-                {detail}
-              </span>
-            )}
-            <span
-              className="ml-auto shrink-0 text-[11.5px]"
-              style={{ color: dotColor }}
-            >
-              {statusText}
-            </span>
-            <ChevronRight
-              className="cds-chevron-right size-3.5 shrink-0"
-              style={{ color: "var(--text-muted)" }}
-            />
-          </button>
-
-          {!expanded && errorPreview && (
-            <div
-              className="mt-1.5 truncate rounded-lg px-2 py-1 text-[11.5px]"
-              style={{
-                backgroundColor: "var(--bg-hover)",
-                color: "var(--text-secondary)",
-              }}
-            >
-              {errorPreview}
-            </div>
-          )}
-
-          <div className="cds-accordion" data-expanded={expanded}>
-            <div>
-              <div
-                className="mt-2 space-y-2 rounded-lg p-2.5 font-mono text-[11.5px] select-text"
-                style={{
-                  backgroundColor: "var(--bg-code)",
-                  boxShadow: "inset 0 0 0 1px var(--border-hairline)",
-                }}
-              >
-                <div>
-                  <div
-                    className="mb-1 font-sans text-[10.5px] font-medium"
-                    style={{ color: "var(--text-muted)" }}
-                  >
-                    输入参数
-                  </div>
-                  <pre
-                    className="max-h-44 overflow-auto whitespace-pre-wrap"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    {JSON.stringify(entry.input, null, 2)}
-                  </pre>
-                </div>
-                {entry.output !== undefined && (
-                  <div
-                    className="border-t pt-2"
-                    style={{ borderColor: "var(--border-hairline)" }}
-                  >
-                    <div
-                      className="mb-1 font-sans text-[10.5px] font-medium"
-                      style={{ color: "var(--text-muted)" }}
-                    >
-                      返回结果
-                    </div>
-                    <pre
-                      className="max-h-56 overflow-auto whitespace-pre-wrap"
-                      style={{
-                        color: entry.isError
-                          ? "var(--danger)"
-                          : "var(--text-secondary)",
-                      }}
-                    >
-                      {entry.output}
-                    </pre>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function TurnStatusGroup({ entries }: { entries: WorkEntry[] }) {
-  const awaitingTool = [...entries]
-    .reverse()
-    .find((e): e is Extract<WorkEntry, { kind: "tool" }> => e.kind === "tool" && e.status === "awaiting_approval");
-  const hasRunning = entries.some(
-    (e) =>
-      (e.kind === "thinking" && e.streaming) ||
-      (e.kind === "tool" && e.status === "running") ||
-      (e.kind === "subagent" && e.status === "running"),
-  );
-  const isActive = Boolean(awaitingTool) || hasRunning;
-
-  const [expanded, setExpanded] = useState(isActive);
-  const userToggledRef = useRef(false);
-
-  useEffect(() => {
-    if (!userToggledRef.current) {
-      setExpanded(isActive);
-    }
-  }, [isActive]);
-
-  const thinkingEntries = entries.filter(
-    (e): e is Extract<WorkEntry, { kind: "thinking" }> => e.kind === "thinking",
-  );
-  const toolEntries = entries.filter(
-    (e): e is Extract<WorkEntry, { kind: "tool" }> => e.kind === "tool",
-  );
-  const subagentEntries = entries.filter(
-    (e): e is Extract<WorkEntry, { kind: "subagent" }> => e.kind === "subagent",
-  );
-  const errorToolsCount = toolEntries.filter((t) => t.status === "error").length;
-
-  let captionText = "已完成工作步骤";
-  if (awaitingTool) {
-    captionText = `等待审批 · ${formatToolAction(awaitingTool.toolName, awaitingTool.input).label}`;
-  } else if (hasRunning) {
-    const runningSub = [...subagentEntries].reverse().find((s) => s.status === "running");
-    const runningTool = [...toolEntries].reverse().find((t) => t.status === "running");
-    if (runningTool) {
-      captionText = `正在${formatToolAction(runningTool.toolName, runningTool.input).label}…`;
-    } else if (runningSub) {
-      captionText = `正在调度子代理 · ${runningSub.role || runningSub.title}…`;
-    } else {
-      captionText = "正在思考…";
-    }
-  } else {
-    const parts: string[] = [];
-    if (thinkingEntries.length > 0) parts.push("已思考");
-    if (toolEntries.length > 0) parts.push(`执行了 ${toolEntries.length} 个步骤`);
-    if (subagentEntries.length > 0) parts.push(`调度了 ${subagentEntries.length} 个子代理`);
-    if (errorToolsCount > 0) parts.push(`${errorToolsCount} 项已降级`);
-    if (parts.length > 0) captionText = parts.join(" · ");
-  }
-
-  // Group consecutive subagents inside the expanded panel
-  const renderedItems: Array<
-    | { kind: "thinking"; entry: Extract<WorkEntry, { kind: "thinking" }> }
-    | { kind: "tool"; entry: Extract<WorkEntry, { kind: "tool" }> }
-    | { kind: "subagents"; entries: SubagentTimelineEntry[] }
-  > = [];
-  for (const item of entries) {
-    if (item.kind === "subagent") {
-      const prev = renderedItems[renderedItems.length - 1];
-      if (prev && prev.kind === "subagents") {
-        prev.entries.push(item);
-      } else {
-        renderedItems.push({ kind: "subagents", entries: [item] });
-      }
-    } else if (item.kind === "thinking") {
-      renderedItems.push({ kind: "thinking", entry: item });
-    } else {
-      renderedItems.push({ kind: "tool", entry: item });
-    }
-  }
-
-  return (
-    <div data-cds="TurnStatus" data-testid="turn-status-group" className="my-1">
-      <button
-        type="button"
-        data-testid="turn-status-toggle"
-        data-expanded={expanded}
-        onClick={() => {
-          userToggledRef.current = true;
-          setExpanded((v) => !v);
-        }}
-        className="cds-ghost-btn inline-flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px]"
-      >
-        <ClaudeStarburst spinning={isActive} />
-        <span
-          className={cn(
-            "font-medium",
-            isActive && !awaitingTool && "cds-shimmer-text",
-          )}
-          style={
-            awaitingTool
-              ? { color: "var(--warning)" }
-              : isActive
-                ? undefined
-                : { color: "var(--text-secondary)" }
-          }
-        >
-          {captionText}
-        </span>
-        <ChevronRight
-          className="cds-chevron-right size-3.5 shrink-0 opacity-70"
-          style={{ color: "var(--text-muted)" }}
-        />
-      </button>
-
-      <div className="cds-accordion" data-expanded={expanded}>
-        <div>
-          <div
-            className="mt-2 ml-2.5 space-y-2.5 border-l pl-3.5"
-            style={{ borderColor: "var(--border-hairline)" }}
-          >
-            {renderedItems.map((item, idx) => {
-              if (item.kind === "thinking") {
-                if (!item.entry.text) return null;
-                return (
-                  <div
-                    key={item.entry.id}
-                    className="rounded-xl px-3 py-2 text-[12px] leading-relaxed whitespace-pre-wrap select-text"
-                    style={{
-                      backgroundColor: "var(--bg-hover)",
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    {item.entry.text}
-                  </div>
-                );
-              }
-              if (item.kind === "tool") {
-                return (
-                  <ToolStepRow
-                    key={item.entry.id}
-                    entry={item.entry}
-                    hasNext={idx < renderedItems.length - 1}
-                  />
-                );
-              }
-              if (item.entries.length > 1) {
-                return (
-                  <ParallelSubagentGroup
-                    key={`pg-${item.entries[0].id}`}
-                    entries={item.entries}
-                  />
-                );
-              }
-              return (
-                <SubagentTreeCard
-                  key={item.entries[0].id}
-                  entry={item.entries[0]}
-                />
-              );
-            })}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
 }
 
 function UserMessageRow({
@@ -586,6 +294,7 @@ function UserMessageRow({
 function AssistantMessageRow({
   text,
   streaming,
+  pendingFold,
   isLatest,
   doneMeta,
   onRetry,
@@ -593,6 +302,7 @@ function AssistantMessageRow({
 }: {
   text: string;
   streaming?: boolean;
+  pendingFold?: boolean;
   isLatest: boolean;
   doneMeta?: DoneMeta;
   onRetry?: () => void;
@@ -623,10 +333,11 @@ function AssistantMessageRow({
   return (
     <div
       data-cds="AssistantMessage"
+      data-pending-fold={pendingFold ? "true" : undefined}
       className="cds-msg-group cds-message-fade-up py-0.5"
     >
       <MarkdownView content={text} streaming={streaming} />
-      {!streaming && (
+      {!(streaming || pendingFold) && (
         <div
           data-cds="MessageActions"
           data-testid="message-actions"
@@ -734,7 +445,10 @@ export function CoworkWorkspace() {
   const isRunning = activeSession?.status === "running";
   const timeline = activeSession?.timeline ?? [];
   const showEmptyState = timeline.length === 0;
-  const renderBlocks = useMemo(() => buildRenderBlocks(timeline), [timeline]);
+  const renderBlocks = useMemo(
+    () => buildRenderBlocks(timeline, isRunning),
+    [timeline, isRunning],
+  );
   const latestAssistantBlockId = useMemo(() => {
     for (let i = renderBlocks.length - 1; i >= 0; i--) {
       const b = renderBlocks[i];
@@ -746,6 +460,19 @@ export function CoworkWorkspace() {
   const lastEntry = timeline[timeline.length - 1];
   const lastEntryLength =
     lastEntry && "text" in lastEntry ? lastEntry.text.length : 0;
+
+  const lastBlock = renderBlocks[renderBlocks.length - 1];
+  const hasBlockingPrompt =
+    sessionApprovals.length > 0 || sessionDialogs.length > 0;
+  const lastTextStreaming =
+    lastBlock?.kind === "assistant_text" &&
+    Boolean(lastBlock.entry.streaming || lastBlock.pendingFold);
+  const showPendingThinking =
+    isRunning &&
+    !hasBlockingPrompt &&
+    lastBlock?.kind !== "work_group" &&
+    !lastTextStreaming &&
+    Boolean(lastBlock);
 
   // Capture Composer Y position before React commits layout switch
   if (prevEmptyRef.current !== showEmptyState && composerSlotRef.current) {
@@ -1034,7 +761,7 @@ export function CoworkWorkspace() {
             data-testid="cowork-timeline"
           >
             <div className="mx-auto max-w-[760px] space-y-5">
-              {renderBlocks.map((block) => {
+              {renderBlocks.map((block, blockIdx) => {
                 switch (block.kind) {
                   case "user":
                     return (
@@ -1048,7 +775,12 @@ export function CoworkWorkspace() {
                     return (
                       <TurnStatusGroup
                         key={block.id}
+                        blockId={block.id}
+                        sessionId={activeSession?.id ?? ""}
                         entries={block.entries}
+                        isTurnRunning={isRunning}
+                        isLastBlock={blockIdx === renderBlocks.length - 1}
+                        pendingProseAfter={block.pendingProseAfter}
                       />
                     );
 
@@ -1058,6 +790,7 @@ export function CoworkWorkspace() {
                         key={block.entry.id}
                         text={block.entry.text}
                         streaming={block.entry.streaming}
+                        pendingFold={block.pendingFold}
                         isLatest={block.entry.id === latestAssistantBlockId}
                         doneMeta={block.doneMeta}
                         canRetry={!isRunning && Boolean(block.retryPrompt)}
@@ -1120,11 +853,14 @@ export function CoworkWorkspace() {
                 }
               })}
 
-              {isRunning && lastEntry?.kind === "user" && (
-                <div className="flex items-center gap-2 py-1 text-[12.5px]">
-                  <ClaudeStarburst spinning />
-                  <span className="cds-shimmer-text font-medium">正在思考…</span>
-                </div>
+              {showPendingThinking && (
+                <PendingTurnStatus
+                  startedAt={
+                    lastBlock?.kind === "user"
+                      ? lastBlock.entry.timestamp
+                      : undefined
+                  }
+                />
               )}
             </div>
           </div>

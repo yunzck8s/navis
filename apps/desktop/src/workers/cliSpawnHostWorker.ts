@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { INTERNAL_AUTO_ALLOW_MCP_TOOLS } from "../main/internalMcp/sdkMcpHost.js";
 import { getNativeBridge } from "../main/nativeBridge.js";
 import { resolveClaudeBinary, resolveCodexBinary } from "./cliBinaryResolver.js";
 import {
@@ -12,6 +14,7 @@ import {
 import {
   buildCodexAppServerArgs,
   CodexAppServerProtocol,
+  mapEffortToCodex,
 } from "./protocol/codexAppServerProtocol.js";
 import type {
   CliWorkerInboundMessage,
@@ -31,6 +34,14 @@ interface ManagedProcess {
 }
 
 const activeSessions = new Map<string, ManagedProcess>();
+const pendingMcpRequests = new Map<
+  string,
+  {
+    sessionId: string;
+    resolve: (value: unknown) => void;
+    reject: (err: Error) => void;
+  }
+>();
 const native = getNativeBridge();
 
 /**
@@ -76,6 +87,12 @@ function cleanupSession(sessionId: string): void {
   const proc = activeSessions.get(sessionId);
   if (!proc) return;
   activeSessions.delete(sessionId);
+  for (const [reqId, pending] of pendingMcpRequests.entries()) {
+    if (pending.sessionId === sessionId) {
+      pendingMcpRequests.delete(reqId);
+      pending.reject(new Error(`Session ${sessionId} exited during MCP call`));
+    }
+  }
   if (proc.jobId) {
     native.closeProcessJob(proc.jobId);
   }
@@ -86,6 +103,24 @@ function cleanupSession(sessionId: string): void {
       // ignore temp file cleanup errors
     }
   }
+}
+
+function forwardMcpToMain(
+  sessionId: string,
+  serverName: string,
+  message: unknown,
+): Promise<unknown> {
+  const requestId = `mcp-${randomUUID()}`;
+  return new Promise((resolve, reject) => {
+    pendingMcpRequests.set(requestId, { sessionId, resolve, reject });
+    post({
+      type: "mcp_request",
+      requestId,
+      sessionId,
+      serverName,
+      message,
+    });
+  });
 }
 
 function startSession(
@@ -130,6 +165,8 @@ function startSession(
       permissionMode: msg.permissionMode,
       resumeSessionId: msg.resumeSessionId,
       mcpConfigPath: tempMcpFile,
+      thinkingEnabled: msg.thinkingEnabled,
+      thinkingEffort: msg.thinkingEffort,
       appendSystemPrompt: [msg.appendSystemPrompt, msg.skillsPrompt]
         .filter(Boolean)
         .join("\n\n"),
@@ -158,11 +195,17 @@ function startSession(
         }
       },
       emitEvent,
+      initialPermissionMode: msg.permissionMode,
+      autoAllowTools: INTERNAL_AUTO_ALLOW_MCP_TOOLS,
+      handleMcpMessage: (serverName, message) =>
+        forwardMcpToMain(msg.sessionId, serverName, message),
     });
 
     const initReady = protocol
       .sendInitialize({
         mcpServers: msg.mcpServers,
+        sdkMcpServers: msg.sdkMcpServers,
+        sdkMcpServerManifests: msg.sdkMcpServerManifests,
         appendSystemPrompt: msg.appendSystemPrompt,
         skillsPrompt: msg.skillsPrompt,
         permissionMode: msg.permissionMode,
@@ -331,7 +374,9 @@ async function handleMessage(msg: CliWorkerInboundMessage): Promise<void> {
       if (proc.claude) {
         proc.claude.sendUserMessage(msg.text, msg.attachments);
       } else if (proc.codex) {
-        await proc.codex.sendTurn(msg.text);
+        await proc.codex.sendTurn(msg.text, {
+          effort: mapEffortToCodex(msg.thinkingEnabled, msg.thinkingEffort),
+        });
       }
       return;
     }
@@ -359,6 +404,16 @@ async function handleMessage(msg: CliWorkerInboundMessage): Promise<void> {
       }
       return;
     }
+    case "set_thinking_config": {
+      const proc = activeSessions.get(msg.sessionId);
+      if (proc?.claude) {
+        await proc.initReady;
+        await proc.claude
+          .sendThinkingConfig(msg.thinkingEnabled, msg.thinkingEffort)
+          .catch(() => undefined);
+      }
+      return;
+    }
     case "approval_decision": {
       const proc = activeSessions.get(msg.sessionId);
       if (!proc) return;
@@ -380,6 +435,24 @@ async function handleMessage(msg: CliWorkerInboundMessage): Promise<void> {
           customText: msg.customText,
           cancelled: msg.cancelled,
         });
+      }
+      return;
+    }
+    case "mcp_response": {
+      const pending = pendingMcpRequests.get(msg.requestId);
+      if (!pending) return;
+      pendingMcpRequests.delete(msg.requestId);
+      if (msg.error) {
+        pending.reject(new Error(msg.error));
+      } else {
+        pending.resolve(msg.response);
+      }
+      return;
+    }
+    case "mcp_set_servers": {
+      const proc = activeSessions.get(msg.sessionId);
+      if (proc?.claude) {
+        await proc.claude.sendMcpSetServers(msg.servers).catch(() => undefined);
       }
       return;
     }

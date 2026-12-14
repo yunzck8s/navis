@@ -44,7 +44,7 @@ type Server struct {
 	httpHandler  http.Handler
 }
 
-// New creates the built-in Navis MCP server and registers all Cowork & Ops tools.
+// New creates the built-in Navis MCP server and registers built-in Cowork workspace tools.
 func New(version, token, defaultWorkspace string, st *store.Store, gate *policy.ApprovalGate) *Server {
 	s := &Server{
 		token:     token,
@@ -63,6 +63,9 @@ func New(version, token, defaultWorkspace string, st *store.Store, gate *policy.
 	)
 	return s
 }
+
+// SDKServer returns the underlying MCP SDK server (used by tests and future extensions).
+func (s *Server) SDKServer() *sdk.Server { return s.sdkServer }
 
 // Handler serves /mcp with Bearer token authentication and session ID extraction.
 func (s *Server) Handler() http.Handler {
@@ -96,8 +99,6 @@ func (s *Server) registerTools(srv *sdk.Server) {
 	s.gate.RegisterTool("navis_workspace_info", policy.RiskReadOnly)
 	s.gate.RegisterTool("navis_list_outputs", policy.RiskReadOnly)
 	s.gate.RegisterTool("navis_read_context", policy.RiskReadOnly)
-	s.gate.RegisterTool("ops_cluster_health", policy.RiskReadOnly)
-	s.gate.RegisterTool("ops_apply_manifest", policy.RiskMutating)
 
 	// 1. navis_workspace_info (ReadOnly)
 	type workspaceInfoIn struct{}
@@ -257,106 +258,6 @@ func (s *Server) registerTools(srv *sdk.Server) {
 				Truncated: truncated,
 			}
 			return fmt.Sprintf("read %d bytes from %s", len(data), out.Path), nil
-		})
-		return nil, out, err
-	})
-
-	// 4. ops_cluster_health (ReadOnly sample ops tool)
-	type clusterHealthIn struct {
-		Cluster   string `json:"cluster,omitempty" jsonschema:"Target cluster name (defaults to 'local-dev')"`
-		Namespace string `json:"namespace,omitempty" jsonschema:"Kubernetes namespace (defaults to 'default')"`
-	}
-	type podStatus struct {
-		Name     string `json:"name"`
-		Phase    string `json:"phase"`
-		Ready    string `json:"ready"`
-		Restarts int    `json:"restarts"`
-	}
-	type clusterHealthOut struct {
-		Cluster    string      `json:"cluster"`
-		Namespace  string      `json:"namespace"`
-		Status     string      `json:"status"`
-		NodesReady int         `json:"nodesReady"`
-		NodesTotal int         `json:"nodesTotal"`
-		Pods       []podStatus `json:"pods"`
-		CheckedAt  string      `json:"checkedAt"`
-	}
-	sdk.AddTool(srv, &sdk.Tool{
-		Name:        "ops_cluster_health",
-		Description: "Inspect read-only Kubernetes cluster & namespace health diagnostics.",
-		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *sdk.CallToolRequest, in clusterHealthIn) (*sdk.CallToolResult, clusterHealthOut, error) {
-		var out clusterHealthOut
-		_, err := s.gate.Execute(ctx, SessionIDFromContext(ctx), "ops_cluster_health", "Read Kubernetes cluster health", in, func(ctx context.Context) (string, error) {
-			cluster := in.Cluster
-			if cluster == "" {
-				cluster = "local-dev"
-			}
-			ns := in.Namespace
-			if ns == "" {
-				ns = "default"
-			}
-			out = clusterHealthOut{
-				Cluster:    cluster,
-				Namespace:  ns,
-				Status:     "degraded",
-				NodesReady: 3,
-				NodesTotal: 3,
-				Pods: []podStatus{
-					{Name: fmt.Sprintf("api-7f9c-%s", ns), Phase: "Running", Ready: "1/1", Restarts: 0},
-					{Name: fmt.Sprintf("worker-5d8b-%s", ns), Phase: "CrashLoopBackOff", Ready: "0/1", Restarts: 14},
-					{Name: fmt.Sprintf("redis-0-%s", ns), Phase: "Running", Ready: "1/1", Restarts: 1},
-				},
-				CheckedAt: time.Now().UTC().Format(time.RFC3339),
-			}
-			b, _ := json.Marshal(out)
-			return string(b), nil
-		})
-		return nil, out, err
-	})
-
-	// 5. ops_apply_manifest (Mutating — blocks on HITL ApprovalGate!)
-	type applyManifestIn struct {
-		Cluster   string `json:"cluster,omitempty" jsonschema:"Target cluster name"`
-		Namespace string `json:"namespace,omitempty" jsonschema:"Target namespace"`
-		Manifest  string `json:"manifest" jsonschema:"Kubernetes YAML manifest to apply"`
-		DryRun    bool   `json:"dryRun,omitempty" jsonschema:"If true, validate without persisting changes"`
-	}
-	type applyManifestOut struct {
-		Applied   bool   `json:"applied"`
-		Cluster   string `json:"cluster"`
-		Namespace string `json:"namespace"`
-		DryRun    bool   `json:"dryRun"`
-		Summary   string `json:"summary"`
-	}
-	sdk.AddTool(srv, &sdk.Tool{
-		Name:        "ops_apply_manifest",
-		Description: "Apply a Kubernetes YAML manifest to a cluster (MUTATING: requires explicit Human-in-the-Loop approval).",
-		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: false},
-	}, func(ctx context.Context, _ *sdk.CallToolRequest, in applyManifestIn) (*sdk.CallToolResult, applyManifestOut, error) {
-		cluster := in.Cluster
-		if cluster == "" {
-			cluster = "local-dev"
-		}
-		ns := in.Namespace
-		if ns == "" {
-			ns = "default"
-		}
-		summary := fmt.Sprintf("Apply Kubernetes manifest to %s/%s (%d bytes)", cluster, ns, len(in.Manifest))
-		var out applyManifestOut
-		_, err := s.gate.Execute(ctx, SessionIDFromContext(ctx), "ops_apply_manifest", summary, in, func(ctx context.Context) (string, error) {
-			if strings.TrimSpace(in.Manifest) == "" {
-				return "", errors.New("manifest YAML is required")
-			}
-			out = applyManifestOut{
-				Applied:   !in.DryRun,
-				Cluster:   cluster,
-				Namespace: ns,
-				DryRun:    in.DryRun,
-				Summary:   fmt.Sprintf("Manifest validated and applied to %s/%s (dryRun=%v)", cluster, ns, in.DryRun),
-			}
-			b, _ := json.Marshal(out)
-			return string(b), nil
 		})
 		return nil, out, err
 	})

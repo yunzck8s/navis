@@ -56,6 +56,8 @@ const navisApi: NavisPreloadApi = {
     setModel: (req) => invokeTyped(EIPC_CHANNELS.cowork.setModel, req),
     setPermissionMode: (req) =>
       invokeTyped(EIPC_CHANNELS.cowork.setPermissionMode, req),
+    setThinkingConfig: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.setThinkingConfig, req),
     addFolderMount: (req) =>
       invokeTyped(EIPC_CHANNELS.cowork.addFolderMount, req),
     updateFolderMountMode: (req) =>
@@ -113,6 +115,7 @@ const navisApi: NavisPreloadApi = {
     addServer: (req) => invokeTyped(EIPC_CHANNELS.mcp.addServer, req),
     removeServer: (req) => invokeTyped(EIPC_CHANNELS.mcp.removeServer, req),
     toggleServer: (req) => invokeTyped(EIPC_CHANNELS.mcp.toggleServer, req),
+    reloadServer: (req) => invokeTyped(EIPC_CHANNELS.mcp.reloadServer, req),
   },
   schedules: {
     listSchedules: () => invokeTyped(EIPC_CHANNELS.schedules.listSchedules),

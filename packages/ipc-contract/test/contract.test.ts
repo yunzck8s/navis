@@ -3,9 +3,12 @@ import {
   ApprovalDecideRequestSchema,
   CoworkEventSchema,
   EIPC_CHANNELS,
+  PermissionModeSchema,
   SetExecutionModeRequestSchema,
+  SetThinkingConfigRequestSchema,
   eipcEventChannel,
   eipcMessageChannel,
+  normalizePermissionMode,
 } from "../src/index.js";
 
 describe("@navis/ipc-contract", () => {
@@ -24,6 +27,9 @@ describe("@navis/ipc-contract", () => {
     );
     expect(EIPC_CHANNELS.vm.setExecutionMode).toBe(
       "$eipc_message$_navis.vm_$_setExecutionMode",
+    );
+    expect(EIPC_CHANNELS.cowork.setThinkingConfig).toBe(
+      "$eipc_message$_navis.cowork_$_setThinkingConfig",
     );
   });
 
@@ -69,7 +75,9 @@ describe("@navis/ipc-contract", () => {
       { ...base, type: "subagent.started", taskId: "sub-1", title: "Analyze logs" },
       { ...base, type: "subagent.progress", taskId: "sub-1", message: "Scanned 12 files" },
       { ...base, type: "subagent.done", taskId: "sub-1", status: "done", summary: "Found 2 errors" },
-      { ...base, type: "output.updated", outputs: [] },
+      { ...base, type: "output.updated", outputs: [], presentedPaths: ["report.md"] },
+      { ...base, type: "mounts.updated", mounts: [] },
+      { ...base, type: "mcp.status", serverId: "mcp-1", status: "connected", toolCount: 2, tools: [{ name: "ping" }] },
       { ...base, type: "turn.done", durationMs: 1200, costUsd: 0.004, isError: false },
       { ...base, type: "error", message: "Network timeout", code: "ETIMEDOUT" },
     ];
@@ -114,5 +122,30 @@ describe("@navis/ipc-contract", () => {
         },
       }).success,
     ).toBe(true);
+    expect(
+      SetThinkingConfigRequestSchema.safeParse({
+        sessionId: "sess-1",
+        thinkingEnabled: true,
+        thinkingEffort: "high",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      SetThinkingConfigRequestSchema.safeParse({
+        sessionId: "",
+        thinkingEnabled: false,
+        thinkingEffort: "invalid",
+      }).success,
+    ).toBe(false);
+
+    expect(PermissionModeSchema.safeParse("ask").success).toBe(true);
+    expect(PermissionModeSchema.safeParse("auto").success).toBe(true);
+    expect(PermissionModeSchema.safeParse("bypass").success).toBe(true);
+    expect(PermissionModeSchema.safeParse("auto-edit").success).toBe(false);
+    expect(normalizePermissionMode("auto-edit")).toBe("auto");
+    expect(normalizePermissionMode("acceptEdits")).toBe("auto");
+    expect(normalizePermissionMode("plan")).toBe("ask");
+    expect(normalizePermissionMode("bypassPermissions")).toBe("bypass");
+    expect(normalizePermissionMode(undefined)).toBe("auto");
   });
 });

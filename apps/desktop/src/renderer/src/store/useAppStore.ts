@@ -1,6 +1,7 @@
 import { create } from "zustand";
-import type {
-  AddMcpServerRequest,
+import {
+  normalizePermissionMode,
+  type AddMcpServerRequest,
   AgentModelConfig,
   ApprovalDecision,
   AuthStatus,
@@ -58,11 +59,11 @@ function writeStoredTheme(theme: "dark" | "light"): void {
 function readStoredPermissionMode(): PermissionMode {
   try {
     const val = window.localStorage?.getItem("navis.defaultPermissionMode");
-    if (val === "ask" || val === "auto-edit" || val === "plan") return val;
+    if (val) return normalizePermissionMode(val);
   } catch {
     // ignore
   }
-  return "ask";
+  return "auto";
 }
 
 function writeStoredPermissionMode(mode: PermissionMode): void {
@@ -238,6 +239,7 @@ interface AppState {
   addMcpServer(req: AddMcpServerRequest): Promise<void>;
   removeMcpServer(serverId: string): Promise<void>;
   toggleMcpServer(serverId: string, enabled: boolean): Promise<void>;
+  reloadMcpServer(serverId: string): Promise<void>;
 
   createSchedule(req: CreateScheduleRequest): Promise<void>;
   toggleSchedule(scheduleId: string, enabled: boolean): Promise<void>;
@@ -245,6 +247,33 @@ interface AppState {
   runScheduleNow(scheduleId: string): Promise<void>;
 
   applyCoworkEvent(event: CoworkEvent): void;
+}
+
+function finalizeTimelineStreaming(
+  entries: TimelineEntry[],
+  endTimestamp: string,
+): TimelineEntry[] {
+  const endMs = Date.parse(endTimestamp);
+  let changed = false;
+  const out = entries.map((e) => {
+    if (e.kind === "thinking" && e.streaming) {
+      changed = true;
+      let durationMs = e.durationMs;
+      if (durationMs === undefined) {
+        const startMs = Date.parse(e.startedAt ?? e.timestamp);
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+          durationMs = endMs - startMs;
+        }
+      }
+      return { ...e, streaming: false, ...(durationMs !== undefined ? { durationMs } : {}) };
+    }
+    if (e.kind === "text" && e.streaming) {
+      changed = true;
+      return { ...e, streaming: false };
+    }
+    return e;
+  });
+  return changed ? out : entries;
 }
 
 function foldTimeline(
@@ -268,7 +297,7 @@ function foldTimeline(
           timestamp: event.timestamp,
         },
       ];
-    case "text.delta":
+    case "text.delta": {
       if (last && last.kind === "text") {
         next[next.length - 1] = {
           ...last,
@@ -277,8 +306,9 @@ function foldTimeline(
         };
         return next;
       }
+      const finalized = finalizeTimelineStreaming(next, event.timestamp);
       return [
-        ...next,
+        ...finalized,
         {
           id: `txt-${Date.now()}-${Math.random()}`,
           kind: "text",
@@ -287,6 +317,7 @@ function foldTimeline(
           timestamp: event.timestamp,
         },
       ];
+    }
     case "thinking.delta":
       if (last && last.kind === "thinking") {
         next[next.length - 1] = {
@@ -303,16 +334,13 @@ function foldTimeline(
           kind: "thinking",
           text: event.delta,
           streaming: true,
+          startedAt: event.timestamp,
           timestamp: event.timestamp,
         },
       ];
     case "tool.call":
       return [
-        ...next.map((e) =>
-          (e.kind === "text" || e.kind === "thinking") && e.streaming
-            ? { ...e, streaming: false }
-            : e,
-        ),
+        ...finalizeTimelineStreaming(next, event.timestamp),
         {
           id: `tl-${event.toolId}`,
           kind: "tool",
@@ -434,11 +462,7 @@ function foldTimeline(
       });
     case "turn.done":
       return [
-        ...next.map((e) =>
-          (e.kind === "text" || e.kind === "thinking") && e.streaming
-            ? { ...e, streaming: false }
-            : e,
-        ),
+        ...finalizeTimelineStreaming(next, event.timestamp),
         {
           id: `done-${Date.now()}-${Math.random()}`,
           kind: "turn_done",
@@ -452,11 +476,7 @@ function foldTimeline(
       ];
     case "error":
       return [
-        ...next.map((e) =>
-          (e.kind === "text" || e.kind === "thinking") && e.streaming
-            ? { ...e, streaming: false }
-            : e,
-        ),
+        ...finalizeTimelineStreaming(next, event.timestamp),
         {
           id: `err-${Date.now()}-${Math.random()}`,
           kind: "error",
@@ -573,10 +593,30 @@ export const useAppStore = create<AppState>((set, get) => ({
   setThinkingEnabled: (enabled) => {
     writeStoredThinkingEnabled(enabled);
     set({ thinkingEnabled: enabled });
+    const sessionId = get().activeSessionId;
+    if (sessionId) {
+      void getNavisApi()
+        .cowork.setThinkingConfig({
+          sessionId,
+          thinkingEnabled: enabled,
+          thinkingEffort: get().thinkingEffort,
+        })
+        .catch(() => undefined);
+    }
   },
   setThinkingEffort: (effort) => {
     writeStoredThinkingEffort(effort);
     set({ thinkingEnabled: true, thinkingEffort: effort });
+    const sessionId = get().activeSessionId;
+    if (sessionId) {
+      void getNavisApi()
+        .cowork.setThinkingConfig({
+          sessionId,
+          thinkingEnabled: true,
+          thinkingEffort: effort,
+        })
+        .catch(() => undefined);
+    }
   },
   clearToast: () => set({ toastMessage: null }),
   showToast: (msg) => set({ toastMessage: msg }),
@@ -671,6 +711,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       const firstConfigured = configured[0];
       const payload: CreateSessionRequest = {
         permissionMode: state.defaultPermissionMode,
+        thinkingEnabled: state.thinkingEnabled,
+        thinkingEffort: state.thinkingEffort,
         ...(firstConfigured
           ? {
               profileId: firstConfigured.id,
@@ -782,6 +824,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         sessionId: session.id,
         text,
         attachments,
+        thinkingEnabled: get().thinkingEnabled,
+        thinkingEffort: get().thinkingEffort,
       });
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err));
@@ -1273,6 +1317,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ mcpServers });
   },
 
+  async reloadMcpServer(serverId) {
+    await getNavisApi().mcp.reloadServer({ serverId });
+    const mcpServers = await getNavisApi().mcp.listServers();
+    set({ mcpServers });
+    get().showToast("已触发 MCP 服务重连");
+  },
+
   async createSchedule(req) {
     await getNavisApi().schedules.createSchedule(req);
     const schedules = await getNavisApi().schedules.listSchedules();
@@ -1305,6 +1356,22 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   applyCoworkEvent(event) {
     set((state) => {
+      if (event.type === "mcp.status") {
+        return {
+          mcpServers: state.mcpServers.map((srv) =>
+            srv.id === event.serverId
+              ? {
+                  ...srv,
+                  status: event.status,
+                  toolCount: event.toolCount,
+                  tools: event.tools,
+                  lastError: event.lastError,
+                }
+              : srv,
+          ),
+        };
+      }
+
       let pendingApprovals = state.pendingApprovals;
       let pendingDialogs = state.pendingDialogs;
 
@@ -1321,12 +1388,27 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       let activeSession = state.activeSession;
+      let inspectorOpen = state.inspectorOpen;
+      let inspectorTab = state.inspectorTab;
+
       if (activeSession && activeSession.id === event.sessionId) {
         const nextTimeline = foldTimeline(activeSession.timeline, event);
         const nextOutputs =
           event.type === "output.updated"
             ? event.outputs
             : activeSession.outputs;
+        const nextMounts =
+          event.type === "mounts.updated"
+            ? event.mounts
+            : activeSession.mounts;
+        if (
+          event.type === "output.updated" &&
+          event.presentedPaths &&
+          event.presentedPaths.length > 0
+        ) {
+          inspectorOpen = true;
+          inspectorTab = "outputs";
+        }
         const nextStatus =
           event.type === "approval.requested"
             ? "waiting_approval"
@@ -1343,6 +1425,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeSession = {
           ...activeSession,
           status: nextStatus,
+          mounts: nextMounts,
+          mountCount: nextMounts.filter((m) => m.mode !== "off").length,
           outputs: nextOutputs,
           outputCount: nextOutputs.length,
           timeline: nextTimeline,
@@ -1368,6 +1452,10 @@ export const useAppStore = create<AppState>((set, get) => ({
                   : event.type === "error"
                     ? "error"
                     : s.status,
+          mountCount:
+            event.type === "mounts.updated"
+              ? event.mounts.filter((m) => m.mode !== "off").length
+              : s.mountCount,
           outputCount:
             event.type === "output.updated"
               ? event.outputs.length
@@ -1384,6 +1472,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         pendingDialogs,
         activeSession,
         sessions,
+        inspectorOpen,
+        inspectorTab,
       };
     });
   },

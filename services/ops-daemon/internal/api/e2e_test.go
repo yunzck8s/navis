@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/eventbus"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/gateway"
@@ -67,16 +68,13 @@ func setupE2EServer(t *testing.T) (*Server, *httptest.Server, *httptest.Server, 
 	return srv, ctrlTS, gwTS, token, wsDir
 }
 
-func callMCPTool(t *testing.T, mcpURL, token, sessionID, toolName string, args map[string]any) (int, map[string]any) {
+func callMCPMethod(t *testing.T, mcpURL, token, sessionID, method string, params map[string]any) (int, map[string]any) {
 	t.Helper()
 	payload := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      toolName,
-			"arguments": args,
-		},
+		"method":  method,
+		"params":  params,
 	}
 	b, _ := json.Marshal(payload)
 	req, _ := http.NewRequest(http.MethodPost, mcpURL, bytes.NewReader(b))
@@ -88,7 +86,7 @@ func callMCPTool(t *testing.T, mcpURL, token, sessionID, toolName string, args m
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("MCP POST %s: %v", toolName, err)
+		t.Fatalf("MCP POST %s: %v", method, err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
@@ -97,8 +95,16 @@ func callMCPTool(t *testing.T, mcpURL, token, sessionID, toolName string, args m
 	return resp.StatusCode, out
 }
 
+func callMCPTool(t *testing.T, mcpURL, token, sessionID, toolName string, args map[string]any) (int, map[string]any) {
+	t.Helper()
+	return callMCPMethod(t, mcpURL, token, sessionID, "tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": args,
+	})
+}
+
 func TestE2EMCPHITLApprovalAllowAndDenyWithWSAndAudit(t *testing.T) {
-	_, ctrlTS, gwTS, token, wsDir := setupE2EServer(t)
+	srv, ctrlTS, gwTS, token, wsDir := setupE2EServer(t)
 
 	// 0. Verify unauthenticated API requests are rejected with 401.
 	resp, err := http.Get(ctrlTS.URL + "/api/profiles")
@@ -154,8 +160,34 @@ func TestE2EMCPHITLApprovalAllowAndDenyWithWSAndAudit(t *testing.T) {
 		}
 	}()
 
-	// 4. Call ReadOnly MCP tools (navis_workspace_info, navis_list_outputs, navis_read_context, ops_cluster_health).
+	// 4. Verify built-in MCP tool list excludes removed mock tools and calls real workspace tools.
 	mcpURL := ctrlTS.URL + "/mcp"
+	listCode, listBody := callMCPMethod(t, mcpURL, token, "sess-e2e", "tools/list", map[string]any{})
+	listRaw, _ := json.Marshal(listBody)
+	listStr := string(listRaw)
+	if listCode != http.StatusOK {
+		t.Fatalf("tools/list failed (code=%d): %s", listCode, listStr)
+	}
+	for _, wantTool := range []string{"navis_workspace_info", "navis_list_outputs", "navis_read_context"} {
+		if !strings.Contains(listStr, wantTool) {
+			t.Fatalf("expected built-in tool %s in tools/list, got: %s", wantTool, listStr)
+		}
+	}
+	for _, bannedTool := range []string{"ops_cluster_health", "ops_apply_manifest"} {
+		if strings.Contains(listStr, bannedTool) {
+			t.Fatalf("removed mock tool %s must not appear in tools/list: %s", bannedTool, listStr)
+		}
+		_, callBody := callMCPTool(t, mcpURL, token, "sess-e2e", bannedTool, map[string]any{})
+		callRaw, _ := json.Marshal(callBody)
+		callStr := string(callRaw)
+		if strings.Contains(callStr, "CrashLoopBackOff") || strings.Contains(callStr, `"applied":true`) {
+			t.Fatalf("removed mock tool %s unexpectedly returned mock data: %s", bannedTool, callStr)
+		}
+		if !strings.Contains(callStr, `"error"`) && !strings.Contains(callStr, `"isError":true`) && !strings.Contains(strings.ToLower(callStr), "unknown tool") {
+			t.Fatalf("expected error calling removed mock tool %s, got: %s", bannedTool, callStr)
+		}
+	}
+
 	for _, tc := range []struct {
 		tool string
 		args map[string]any
@@ -164,7 +196,6 @@ func TestE2EMCPHITLApprovalAllowAndDenyWithWSAndAudit(t *testing.T) {
 		{"navis_workspace_info", map[string]any{}, "outputsCount"},
 		{"navis_list_outputs", map[string]any{}, "report.md"},
 		{"navis_read_context", map[string]any{"path": "context.md"}, "Navis Cowork Context"},
-		{"ops_cluster_health", map[string]any{"namespace": "prod"}, "CrashLoopBackOff"},
 	} {
 		code, body := callMCPTool(t, mcpURL, token, "sess-e2e", tc.tool, tc.args)
 		raw, _ := json.Marshal(body)
@@ -180,7 +211,29 @@ func TestE2EMCPHITLApprovalAllowAndDenyWithWSAndAudit(t *testing.T) {
 		t.Fatalf("expected path traversal rejection, got: %s", travJSON)
 	}
 
-	// 5. Call Mutating MCP tool ops_apply_manifest -> blocks until UI approves via REST!
+	// 5. Register a test-only mutating MCP tool -> blocks until UI approves via REST!
+	type testMutatingIn struct {
+		Target string `json:"target"`
+	}
+	type testMutatingOut struct {
+		Applied bool   `json:"applied"`
+		Target  string `json:"target"`
+	}
+	srv.gate.RegisterTool("test_mutating_op", policy.RiskMutating)
+	sdk.AddTool(srv.mcpSrv.SDKServer(), &sdk.Tool{
+		Name:        "test_mutating_op",
+		Description: "Test-only mutating tool for HITL approval gate verification.",
+		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: false},
+	}, func(ctx context.Context, _ *sdk.CallToolRequest, in testMutatingIn) (*sdk.CallToolResult, testMutatingOut, error) {
+		var out testMutatingOut
+		_, err := srv.gate.Execute(ctx, mcp.SessionIDFromContext(ctx), "test_mutating_op", "Mutate "+in.Target, in, func(ctx context.Context) (string, error) {
+			out = testMutatingOut{Applied: true, Target: in.Target}
+			b, _ := json.Marshal(out)
+			return string(b), nil
+		})
+		return nil, out, err
+	})
+
 	waitForApprovalID := func() string {
 		for {
 			select {
@@ -211,10 +264,8 @@ func TestE2EMCPHITLApprovalAllowAndDenyWithWSAndAudit(t *testing.T) {
 	// 5a. Allow flow
 	allowResCh := make(chan map[string]any, 1)
 	go func() {
-		_, body := callMCPTool(t, mcpURL, token, "sess-e2e", "ops_apply_manifest", map[string]any{
-			"cluster":   "prod-us",
-			"namespace": "payments",
-			"manifest":  "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\n",
+		_, body := callMCPTool(t, mcpURL, token, "sess-e2e", "test_mutating_op", map[string]any{
+			"target": "prod-us/payments",
 		})
 		allowResCh <- body
 	}()
@@ -225,16 +276,14 @@ func TestE2EMCPHITLApprovalAllowAndDenyWithWSAndAudit(t *testing.T) {
 	allowBody := <-allowResCh
 	allowJSON, _ := json.Marshal(allowBody)
 	if !strings.Contains(string(allowJSON), "prod-us/payments") || strings.Contains(string(allowJSON), `"isError":true`) {
-		t.Fatalf("expected allowed ops_apply_manifest result, got: %s", allowJSON)
+		t.Fatalf("expected allowed test_mutating_op result, got: %s", allowJSON)
 	}
 
 	// 5b. Deny flow
 	denyResCh := make(chan map[string]any, 1)
 	go func() {
-		_, body := callMCPTool(t, mcpURL, token, "sess-e2e", "ops_apply_manifest", map[string]any{
-			"cluster":   "prod-us",
-			"namespace": "payments",
-			"manifest":  "apiVersion: v1\nkind: Secret\n",
+		_, body := callMCPTool(t, mcpURL, token, "sess-e2e", "test_mutating_op", map[string]any{
+			"target": "prod-us/payments",
 		})
 		denyResCh <- body
 	}()
@@ -245,7 +294,7 @@ func TestE2EMCPHITLApprovalAllowAndDenyWithWSAndAudit(t *testing.T) {
 	denyBody := <-denyResCh
 	denyJSON, _ := json.Marshal(denyBody)
 	if !strings.Contains(string(denyJSON), "denied by user") {
-		t.Fatalf("expected denied error for ops_apply_manifest, got: %s", denyJSON)
+		t.Fatalf("expected denied error for test_mutating_op, got: %s", denyJSON)
 	}
 
 	// 6. Verify audit logs persisted every call (including allow and deny).
@@ -262,15 +311,15 @@ func TestE2EMCPHITLApprovalAllowAndDenyWithWSAndAudit(t *testing.T) {
 	if err := json.NewDecoder(auditResp.Body).Decode(&auditPayload); err != nil {
 		t.Fatalf("decode audit: %v", err)
 	}
-	if len(auditPayload.AuditLogs) < 7 {
-		t.Fatalf("expected >=7 audit log entries, got %d", len(auditPayload.AuditLogs))
+	if len(auditPayload.AuditLogs) < 6 {
+		t.Fatalf("expected >=6 audit log entries, got %d", len(auditPayload.AuditLogs))
 	}
 	sawAllow, sawDeny := false, false
 	for _, l := range auditPayload.AuditLogs {
-		if l.ToolName == "ops_apply_manifest" && l.Decision == "allow" {
+		if l.ToolName == "test_mutating_op" && l.Decision == "allow" {
 			sawAllow = true
 		}
-		if l.ToolName == "ops_apply_manifest" && l.Decision == "deny" {
+		if l.ToolName == "test_mutating_op" && l.Decision == "deny" {
 			sawDeny = true
 		}
 	}

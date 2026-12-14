@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  AddFolderMountRequest,
+import {
+  normalizePermissionMode,
+  type AddFolderMountRequest,
   AddMcpServerRequest,
   AnswerDialogRequest,
   ApprovalDecideRequest,
+  ApprovalDecision,
   AuthStatus,
   CoworkEvent,
   CoworkSession,
@@ -26,6 +28,7 @@ import type {
   SendMessageRequest,
   SetPermissionModeRequest,
   SetSessionModelRequest,
+  SetThinkingConfigRequest,
   TimelineEntry,
   TranscriptSearchHit,
   TranscriptSearchRequest,
@@ -48,6 +51,12 @@ import {
 } from "./pathSecurity.js";
 import type { SkillLoader } from "./skillLoader.js";
 import type { VmClient } from "./vmClient.js";
+import { createCoworkInternalServers } from "./internalMcp/coworkSdkServer.js";
+import {
+  INTERNAL_AUTO_ALLOW_MCP_TOOLS,
+  RESERVED_INTERNAL_MCP_NAMES,
+  type SdkMcpRegistry,
+} from "./internalMcp/sdkMcpHost.js";
 import {
   buildClaudeCliArgs,
   ClaudeControlProtocol,
@@ -55,6 +64,7 @@ import {
 import {
   buildCodexAppServerArgs,
   CodexAppServerProtocol,
+  mapEffortToCodex,
 } from "../workers/protocol/codexAppServerProtocol.js";
 import { searchSessionTranscripts } from "../workers/transcriptSearchWorker.js";
 import type {
@@ -85,6 +95,10 @@ export interface CoworkManagerDeps {
     SearchWorkerOutboundMessage
   >;
   getAuthStatus?: () => AuthStatus;
+  selectFolder?: (opts?: {
+    title?: string;
+    defaultPath?: string;
+  }) => Promise<string | null>;
   broadcastEvent: (event: CoworkEvent) => void;
 }
 
@@ -100,7 +114,14 @@ function localizeApproval(approval: PendingApproval): PendingApproval {
     const claudeMatch = title.match(/^Approve tool:\s*(.+)$/i);
     const codexMatch = title.match(/^Approve Codex action:\s*(.+)$/i);
     if (claudeMatch) {
-      title = `审批工具调用：${claudeMatch[1]}`;
+      const rawTool = claudeMatch[1];
+      if (rawTool.startsWith("mcp__cowork__")) {
+        title = `审批 Cowork 操作：${rawTool.slice("mcp__cowork__".length)}`;
+      } else if (rawTool.startsWith("mcp__scheduled-tasks__")) {
+        title = `审批定时任务操作：${rawTool.slice("mcp__scheduled-tasks__".length)}`;
+      } else {
+        title = `审批工具调用：${rawTool}`;
+      }
     } else if (codexMatch) {
       title = `审批 Codex 操作：${codexMatch[1]}`;
     }
@@ -225,9 +246,22 @@ export class CoworkManager {
   >();
   private readonly outputWatchers = new Map<string, fs.FSWatcher>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private readonly pendingHostApprovals = new Map<
+    string,
+    (res: { decision: ApprovalDecision; reason?: string }) => void
+  >();
+  private readonly pendingMcpWorkerRpcs = new Map<
+    string,
+    {
+      resolve: (response: unknown) => void;
+      reject: (err: Error) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
   private readonly pendingDialogs = new Map<string, PendingDialog>();
   private readonly mcpServers = new Map<string, McpServerConfig>();
   private readonly mcpSecrets = new Map<string, Record<string, string>>();
+  private readonly internalMcp: SdkMcpRegistry;
   private readonly schedules = new Map<string, ScheduleItem>();
   private readonly pendingSearches = new Map<
     string,
@@ -241,6 +275,21 @@ export class CoworkManager {
     this.mcpStatePath = path.join(deps.dataDir, "mcp-servers.json");
     this.schedulesStatePath = path.join(deps.dataDir, "schedules.json");
 
+    this.internalMcp = createCoworkInternalServers({
+      getSession: (id) => this.getSession(id),
+      addFolderMount: (req) => this.addFolderMount(req),
+      updateFolderMountMode: (req) => this.updateFolderMountMode(req),
+      pickHostFolder: deps.selectFolder,
+      requestHostApproval: (approval) => this.requestHostApproval(approval),
+      onFilesPresented: (sessionId, presentedPaths) =>
+        this.handleFilesPresented(sessionId, presentedPaths),
+      listSchedules: () => this.listSchedules(),
+      createSchedule: (req) => this.createSchedule(req),
+      toggleSchedule: (scheduleId, enabled) =>
+        this.toggleSchedule(scheduleId, enabled),
+      listSkills: () => this.deps.skillLoader.listSkills(),
+    });
+
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     this.loadSessionsFromDisk();
     this.loadMcpServers();
@@ -253,6 +302,28 @@ export class CoworkManager {
     this.deps.cliWorker?.onMessage((msg) => {
       if (msg.type === "event") {
         this.handleIncomingEvent(msg.event);
+      } else if (msg.type === "mcp_request") {
+        void this.handleSessionMcpMessage(
+          msg.sessionId,
+          msg.serverName,
+          msg.message,
+        )
+          .then((response) => {
+            this.deps.cliWorker?.postMessage({
+              type: "mcp_response",
+              requestId: msg.requestId,
+              sessionId: msg.sessionId,
+              response,
+            });
+          })
+          .catch((err) => {
+            this.deps.cliWorker?.postMessage({
+              type: "mcp_response",
+              requestId: msg.requestId,
+              sessionId: msg.sessionId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
       } else if (msg.type === "session_exited") {
         this.runningCliSessions.delete(msg.sessionId);
         const session = this.sessions.get(msg.sessionId);
@@ -274,12 +345,53 @@ export class CoworkManager {
     });
 
     this.deps.mcpWorker?.onMessage((msg) => {
+      if (msg.type === "ready") {
+        for (const srv of this.mcpServers.values()) {
+          if (!srv.enabled) continue;
+          srv.status = "starting";
+          this.deps.mcpWorker?.postMessage({
+            type: "start_server",
+            serverId: srv.id,
+            name: srv.name,
+            transport: srv.transport,
+            command: srv.command,
+            args: srv.args,
+            url: srv.url,
+            env: this.mcpSecrets.get(srv.id),
+          });
+        }
+        return;
+      }
       if (msg.type === "server_status") {
         const srv = this.mcpServers.get(msg.serverId);
         if (srv) {
           srv.status = msg.status;
           srv.toolCount = msg.toolCount;
+          srv.tools = msg.tools ?? [];
           srv.lastError = msg.lastError;
+          this.deps.broadcastEvent({
+            type: "mcp.status",
+            sessionId: "",
+            timestamp: new Date().toISOString(),
+            serverId: msg.serverId,
+            status: msg.status,
+            toolCount: msg.toolCount,
+            tools: msg.tools ?? [],
+            lastError: msg.lastError,
+          });
+        }
+        return;
+      }
+      if (msg.type === "mcp_rpc_response") {
+        const pending = this.pendingMcpWorkerRpcs.get(msg.rpcId);
+        if (pending) {
+          this.pendingMcpWorkerRpcs.delete(msg.rpcId);
+          clearTimeout(pending.timer);
+          if (msg.error) {
+            pending.reject(new Error(msg.error));
+          } else {
+            pending.resolve(msg.response);
+          }
         }
       }
     });
@@ -350,7 +462,11 @@ export class CoworkManager {
       harness: req.harness ?? chosenProfile?.harness ?? "claude",
       profileId: chosenProfile?.id ?? "",
       model: req.model ?? chosenProfile?.model ?? "",
-      permissionMode: req.permissionMode ?? "ask",
+      permissionMode: req.permissionMode
+        ? normalizePermissionMode(req.permissionMode)
+        : "auto",
+      thinkingEnabled: req.thinkingEnabled ?? true,
+      thinkingEffort: req.thinkingEffort ?? "med",
       executionMode: execMode,
       status: "idle",
       pendingApprovals: 0,
@@ -392,7 +508,14 @@ export class CoworkManager {
 
     // Clear pending approvals/dialogs for session
     for (const [k, v] of this.pendingApprovals.entries()) {
-      if (v.sessionId === sessionId) this.pendingApprovals.delete(k);
+      if (v.sessionId === sessionId) {
+        this.pendingApprovals.delete(k);
+        const hostResolver = this.pendingHostApprovals.get(k);
+        if (hostResolver) {
+          this.pendingHostApprovals.delete(k);
+          hostResolver({ decision: "deny", reason: "会话已关闭" });
+        }
+      }
     }
     for (const [k, v] of this.pendingDialogs.entries()) {
       if (v.sessionId === sessionId) this.pendingDialogs.delete(k);
@@ -416,6 +539,20 @@ export class CoworkManager {
     if (!session) {
       throw new Error(`未找到会话：${req.sessionId}`);
     }
+
+    const prevThinkingEnabled = session.thinkingEnabled ?? true;
+    const prevThinkingEffort = session.thinkingEffort ?? "med";
+    if (req.thinkingEnabled !== undefined) {
+      session.thinkingEnabled = req.thinkingEnabled;
+    }
+    if (req.thinkingEffort !== undefined) {
+      session.thinkingEffort = req.thinkingEffort;
+    }
+    const thinkingEnabled = session.thinkingEnabled ?? true;
+    const thinkingEffort = session.thinkingEffort ?? "med";
+    const thinkingChanged =
+      thinkingEnabled !== prevThinkingEnabled ||
+      thinkingEffort !== prevThinkingEffort;
 
     const now = new Date().toISOString();
     // Auto-title on first user prompt
@@ -533,14 +670,15 @@ export class CoworkManager {
           agentModelConfig: this.deps.opsDaemon.getAgentModelConfig(),
         });
 
-        const mcpEndpoint = lease?.mcpUrl
-          ? { url: lease.mcpUrl, token: lease.mcpToken ?? "" }
-          : null;
-        const mcpServers = this.buildSessionMcpConfig(mcpEndpoint);
+        const isCodex = session.harness === "codex";
+        const mcpEndpoint =
+          isCodex && lease?.mcpUrl
+            ? { url: lease.mcpUrl, token: lease.mcpToken ?? "" }
+            : null;
+        const claudeMcp = isCodex ? null : this.buildClaudeMcpLaunchConfig();
         const systemPrompt = this.buildCoworkSystemPrompt(session, "vm");
         const skillsPrompt = this.deps.skillLoader.buildActiveSkillsPrompt();
 
-        const isCodex = session.harness === "codex";
         const cliArgs = isCodex
           ? buildCodexAppServerArgs({
               mcpUrl: mcpEndpoint?.url,
@@ -550,6 +688,8 @@ export class CoworkManager {
               model: session.model,
               permissionMode: session.permissionMode,
               resumeSessionId: session.cliSessionId,
+              thinkingEnabled,
+              thinkingEffort,
               appendSystemPrompt: [systemPrompt, skillsPrompt]
                 .filter(Boolean)
                 .join("\n\n"),
@@ -604,6 +744,10 @@ export class CoworkManager {
           const claude = new ClaudeControlProtocol(session.id, {
             writeLine,
             emitEvent: (ev) => this.handleIncomingEvent(ev),
+            initialPermissionMode: session.permissionMode,
+            autoAllowTools: INTERNAL_AUTO_ALLOW_MCP_TOOLS,
+            handleMcpMessage: (serverName, message) =>
+              this.handleSessionMcpMessage(session.id, serverName, message),
           });
           vmDriver = {
             sessionId: session.id,
@@ -618,7 +762,9 @@ export class CoworkManager {
           this.vmSessions.set(session.id, vmDriver);
           vmDriver.initReady = claude
             .sendInitialize({
-              mcpServers,
+              sdkMcpServers: claudeMcp?.sdkMcpServers,
+              sdkMcpServerManifests: claudeMcp?.sdkMcpServerManifests,
+              mcpServers: claudeMcp?.fallbackMcpServers,
               appendSystemPrompt: systemPrompt,
               skillsPrompt,
               permissionMode: session.permissionMode,
@@ -629,9 +775,16 @@ export class CoworkManager {
 
       await vmDriver.initReady;
       if (vmDriver.claude) {
+        if (thinkingChanged) {
+          await vmDriver.claude
+            .sendThinkingConfig(thinkingEnabled, thinkingEffort)
+            .catch(() => undefined);
+        }
         vmDriver.claude.sendUserMessage(req.text, req.attachments);
       } else if (vmDriver.codex) {
-        await vmDriver.codex.sendTurn(req.text);
+        await vmDriver.codex.sendTurn(req.text, {
+          effort: mapEffortToCodex(thinkingEnabled, thinkingEffort),
+        });
       }
       return { ok: true };
     }
@@ -656,21 +809,26 @@ export class CoworkManager {
         profile.id,
         "local",
       );
-      const mcpEndpoint = this.deps.opsDaemon.getBuiltInMcpEndpoint();
+      const isCodex = session.harness === "codex";
+      const mcpEndpoint = isCodex
+        ? this.deps.opsDaemon.getBuiltInMcpEndpoint()
+        : null;
 
       const builtEnv = buildSessionHarnessEnv({
         profile,
         executionMode: "local",
         proxyBaseUrl: lease?.proxyBaseUrl,
         ephemeralLeaseToken: lease?.leaseToken,
-        mcpBearerToken: lease?.mcpToken ?? mcpEndpoint?.token,
+        mcpBearerToken: isCodex
+          ? (lease?.mcpToken ?? mcpEndpoint?.token)
+          : undefined,
         customGatewayVirtualKey: this.deps.opsDaemon.getCustomGatewayVirtualKey(
           profile.id,
         ),
         agentModelConfig: this.deps.opsDaemon.getAgentModelConfig(),
       });
 
-      const mcpServers = this.buildSessionMcpConfig(mcpEndpoint);
+      const claudeMcp = isCodex ? null : this.buildClaudeMcpLaunchConfig();
 
       this.runningCliSessions.add(session.id);
       this.deps.cliWorker.postMessage({
@@ -683,11 +841,24 @@ export class CoworkManager {
         resumeSessionId: session.cliSessionId,
         env: builtEnv.env,
         unsetKeys: builtEnv.unsetKeys,
-        mcpServers,
+        mcpServers: isCodex
+          ? this.buildSessionMcpConfig(mcpEndpoint)
+          : claudeMcp?.fallbackMcpServers,
+        sdkMcpServers: claudeMcp?.sdkMcpServers,
+        sdkMcpServerManifests: claudeMcp?.sdkMcpServerManifests,
         mcpUrl: mcpEndpoint?.url,
         mcpBearerEnvVar: mcpEndpoint ? "NAVIS_MCP_TOKEN" : undefined,
         appendSystemPrompt: this.buildCoworkSystemPrompt(session, "local"),
         skillsPrompt: this.deps.skillLoader.buildActiveSkillsPrompt(),
+        thinkingEnabled,
+        thinkingEffort,
+      });
+    } else if (thinkingChanged && session.harness === "claude") {
+      this.deps.cliWorker.postMessage({
+        type: "set_thinking_config",
+        sessionId: session.id,
+        thinkingEnabled,
+        thinkingEffort,
       });
     }
 
@@ -696,6 +867,8 @@ export class CoworkManager {
       sessionId: session.id,
       text: req.text,
       attachments: req.attachments,
+      thinkingEnabled,
+      thinkingEffort,
     });
 
     return { ok: true };
@@ -787,6 +960,35 @@ export class CoworkManager {
     return { ...session };
   }
 
+  async setThinkingConfig(
+    req: SetThinkingConfigRequest,
+  ): Promise<CoworkSession> {
+    const session = this.sessions.get(req.sessionId);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
+
+    session.thinkingEnabled = req.thinkingEnabled;
+    session.thinkingEffort = req.thinkingEffort;
+    session.updatedAt = new Date().toISOString();
+
+    const vmDriver = this.vmSessions.get(session.id);
+    if (vmDriver?.claude) {
+      await vmDriver.initReady.catch(() => undefined);
+      await vmDriver.claude
+        .sendThinkingConfig(req.thinkingEnabled, req.thinkingEffort)
+        .catch(() => undefined);
+    }
+    if (this.runningCliSessions.has(session.id) && session.harness === "claude") {
+      this.deps.cliWorker?.postMessage({
+        type: "set_thinking_config",
+        sessionId: session.id,
+        thinkingEnabled: req.thinkingEnabled,
+        thinkingEffort: req.thinkingEffort,
+      });
+    }
+    this.persistSession(session);
+    return { ...session };
+  }
+
   /* ------------------------------------------------------------------------ */
   /*  Mounts, Uploads, Outputs                                                */
   /* ------------------------------------------------------------------------ */
@@ -808,7 +1010,22 @@ export class CoworkManager {
     );
     if (existing) {
       existing.mode = req.mode;
+      session.mountCount = session.mounts.filter((m) => m.mode !== "off").length;
+      session.updatedAt = new Date().toISOString();
       this.persistSession(session);
+      if (
+        this.deps.vmClient.getExecutionMode().mode === "vm" &&
+        (typeof this.deps.vmClient.isConnected !== "function" ||
+          this.deps.vmClient.isConnected())
+      ) {
+        await this.deps.vmClient.mountPath(session.id, existing).catch(() => undefined);
+      }
+      this.deps.broadcastEvent({
+        type: "mounts.updated",
+        sessionId: session.id,
+        timestamp: session.updatedAt,
+        mounts: [...session.mounts],
+      });
       return { ...existing };
     }
 
@@ -837,6 +1054,13 @@ export class CoworkManager {
       await this.deps.vmClient.mountPath(session.id, mount).catch(() => undefined);
     }
 
+    this.deps.broadcastEvent({
+      type: "mounts.updated",
+      sessionId: session.id,
+      timestamp: session.updatedAt,
+      mounts: [...session.mounts],
+    });
+
     return { ...mount };
   }
 
@@ -861,6 +1085,13 @@ export class CoworkManager {
     ) {
       await this.deps.vmClient.mountPath(session.id, mount).catch(() => undefined);
     }
+
+    this.deps.broadcastEvent({
+      type: "mounts.updated",
+      sessionId: session.id,
+      timestamp: session.updatedAt,
+      mounts: [...session.mounts],
+    });
 
     return { ...mount };
   }
@@ -1063,39 +1294,45 @@ export class CoworkManager {
     }
     this.pendingApprovals.delete(req.approvalId);
 
-    // Handle rw -> rwd folder upgrade when user grants upgrade_rwd
-    if (req.decision === "upgrade_rwd" && approval.mountId) {
-      await this.updateFolderMountMode({
-        sessionId: approval.sessionId,
-        mountId: approval.mountId,
-        mode: "rwd",
-      }).catch(() => undefined);
-    }
-
-    if (approval.kind === "mcp_mutating") {
-      await this.deps.opsDaemon.decideMcpApproval(
-        approval.id,
-        req.decision,
-        req.reason,
-      );
+    const hostResolver = this.pendingHostApprovals.get(approval.id);
+    if (hostResolver) {
+      this.pendingHostApprovals.delete(approval.id);
+      hostResolver({ decision: req.decision, reason: req.reason });
     } else {
-      const vmDriver = this.vmSessions.get(approval.sessionId);
-      if (vmDriver?.claude) {
-        vmDriver.claude.respondToToolApproval(approval.id, req.decision, {
-          updatedInput: req.updatedInput,
-          reason: req.reason,
-        });
-      } else if (vmDriver?.codex) {
-        vmDriver.codex.respondToApproval(approval.id, req.decision);
-      } else {
-        this.deps.cliWorker?.postMessage({
-          type: "approval_decision",
+      // Handle rw -> rwd folder upgrade when user grants upgrade_rwd
+      if (req.decision === "upgrade_rwd" && approval.mountId) {
+        await this.updateFolderMountMode({
           sessionId: approval.sessionId,
-          approvalId: approval.id,
-          decision: req.decision,
-          reason: req.reason,
-          updatedInput: req.updatedInput,
-        });
+          mountId: approval.mountId,
+          mode: "rwd",
+        }).catch(() => undefined);
+      }
+
+      if (approval.kind === "mcp_mutating") {
+        await this.deps.opsDaemon.decideMcpApproval(
+          approval.id,
+          req.decision,
+          req.reason,
+        );
+      } else {
+        const vmDriver = this.vmSessions.get(approval.sessionId);
+        if (vmDriver?.claude) {
+          vmDriver.claude.respondToToolApproval(approval.id, req.decision, {
+            updatedInput: req.updatedInput,
+            reason: req.reason,
+          });
+        } else if (vmDriver?.codex) {
+          vmDriver.codex.respondToApproval(approval.id, req.decision);
+        } else {
+          this.deps.cliWorker?.postMessage({
+            type: "approval_decision",
+            sessionId: approval.sessionId,
+            approvalId: approval.id,
+            decision: req.decision,
+            reason: req.reason,
+            updatedInput: req.updatedInput,
+          });
+        }
       }
     }
 
@@ -1148,26 +1385,29 @@ export class CoworkManager {
   /* ------------------------------------------------------------------------ */
 
   listMcpServers(): McpServerConfig[] {
-    const builtInEndpoint = this.deps.opsDaemon.getBuiltInMcpEndpoint();
-    const builtIn: McpServerConfig = {
-      id: "navis-builtin",
-      name: "Navis 内置 MCP",
-      transport: "http",
-      url: builtInEndpoint?.url ?? "http://127.0.0.1/mcp（ops-daemon 待机中）",
-      envKeys: [],
-      enabled: true,
-      builtIn: true,
-      status: builtInEndpoint ? "connected" : "stopped",
-      toolCount: builtInEndpoint ? 5 : 0,
-    };
-    return [builtIn, ...Array.from(this.mcpServers.values())];
+    return Array.from(this.mcpServers.values());
   }
 
   addMcpServer(req: AddMcpServerRequest): McpServerConfig {
+    const trimmedName = req.name.trim();
+    if (!trimmedName) {
+      throw new Error("MCP 服务名称不能为空");
+    }
+    if (RESERVED_INTERNAL_MCP_NAMES.has(trimmedName.toLowerCase())) {
+      throw new Error(
+        `名称「${trimmedName}」为系统保留标识，请更换其他服务名称`,
+      );
+    }
+    for (const existing of this.mcpServers.values()) {
+      if (existing.name.toLowerCase() === trimmedName.toLowerCase()) {
+        throw new Error(`已存在同名 MCP 服务：${trimmedName}`);
+      }
+    }
+
     const id = `mcp-${randomUUID().slice(0, 8)}`;
     const srv: McpServerConfig = {
       id,
-      name: req.name,
+      name: trimmedName,
       transport: req.transport,
       command: req.command,
       args: req.args,
@@ -1177,9 +1417,10 @@ export class CoworkManager {
       builtIn: false,
       status: "starting",
       toolCount: 0,
+      tools: [],
     };
     this.mcpServers.set(id, srv);
-    if (req.env) {
+    if (req.env && Object.keys(req.env).length > 0) {
       this.mcpSecrets.set(id, req.env);
     }
     this.saveMcpServers();
@@ -1194,17 +1435,16 @@ export class CoworkManager {
       url: srv.url,
       env: req.env,
     });
+    this.syncExternalMcpServersToLiveClaudeSessions();
     return { ...srv };
   }
 
   removeMcpServer(serverId: string): { ok: boolean } {
-    if (serverId === "navis-builtin") {
-      throw new Error("无法移除 Navis 内置 MCP 服务");
-    }
     this.deps.mcpWorker?.postMessage({ type: "stop_server", serverId });
     this.mcpServers.delete(serverId);
     this.mcpSecrets.delete(serverId);
     this.saveMcpServers();
+    this.syncExternalMcpServersToLiveClaudeSessions();
     return { ok: true };
   }
 
@@ -1214,6 +1454,7 @@ export class CoworkManager {
     srv.enabled = enabled;
     if (enabled) {
       srv.status = "starting";
+      srv.lastError = undefined;
       this.deps.mcpWorker?.postMessage({
         type: "start_server",
         serverId: srv.id,
@@ -1226,9 +1467,36 @@ export class CoworkManager {
       });
     } else {
       srv.status = "stopped";
+      srv.toolCount = 0;
+      srv.tools = [];
+      srv.lastError = undefined;
       this.deps.mcpWorker?.postMessage({ type: "stop_server", serverId: srv.id });
     }
     this.saveMcpServers();
+    this.syncExternalMcpServersToLiveClaudeSessions();
+    return { ...srv };
+  }
+
+  reloadMcpServer(serverId: string): McpServerConfig {
+    const srv = this.mcpServers.get(serverId);
+    if (!srv) throw new Error(`未找到 MCP 服务：${serverId}`);
+    srv.enabled = true;
+    srv.status = "starting";
+    srv.toolCount = 0;
+    srv.tools = [];
+    srv.lastError = undefined;
+    this.deps.mcpWorker?.postMessage({
+      type: "reload_server",
+      serverId: srv.id,
+      name: srv.name,
+      transport: srv.transport,
+      command: srv.command,
+      args: srv.args,
+      url: srv.url,
+      env: this.mcpSecrets.get(srv.id),
+    });
+    this.saveMcpServers();
+    this.syncExternalMcpServersToLiveClaudeSessions();
     return { ...srv };
   }
 
@@ -1289,7 +1557,7 @@ export class CoworkManager {
       title: `[定时任务] ${item.name}`,
       harness: item.harness,
       profileId: item.profileId,
-      permissionMode: item.readOnly ? "plan" : "ask",
+      permissionMode: item.readOnly ? "ask" : "auto",
     });
     item.lastSessionId = session.id;
     this.saveSchedules();
@@ -1463,6 +1731,15 @@ export class CoworkManager {
       clearInterval(this.scheduleTicker);
       this.scheduleTicker = null;
     }
+    for (const [id, resolve] of this.pendingHostApprovals.entries()) {
+      this.pendingHostApprovals.delete(id);
+      resolve({ decision: "deny", reason: "Navis 正在退出" });
+    }
+    for (const [rpcId, pending] of this.pendingMcpWorkerRpcs.entries()) {
+      this.pendingMcpWorkerRpcs.delete(rpcId);
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Navis 正在退出"));
+    }
     for (const watcher of this.outputWatchers.values()) {
       watcher.close();
     }
@@ -1518,6 +1795,9 @@ export class CoworkManager {
         return;
       }
       case "text.delta": {
+        if (last && last.kind === "thinking" && last.streaming) {
+          this.finalizeStreamingEntries(session, event.timestamp);
+        }
         if (last && last.kind === "text") {
           last.text += event.delta;
           last.streaming = true;
@@ -1542,13 +1822,14 @@ export class CoworkManager {
             kind: "thinking",
             text: event.delta,
             streaming: true,
+            startedAt: event.timestamp,
             timestamp: event.timestamp,
           });
         }
         return;
       }
       case "tool.call": {
-        this.finalizeStreamingEntries(session);
+        this.finalizeStreamingEntries(session, event.timestamp);
         const entry: TimelineEntry = {
           id: `tl-${randomUUID().slice(0, 8)}`,
           kind: "tool",
@@ -1678,7 +1959,7 @@ export class CoworkManager {
         return;
       }
       case "turn.done": {
-        this.finalizeStreamingEntries(session);
+        this.finalizeStreamingEntries(session, event.timestamp);
         // Append finalized assistant text blocks to transcript
         for (const item of session.timeline.slice(-3)) {
           if (item.kind === "text") {
@@ -1711,7 +1992,7 @@ export class CoworkManager {
         return;
       }
       case "error": {
-        this.finalizeStreamingEntries(session);
+        this.finalizeStreamingEntries(session, event.timestamp);
         const localizedMessage = localizeWorkerError(event.code, event.message);
         event.message = localizedMessage;
         const entry: TimelineEntry = {
@@ -1756,9 +2037,21 @@ export class CoworkManager {
     return approval;
   }
 
-  private finalizeStreamingEntries(session: CoworkSession): void {
+  private finalizeStreamingEntries(
+    session: CoworkSession,
+    endTimestamp?: string,
+  ): void {
+    const endMs = endTimestamp ? Date.parse(endTimestamp) : Date.now();
     for (const item of session.timeline) {
-      if ((item.kind === "text" || item.kind === "thinking") && item.streaming) {
+      if (item.kind === "thinking" && item.streaming) {
+        item.streaming = false;
+        if (item.durationMs === undefined) {
+          const startMs = Date.parse(item.startedAt ?? item.timestamp);
+          if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+            item.durationMs = endMs - startMs;
+          }
+        }
+      } else if (item.kind === "text" && item.streaming) {
         item.streaming = false;
       }
     }
@@ -1803,7 +2096,172 @@ export class CoworkManager {
       "- Mounted Host Folders:",
       mountLines,
       "Respect mount modes strictly: RO = read-only, RW = read/write without delete, RWD = full read/write/delete.",
+      "- Built-in Cowork Tools: call `present_files` to surface final deliverables in the user's Outputs drawer; call `request_cowork_directory` when you need access to a new host folder; call `allow_cowork_file_delete` before deleting files in an RW mount.",
     ].join("\n");
+  }
+
+  private buildClaudeMcpLaunchConfig(): {
+    sdkMcpServers: string[];
+    sdkMcpServerManifests: Record<string, unknown>;
+    fallbackMcpServers?: Record<string, unknown>;
+  } {
+    const sdkMcpServers = this.internalMcp.listServerNames();
+    const sdkMcpServerManifests = this.internalMcp.captureManifests();
+    const fallback: Record<string, unknown> = {};
+
+    for (const srv of this.mcpServers.values()) {
+      if (!srv.enabled) continue;
+      if (this.deps.mcpWorker) {
+        sdkMcpServers.push(srv.name);
+      } else if (srv.transport === "http" && srv.url) {
+        fallback[srv.name] = { type: "http", url: srv.url };
+      } else if (srv.transport === "stdio" && srv.command) {
+        fallback[srv.name] = {
+          type: "stdio",
+          command: srv.command,
+          args: srv.args ?? [],
+          env: this.mcpSecrets.get(srv.id) ?? {},
+        };
+      }
+    }
+
+    return {
+      sdkMcpServers,
+      sdkMcpServerManifests,
+      ...(Object.keys(fallback).length > 0 ? { fallbackMcpServers: fallback } : {}),
+    };
+  }
+
+  private syncExternalMcpServersToLiveClaudeSessions(): void {
+    const servers: Record<string, unknown> = {};
+    for (const name of this.internalMcp.listServerNames()) {
+      servers[name] = { type: "sdk", name };
+    }
+    for (const srv of this.mcpServers.values()) {
+      if (!srv.enabled) continue;
+      if (this.deps.mcpWorker) {
+        servers[srv.name] = { type: "sdk", name: srv.name };
+      } else if (srv.transport === "http" && srv.url) {
+        servers[srv.name] = { type: "http", url: srv.url };
+      } else if (srv.transport === "stdio" && srv.command) {
+        servers[srv.name] = {
+          type: "stdio",
+          command: srv.command,
+          args: srv.args ?? [],
+          env: this.mcpSecrets.get(srv.id) ?? {},
+        };
+      }
+    }
+
+    for (const [sessionId, drv] of this.vmSessions.entries()) {
+      if (drv.claude && drv.claude.isInitialized) {
+        void drv.claude.sendMcpSetServers(servers).catch(() => undefined);
+      }
+      void sessionId;
+    }
+    for (const sessionId of this.runningCliSessions) {
+      const session = this.sessions.get(sessionId);
+      if (session?.harness === "claude") {
+        this.deps.cliWorker?.postMessage({
+          type: "mcp_set_servers",
+          sessionId,
+          servers,
+        });
+      }
+    }
+  }
+
+  private requestHostApproval(
+    approval: PendingApproval,
+  ): Promise<{ decision: ApprovalDecision; reason?: string }> {
+    const session = this.sessions.get(approval.sessionId);
+    if (!session) {
+      return Promise.resolve({ decision: "deny", reason: "会话不存在" });
+    }
+    const localized = localizeApproval(approval);
+    return new Promise((resolve) => {
+      this.pendingApprovals.set(localized.id, localized);
+      this.pendingHostApprovals.set(localized.id, resolve);
+      session.pendingApprovals = this.countPendingForSession(session.id);
+      session.status = "waiting_approval";
+      this.persistSession(session);
+      this.deps.broadcastEvent({
+        type: "approval.requested",
+        sessionId: localized.sessionId,
+        timestamp: localized.createdAt,
+        approval: localized,
+      });
+    });
+  }
+
+  private handleFilesPresented(
+    sessionId: string,
+    presentedPaths: string[],
+  ): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    const outputs = this.scanOutputs(sessionId);
+    session.outputs = outputs;
+    session.outputCount = outputs.length;
+    session.updatedAt = new Date().toISOString();
+    this.persistSession(session);
+    this.deps.broadcastEvent({
+      type: "output.updated",
+      sessionId,
+      timestamp: session.updatedAt,
+      outputs,
+      presentedPaths,
+    });
+  }
+
+  async handleSessionMcpMessage(
+    sessionId: string,
+    serverName: string,
+    message: unknown,
+  ): Promise<unknown> {
+    if (this.internalMcp.has(serverName)) {
+      return this.internalMcp.dispatch({ sessionId }, serverName, message);
+    }
+
+    const external = Array.from(this.mcpServers.values()).find(
+      (s) => s.enabled && s.name === serverName,
+    );
+    const reqId =
+      message && typeof message === "object" && "id" in message
+        ? ((message as { id?: unknown }).id ?? null)
+        : null;
+
+    if (!external || !this.deps.mcpWorker) {
+      return {
+        jsonrpc: "2.0",
+        id: reqId,
+        error: {
+          code: -32601,
+          message: `MCP server "${serverName}" is not available`,
+        },
+      };
+    }
+
+    const rpcId = `mcp-rpc-${randomUUID()}`;
+    const rpcPayload =
+      message && typeof message === "object"
+        ? (message as Record<string, unknown>)
+        : {};
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingMcpWorkerRpcs.delete(rpcId);
+        reject(new Error(`MCP proxy timeout on "${serverName}"`));
+      }, 35_000);
+
+      this.pendingMcpWorkerRpcs.set(rpcId, { resolve, reject, timer });
+      this.deps.mcpWorker!.postMessage({
+        type: "mcp_rpc",
+        rpcId,
+        serverId: external.id,
+        message: rpcPayload,
+      });
+    });
   }
 
   private buildSessionMcpConfig(
@@ -1945,6 +2403,7 @@ export class CoworkManager {
         const parsed = JSON.parse(
           fs.readFileSync(metaPath, "utf8"),
         ) as CoworkSession;
+        parsed.permissionMode = normalizePermissionMode(parsed.permissionMode);
         parsed.status = "idle";
         parsed.pendingApprovals = 0;
         this.sessions.set(parsed.id, parsed);
@@ -1965,7 +2424,11 @@ export class CoworkManager {
       ) as McpServerConfig[];
       for (const srv of list) {
         if (srv?.id && !srv.builtIn) {
-          this.mcpServers.set(srv.id, { ...srv, status: "stopped" });
+          this.mcpServers.set(srv.id, {
+            ...srv,
+            tools: Array.isArray(srv.tools) ? srv.tools : [],
+            status: "stopped",
+          });
         }
       }
     } catch {

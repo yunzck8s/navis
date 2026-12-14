@@ -784,4 +784,191 @@ func TestTranslateAnthropicServerToolsAndEmptySchemas(t *testing.T) {
 	}
 }
 
+func TestOpenAIChatReasoningToAnthropicThinkingJSONAndSSE(t *testing.T) {
+	gw, st, _ := newTestGateway(t)
+	ctx := context.Background()
+
+	var seenHistoryReqBody string
+	fakeOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		seenHistoryReqBody = string(bodyBytes)
+		var req struct {
+			Stream bool   `json:"stream"`
+			Model  string `json:"model"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(bodyBytes, &req)
+
+		mode := ""
+		if len(req.Messages) > 0 {
+			mode = req.Messages[len(req.Messages)-1].Content
+		}
+
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			if mode == "json-think-tag" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":    "chatcmpl_tag",
+					"model": req.Model,
+					"choices": []map[string]any{{
+						"index": 0,
+						"message": map[string]any{
+							"role":    "assistant",
+							"content": "<think>Inspecting kubeconfig</think>\n\nCluster is healthy.",
+						},
+						"finish_reason": "stop",
+					}},
+					"usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 20},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "chatcmpl_rc",
+				"model": req.Model,
+				"choices": []map[string]any{{
+					"index": 0,
+					"message": map[string]any{
+						"role":              "assistant",
+						"reasoning_content": "Step 1: check pods.",
+						"content":           "All pods running.",
+					},
+					"finish_reason": "stop",
+				}},
+				"usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 20},
+			})
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		var chunks []string
+		switch mode {
+		case "sse-reasoning-content":
+			chunks = []string{
+				`{"id":"c1","model":"MiniMax-M4","choices":[{"index":0,"delta":{"reasoning_content":"Checking "}}]}`,
+				`{"id":"c1","model":"MiniMax-M4","choices":[{"index":0,"delta":{"reasoning_content":"k6 nodes."}}]}`,
+				`{"id":"c1","model":"MiniMax-M4","choices":[{"index":0,"delta":{"content":"Done."}}]}`,
+				`{"id":"c1","model":"MiniMax-M4","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"kubectl\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			}
+		case "sse-reasoning-details":
+			chunks = []string{
+				`{"id":"c2","model":"MiniMax-M4","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","text":"MiniMax reasoning step"}]}}]}`,
+				`{"id":"c2","model":"MiniMax-M4","choices":[{"index":0,"delta":{"content":"Answer."},"finish_reason":"stop"}]}`,
+			}
+		case "sse-think-tag":
+			chunks = []string{
+				`{"id":"c3","model":"MiniMax-M4","choices":[{"index":0,"delta":{"content":"<th"}}]}`,
+				`{"id":"c3","model":"MiniMax-M4","choices":[{"index":0,"delta":{"content":"ink>思考"}}]}`,
+				`{"id":"c3","model":"MiniMax-M4","choices":[{"index":0,"delta":{"content":"中</thi"}}]}`,
+				`{"id":"c3","model":"MiniMax-M4","choices":[{"index":0,"delta":{"content":"nk>\n\n正文内容"}}]}`,
+				`{"id":"c3","model":"MiniMax-M4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			}
+		}
+		for _, c := range chunks {
+			fmt.Fprintf(w, "data: %s\n\n", c)
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer fakeOpenAI.Close()
+
+	if err := st.UpsertProfile(ctx, store.ModelProfile{
+		ID:         "minimax-oai",
+		Name:       "MiniMax OAI",
+		Track:      store.TrackCodingPlan,
+		Provider:   "minimax",
+		Protocol:   store.ProtocolOpenAIChat,
+		BaseURL:    fakeOpenAI.URL + "/v1",
+		Model:      "MiniMax-M4",
+		AuthHeader: store.AuthBearer,
+		APIKey:     "sk-mm-oai",
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	lease, err := gw.IssueLease(ctx, "minimax-oai", "sess-think")
+	if err != nil {
+		t.Fatalf("IssueLease: %v", err)
+	}
+	gwSrv := httptest.NewServer(gw.Handler())
+	defer gwSrv.Close()
+
+	postAnth := func(body string) []byte {
+		req, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/proxy/minimax-oai/v1/messages", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+lease.Token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST proxy: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status %d: %s", resp.StatusCode, b)
+		}
+		return b
+	}
+
+	// 1. Non-stream reasoning_content + history thinking block ignored cleanly
+	rawRC := postAnth(`{
+		"model":"MiniMax-M4",
+		"max_tokens":512,
+		"messages":[
+			{"role":"assistant","content":[{"type":"thinking","thinking":"prior secret thought"},{"type":"text","text":"prior reply"}]},
+			{"role":"user","content":"json-rc"}
+		]
+	}`)
+	if strings.Contains(seenHistoryReqBody, "prior secret thought") {
+		t.Fatalf("expected prior thinking block to be ignored in OpenAI request, got: %s", seenHistoryReqBody)
+	}
+	var respRC struct {
+		Content []anthropicBlock `json:"content"`
+	}
+	if err := json.Unmarshal(rawRC, &respRC); err != nil {
+		t.Fatalf("decode respRC: %v", err)
+	}
+	if len(respRC.Content) != 2 || respRC.Content[0].Type != "thinking" || respRC.Content[0].Thinking != "Step 1: check pods." || respRC.Content[1].Type != "text" || respRC.Content[1].Text != "All pods running." {
+		t.Fatalf("unexpected non-stream reasoning_content blocks: %+v", respRC.Content)
+	}
+
+	// 2. Non-stream <think> tag split
+	rawTag := postAnth(`{"model":"MiniMax-M4","max_tokens":512,"messages":[{"role":"user","content":"json-think-tag"}]}`)
+	var respTag struct {
+		Content []anthropicBlock `json:"content"`
+	}
+	if err := json.Unmarshal(rawTag, &respTag); err != nil {
+		t.Fatalf("decode respTag: %v", err)
+	}
+	if len(respTag.Content) != 2 || respTag.Content[0].Type != "thinking" || respTag.Content[0].Thinking != "Inspecting kubeconfig" || respTag.Content[1].Type != "text" || respTag.Content[1].Text != "Cluster is healthy." {
+		t.Fatalf("unexpected non-stream <think> blocks: %+v", respTag.Content)
+	}
+
+	// 3. SSE reasoning_content -> thinking_delta -> block stop -> text_delta -> tool_use
+	sseRC := string(postAnth(`{"model":"MiniMax-M4","max_tokens":512,"stream":true,"messages":[{"role":"user","content":"sse-reasoning-content"}]}`))
+	thinkIdx := strings.Index(sseRC, `"type":"thinking_delta"`)
+	stopIdx := strings.Index(sseRC, `"index":0,"type":"content_block_stop"`)
+	textIdx := strings.Index(sseRC, `"type":"text_delta"`)
+	toolIdx := strings.Index(sseRC, `"type":"tool_use"`)
+	if thinkIdx < 0 || stopIdx < 0 || textIdx < 0 || toolIdx < 0 || !(thinkIdx < stopIdx && stopIdx < textIdx && textIdx < toolIdx) {
+		t.Fatalf("unexpected SSE reasoning_content order:\n%s", sseRC)
+	}
+	if !strings.Contains(sseRC, `"thinking":"Checking "`) || !strings.Contains(sseRC, `"thinking":"k6 nodes."`) {
+		t.Fatalf("missing thinking delta text:\n%s", sseRC)
+	}
+
+	// 4. SSE reasoning_details (MiniMax format)
+	sseDetails := string(postAnth(`{"model":"MiniMax-M4","max_tokens":512,"stream":true,"messages":[{"role":"user","content":"sse-reasoning-details"}]}`))
+	if !strings.Contains(sseDetails, `"type":"thinking_delta"`) || !strings.Contains(sseDetails, `MiniMax reasoning step`) || !strings.Contains(sseDetails, `Answer.`) {
+		t.Fatalf("unexpected SSE reasoning_details:\n%s", sseDetails)
+	}
+
+	// 5. SSE split <think>...</think> across chunks
+	sseTag := string(postAnth(`{"model":"MiniMax-M4","max_tokens":512,"stream":true,"messages":[{"role":"user","content":"sse-think-tag"}]}`))
+	if strings.Contains(sseTag, "<think>") || strings.Contains(sseTag, "</think>") {
+		t.Fatalf("SSE output leaked <think> tags:\n%s", sseTag)
+	}
+	if !strings.Contains(sseTag, `"thinking":"思考"`) || !strings.Contains(sseTag, `"thinking":"中"`) || !strings.Contains(sseTag, `"text":"正文内容"`) {
+		t.Fatalf("unexpected SSE split <think> output:\n%s", sseTag)
+	}
+}
+
 

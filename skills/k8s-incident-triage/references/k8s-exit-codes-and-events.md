@@ -29,6 +29,6 @@
 
 | Classification | Examples | Policy Gate |
 | --- | --- | --- |
-| Read-Only | `ops_cluster_health`, `mock_list_pods`, pod describe/events/logs, endpoint/policy inspection | Allowed immediately |
-| Mutating | `ops_apply_manifest`, `kubectl rollout restart`, scaling replicas, patching resource limits | **Requires Navis HITL approval** |
+| Read-Only | `kubectl get/describe/logs/events`, kubeconfig context inspection, endpoint/policy inspection | Allowed immediately |
+| Mutating | `kubectl apply/patch`, `kubectl rollout restart`, scaling replicas, patching resource limits | **Requires Navis HITL approval** |
 | Destructive | Pod/PVC/Namespace deletion, node drain/delete, cluster-wide RBAC changes | **Requires explicit Navis HITL approval + rollback note** |

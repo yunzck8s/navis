@@ -22,6 +22,7 @@ import {
   FetchProfileModelsRequestSchema,
   OpenPathRequestSchema,
   ReadOutputPreviewRequestSchema,
+  ReloadMcpServerRequestSchema,
   RemoveMcpServerRequestSchema,
   SaveModelProfileRequestSchema,
   ScheduleIdRequestSchema,
@@ -32,6 +33,7 @@ import {
   SetExecutionModeRequestSchema,
   SetPermissionModeRequestSchema,
   SetSessionModelRequestSchema,
+  SetThinkingConfigRequestSchema,
   TestModelProfileRequestSchema,
   ToggleMcpServerRequestSchema,
   ToggleScheduleRequestSchema,
@@ -223,6 +225,11 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   registerHandler(EIPC_CHANNELS.cowork.setPermissionMode, (_evt, raw) => {
     const req = SetPermissionModeRequestSchema.parse(raw);
     return cowork.setPermissionMode(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.setThinkingConfig, (_evt, raw) => {
+    const req = SetThinkingConfigRequestSchema.parse(raw);
+    return cowork.setThinkingConfig(req);
   });
 
   registerHandler(EIPC_CHANNELS.cowork.addFolderMount, (_evt, raw) => {
@@ -433,6 +440,11 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   registerHandler(EIPC_CHANNELS.mcp.toggleServer, (_evt, raw) => {
     const req = ToggleMcpServerRequestSchema.parse(raw);
     return cowork.toggleMcpServer(req.serverId, req.enabled);
+  });
+
+  registerHandler(EIPC_CHANNELS.mcp.reloadServer, (_evt, raw) => {
+    const req = ReloadMcpServerRequestSchema.parse(raw);
+    return cowork.reloadMcpServer(req.serverId);
   });
 
   /* ------------------------------------------------------------------------ */

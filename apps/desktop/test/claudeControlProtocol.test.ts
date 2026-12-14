@@ -3,6 +3,7 @@ import type { CoworkEvent } from "@navis/ipc-contract";
 import {
   buildClaudeCliArgs,
   ClaudeControlProtocol,
+  isSafeReadOnlyBashCommand,
 } from "../src/workers/protocol/claudeControlProtocol.js";
 import { CodexAppServerProtocol } from "../src/workers/protocol/codexAppServerProtocol.js";
 
@@ -10,7 +11,7 @@ describe("ClaudeControlProtocol bidirectional stream-json engine", () => {
   it("builds full Claude Desktop Cowork CLI arguments", () => {
     const args = buildClaudeCliArgs({
       model: "claude-sonnet-4-5",
-      permissionMode: "auto-edit",
+      permissionMode: "auto",
       resumeSessionId: "cli-sess-42",
       mcpConfigPath: "/tmp/navis-mcp.json",
     });
@@ -25,9 +26,88 @@ describe("ClaudeControlProtocol bidirectional stream-json engine", () => {
     expect(args).toContain("--replay-user-messages");
     expect(args).toContain("--permission-prompt-tool=stdio");
     expect(args).toContain("--permission-mode");
-    expect(args).toContain("acceptEdits");
+    expect(args).toContain("auto");
+    expect(args).toContain("--allow-dangerously-skip-permissions");
     expect(args).toContain("--resume");
     expect(args).toContain("cli-sess-42");
+
+    const bypassArgs = buildClaudeCliArgs({
+      permissionMode: "bypass",
+    });
+    expect(bypassArgs).toContain("bypassPermissions");
+    expect(bypassArgs).toContain("--allow-dangerously-skip-permissions");
+
+    const adaptiveArgs = buildClaudeCliArgs({
+      permissionMode: "ask",
+      thinkingEnabled: true,
+      thinkingEffort: "high",
+    });
+    expect(adaptiveArgs).toContain("--thinking=adaptive");
+    expect(adaptiveArgs).toContain("--thinking-display");
+    expect(adaptiveArgs).toContain("summarized");
+    expect(adaptiveArgs).toContain("--effort");
+    expect(adaptiveArgs).toContain("high");
+
+    const disabledArgs = buildClaudeCliArgs({
+      permissionMode: "ask",
+      thinkingEnabled: false,
+      thinkingEffort: "med",
+    });
+    expect(disabledArgs).toContain("--thinking=disabled");
+    expect(disabledArgs).not.toContain("--effort");
+  });
+
+  it("sends apply_flag_settings and set_max_thinking_tokens on live thinking toggle", async () => {
+    const outbound: Array<Record<string, unknown>> = [];
+    const proto = new ClaudeControlProtocol("cw-test-think", {
+      writeLine: (line) => outbound.push(JSON.parse(line) as Record<string, unknown>),
+      emitEvent: () => undefined,
+    });
+
+    const pEnable = proto.sendThinkingConfig(true, "max");
+    expect(outbound).toHaveLength(1);
+    const req1 = outbound[0] as { request_id: string; request: Record<string, unknown> };
+    expect(req1.request).toEqual({
+      subtype: "apply_flag_settings",
+      settings: { effortLevel: "max" },
+    });
+    proto.handleLine(
+      JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: req1.request_id, response: {} },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(outbound).toHaveLength(2);
+    const req2 = outbound[1] as { request_id: string; request: Record<string, unknown> };
+    expect(req2.request).toEqual({
+      subtype: "set_max_thinking_tokens",
+      max_thinking_tokens: null,
+      thinking_display: "summarized",
+    });
+    proto.handleLine(
+      JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: req2.request_id, response: {} },
+      }),
+    );
+    await pEnable;
+
+    const pDisable = proto.sendThinkingConfig(false, "med");
+    expect(outbound).toHaveLength(3);
+    const req3 = outbound[2] as { request_id: string; request: Record<string, unknown> };
+    expect(req3.request).toEqual({
+      subtype: "set_max_thinking_tokens",
+      max_thinking_tokens: 0,
+      thinking_display: "omitted",
+    });
+    proto.handleLine(
+      JSON.stringify({
+        type: "control_response",
+        response: { subtype: "success", request_id: req3.request_id, response: {} },
+      }),
+    );
+    await pDisable;
   });
 
   it("handles initialize handshake, can_use_tool approvals, elicitation dialogs, subagents, and interrupt", async () => {
@@ -331,5 +411,114 @@ describe("CodexAppServerProtocol JSON-RPC engine", () => {
       true,
     );
     expect(events.some((e) => e.type === "turn.done" && !e.isError)).toBe(true);
+  });
+
+  it("classifies read-only vs risky Bash commands and gates can_use_tool by ask/auto/bypass modes", async () => {
+    // 1. Safe read-only Bash inspection queries
+    expect(isSafeReadOnlyBashCommand("kubectl config get-contexts 2>&1 | head -50")).toBe(true);
+    expect(isSafeReadOnlyBashCommand("kubectl --context ms get nodes -o wide")).toBe(true);
+    expect(
+      isSafeReadOnlyBashCommand(
+        'echo "=== PODS ==="; kubectl -n vmks get deploy,sts 2>&1 | grep -i vm',
+      ),
+    ).toBe(true);
+    expect(isSafeReadOnlyBashCommand("helm list -A")).toBe(true);
+    expect(isSafeReadOnlyBashCommand("git status && git log -n 5")).toBe(true);
+
+    // 2. Risky / mutating commands must fail closed
+    expect(isSafeReadOnlyBashCommand("kubectl --context ms delete pod foo")).toBe(false);
+    expect(isSafeReadOnlyBashCommand("kubectl exec my-pod -- sh")).toBe(false);
+    expect(isSafeReadOnlyBashCommand("rm -rf /tmp/x")).toBe(false);
+    expect(isSafeReadOnlyBashCommand("echo bad > /etc/hosts")).toBe(false);
+    expect(isSafeReadOnlyBashCommand("sed -i 's/a/b/' file.txt")).toBe(false);
+    expect(isSafeReadOnlyBashCommand("curl -X POST https://api.example.com")).toBe(false);
+    expect(isSafeReadOnlyBashCommand("kubectl get pods $(whoami)")).toBe(false);
+
+    // 3. Protocol can_use_tool enforcement across ask / auto / bypass
+    const sent: Array<Record<string, unknown>> = [];
+    const events: CoworkEvent[] = [];
+    const proto = new ClaudeControlProtocol("cw-perm-test", {
+      writeLine: (line) => sent.push(JSON.parse(line) as Record<string, unknown>),
+      emitEvent: (ev) => events.push(ev),
+      initialPermissionMode: "auto",
+    });
+
+    // Safe kubectl query in `auto` mode -> auto-allows without approval.requested
+    proto.handleLine(
+      JSON.stringify({
+        type: "control_request",
+        request_id: "req-safe-1",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: "kubectl --context ms get nodes -o wide" },
+        },
+      }),
+    );
+    expect(events.filter((e) => e.type === "approval.requested")).toHaveLength(0);
+    expect(sent.at(-1)).toMatchObject({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: "req-safe-1",
+        response: { behavior: "allow" },
+      },
+    });
+
+    // Risky kubectl delete in `auto` mode -> emits approval.requested
+    proto.handleLine(
+      JSON.stringify({
+        type: "control_request",
+        request_id: "req-risk-1",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: "kubectl --context ms delete pod bad-pod" },
+        },
+      }),
+    );
+    expect(events.filter((e) => e.type === "approval.requested")).toHaveLength(1);
+
+    // Switch mid-session to `bypass` -> even risky delete auto-approves immediately
+    void proto.sendSetPermissionMode("bypass");
+    expect(sent.at(-1)).toMatchObject({
+      type: "control_request",
+      request: { subtype: "set_permission_mode", mode: "bypassPermissions" },
+    });
+    proto.handleLine(
+      JSON.stringify({
+        type: "control_request",
+        request_id: "req-risk-bypass",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: "kubectl --context ms delete pod bad-pod" },
+        },
+      }),
+    );
+    expect(events.filter((e) => e.type === "approval.requested")).toHaveLength(1);
+    expect(sent.at(-1)).toMatchObject({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: "req-risk-bypass",
+        response: { behavior: "allow" },
+      },
+    });
+
+    // Switch mid-session to `ask` -> even safe read query asks for approval
+    void proto.sendSetPermissionMode("ask");
+    proto.handleLine(
+      JSON.stringify({
+        type: "control_request",
+        request_id: "req-safe-ask",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: "kubectl get nodes" },
+        },
+      }),
+    );
+    expect(events.filter((e) => e.type === "approval.requested")).toHaveLength(2);
   });
 });

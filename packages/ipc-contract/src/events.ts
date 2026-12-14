@@ -1,6 +1,8 @@
 import { z } from "zod";
 import {
+  FolderMountSchema,
   HarnessKindSchema,
+  McpToolInfoSchema,
   OutputArtifactSchema,
   PendingApprovalSchema,
   PendingDialogSchema,
@@ -99,6 +101,23 @@ export const OutputUpdatedEventSchema = z.object({
   ...BaseEventFields,
   type: z.literal("output.updated"),
   outputs: z.array(OutputArtifactSchema),
+  presentedPaths: z.array(z.string()).optional(),
+});
+
+export const MountsUpdatedEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("mounts.updated"),
+  mounts: z.array(FolderMountSchema),
+});
+
+export const McpStatusEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("mcp.status"),
+  serverId: z.string(),
+  status: z.enum(["connected", "stopped", "error", "starting"]),
+  toolCount: z.number().int().nonnegative(),
+  tools: z.array(McpToolInfoSchema).default([]),
+  lastError: z.string().optional(),
 });
 
 export const TurnDoneEventSchema = z.object({
@@ -131,6 +150,8 @@ export const CoworkEventSchema = z.discriminatedUnion("type", [
   SubagentProgressEventSchema,
   SubagentDoneEventSchema,
   OutputUpdatedEventSchema,
+  MountsUpdatedEventSchema,
+  McpStatusEventSchema,
   TurnDoneEventSchema,
   ErrorEventSchema,
 ]);

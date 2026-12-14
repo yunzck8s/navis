@@ -35,6 +35,9 @@ const noopFallback: NavisPreloadApi = {
     setPermissionMode: async () => {
       throw new Error("未检测到桌面端通信通道");
     },
+    setThinkingConfig: async () => {
+      throw new Error("未检测到桌面端通信通道");
+    },
     addFolderMount: async () => {
       throw new Error("未检测到桌面端通信通道");
     },
@@ -139,6 +142,9 @@ const noopFallback: NavisPreloadApi = {
     },
     removeServer: async () => ({ ok: true }),
     toggleServer: async () => {
+      throw new Error("当前为预览模式");
+    },
+    reloadServer: async () => {
       throw new Error("当前为预览模式");
     },
   },

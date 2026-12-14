@@ -73,7 +73,7 @@ type Session struct {
 	Model          string          `json:"model"`
 	WorkspaceDir   string          `json:"workspaceDir"`
 	SandboxMode    string          `json:"sandboxMode"`    // vm | local
-	PermissionMode string          `json:"permissionMode"` // ask | auto-edit | plan
+	PermissionMode string          `json:"permissionMode"` // ask | auto | bypass
 	Status         string          `json:"status"`         // idle | running | waiting_approval | completed | error
 	MountsJSON     json.RawMessage `json:"mounts,omitempty"`
 	CreatedAt      time.Time       `json:"createdAt"`
@@ -513,7 +513,7 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 		sess.SandboxMode = "vm"
 	}
 	if sess.PermissionMode == "" {
-		sess.PermissionMode = "ask"
+		sess.PermissionMode = "auto"
 	}
 	if sess.Status == "" {
 		sess.Status = "idle"

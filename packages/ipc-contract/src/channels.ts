@@ -37,6 +37,7 @@ export const EIPC_CHANNELS = {
     interruptSession: eipcMessageChannel("cowork", "interruptSession"),
     setModel: eipcMessageChannel("cowork", "setModel"),
     setPermissionMode: eipcMessageChannel("cowork", "setPermissionMode"),
+    setThinkingConfig: eipcMessageChannel("cowork", "setThinkingConfig"),
     addFolderMount: eipcMessageChannel("cowork", "addFolderMount"),
     updateFolderMountMode: eipcMessageChannel("cowork", "updateFolderMountMode"),
     uploadFiles: eipcMessageChannel("cowork", "uploadFiles"),
@@ -79,6 +80,7 @@ export const EIPC_CHANNELS = {
     addServer: eipcMessageChannel("mcp", "addServer"),
     removeServer: eipcMessageChannel("mcp", "removeServer"),
     toggleServer: eipcMessageChannel("mcp", "toggleServer"),
+    reloadServer: eipcMessageChannel("mcp", "reloadServer"),
   },
   schedules: {
     listSchedules: eipcMessageChannel("schedules", "listSchedules"),

@@ -50,6 +50,37 @@ import { useAppStore, type SettingsTab } from "../store/useAppStore";
 import { AgentRoutingTab } from "./AgentRoutingTab";
 import { ModelSpecsTable } from "./ModelSpecsTable";
 
+type EditableProtocol = "anthropic" | "openai-chat" | "openai-responses";
+
+const EDITABLE_PROTOCOL_OPTIONS: Array<{
+  value: EditableProtocol;
+  label: string;
+}> = [
+  { value: "anthropic", label: "Anthropic 协议" },
+  { value: "openai-chat", label: "OpenAI Chat 兼容" },
+  { value: "openai-responses", label: "OpenAI Responses" },
+];
+
+function toEditableProtocol(
+  protocol: ModelProfile["protocol"],
+): EditableProtocol {
+  return protocol === "cli-native" ? "anthropic" : protocol;
+}
+
+function inferProtocolFromBaseUrl(
+  rawUrl: string,
+  current: EditableProtocol,
+): EditableProtocol {
+  const norm = rawUrl.trim().replace(/\/+$/, "").toLowerCase();
+  if (norm.endsWith("/anthropic") || norm.endsWith("/anthropic/v1")) {
+    return "anthropic";
+  }
+  if (norm.endsWith("/v1") && current === "anthropic") {
+    return "openai-chat";
+  }
+  return current;
+}
+
 function localizeCliNote(
   provider: "claude" | "codex",
   state?: CliAuthState,
@@ -205,6 +236,8 @@ export function SettingsModal() {
   // Edit state for an existing configured profile
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBaseUrl, setEditBaseUrl] = useState("");
+  const [editProtocol, setEditProtocol] =
+    useState<EditableProtocol>("anthropic");
   const [editModel, setEditModel] = useState("");
   const [editApiKey, setEditApiKey] = useState("");
   const [editSpecs, setEditSpecs] = useState<ModelCapabilitySpec[] | null>(null);
@@ -226,6 +259,8 @@ export function SettingsModal() {
     null,
   );
   const [tplBaseUrl, setTplBaseUrl] = useState("");
+  const [tplProtocol, setTplProtocol] =
+    useState<EditableProtocol>("anthropic");
   const [tplModel, setTplModel] = useState("");
   const [tplApiKey, setTplApiKey] = useState("");
   const [tplSaving, setTplSaving] = useState(false);
@@ -382,6 +417,7 @@ export function SettingsModal() {
   const openEditForm = (p: ModelProfile) => {
     setEditingId(p.id);
     setEditBaseUrl(p.baseUrl);
+    setEditProtocol(toEditableProtocol(p.protocol));
     setEditModel(p.model);
     setEditApiKey("");
     setEditSpecs(resolveInitialSpecs(p));
@@ -402,7 +438,7 @@ export function SettingsModal() {
         track: p.track,
         provider: p.provider,
         harness: p.harness,
-        protocol: p.protocol,
+        protocol: editProtocol,
         baseUrl: editBaseUrl.trim(),
         model: nextModel,
         availableModels:
@@ -439,7 +475,7 @@ export function SettingsModal() {
         track: p.track,
         harness: p.harness,
         provider: p.provider,
-        protocol: p.protocol,
+        protocol: editingId === p.id ? editProtocol : p.protocol,
         authHeader: p.authHeader,
         ...(editingId === p.id && editBaseUrl.trim()
           ? { baseUrl: editBaseUrl.trim() }
@@ -472,6 +508,7 @@ export function SettingsModal() {
     }
     setSelectedTemplateId(p.id);
     setTplBaseUrl(p.baseUrl);
+    setTplProtocol(toEditableProtocol(p.protocol));
     setTplModel(p.model);
     setTplApiKey("");
     setTplFetchedSpecs(resolveInitialSpecs(p));
@@ -487,7 +524,7 @@ export function SettingsModal() {
         track: selectedTemplate.track,
         harness: selectedTemplate.harness,
         provider: selectedTemplate.provider,
-        protocol: selectedTemplate.protocol,
+        protocol: tplProtocol,
         authHeader: selectedTemplate.authHeader,
         baseUrl: tplBaseUrl.trim() || selectedTemplate.baseUrl,
         apiKey: tplApiKey.trim() || undefined,
@@ -520,7 +557,7 @@ export function SettingsModal() {
         track: selectedTemplate.track,
         provider: selectedTemplate.provider,
         harness: selectedTemplate.harness,
-        protocol: selectedTemplate.protocol,
+        protocol: tplProtocol,
         baseUrl: tplBaseUrl.trim() || selectedTemplate.baseUrl,
         model: tplModel.trim() || selectedTemplate.model,
         availableModels:
@@ -1050,6 +1087,14 @@ export function SettingsModal() {
                               <span className="shrink-0">
                                 {formatContextWindow(defaultSpec.maxContextSize)}
                               </span>
+                              {!isSub && (
+                                <>
+                                  <span className="shrink-0">·</span>
+                                  <span className="shrink-0">
+                                    {getProtocolLabel(p.protocol)}
+                                  </span>
+                                </>
+                              )}
                               {p.baseUrl && (
                                 <>
                                   <span className="shrink-0">·</span>
@@ -1169,7 +1214,15 @@ export function SettingsModal() {
                                         <button
                                           key={rg.id}
                                           type="button"
-                                          onClick={() => setEditBaseUrl(rg.baseUrl)}
+                                          onClick={() => {
+                                            setEditBaseUrl(rg.baseUrl);
+                                            setEditProtocol((cur) =>
+                                              inferProtocolFromBaseUrl(
+                                                rg.baseUrl,
+                                                cur,
+                                              ),
+                                            );
+                                          }}
                                           className="rounded-md px-2 py-0.5 text-[11px] transition-colors"
                                           style={{
                                             boxShadow: active
@@ -1190,7 +1243,7 @@ export function SettingsModal() {
                                   </div>
                                 )}
 
-                                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                                   <div>
                                     <label
                                       className="mb-1 block text-[11px]"
@@ -1200,10 +1253,15 @@ export function SettingsModal() {
                                     </label>
                                     <input
                                       type="text"
+                                      data-testid={`edit-baseurl-input-${p.id}`}
                                       value={editBaseUrl}
-                                      onChange={(e) =>
-                                        setEditBaseUrl(e.target.value)
-                                      }
+                                      onChange={(e) => {
+                                        const nextUrl = e.target.value;
+                                        setEditBaseUrl(nextUrl);
+                                        setEditProtocol((cur) =>
+                                          inferProtocolFromBaseUrl(nextUrl, cur),
+                                        );
+                                      }}
                                       className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-[12px] outline-none select-text"
                                       style={{
                                         backgroundColor: "var(--bg-canvas)",
@@ -1211,6 +1269,38 @@ export function SettingsModal() {
                                         color: "var(--text-primary)",
                                       }}
                                     />
+                                  </div>
+                                  <div>
+                                    <label
+                                      className="mb-1 block text-[11px]"
+                                      style={{ color: "var(--text-muted)" }}
+                                    >
+                                      接口协议
+                                    </label>
+                                    <select
+                                      data-testid={`edit-protocol-select-${p.id}`}
+                                      value={editProtocol}
+                                      onChange={(e) =>
+                                        setEditProtocol(
+                                          e.target.value as EditableProtocol,
+                                        )
+                                      }
+                                      className="w-full rounded-lg border px-2.5 py-1.5 text-[12px] outline-none"
+                                      style={{
+                                        backgroundColor: "var(--bg-canvas)",
+                                        borderColor: "var(--border-default)",
+                                        color: "var(--text-primary)",
+                                      }}
+                                    >
+                                      {EDITABLE_PROTOCOL_OPTIONS.map((opt) => (
+                                        <option
+                                          key={opt.value}
+                                          value={opt.value}
+                                        >
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
                                   </div>
                                   <div>
                                     <label
@@ -1680,7 +1770,7 @@ export function SettingsModal() {
                               style={{ color: "var(--text-muted)" }}
                             >
                               {getProfileDescription(selectedTemplate)} ·{" "}
-                              {getProtocolLabel(selectedTemplate.protocol)}
+                              {getProtocolLabel(tplProtocol)}
                             </div>
                           </div>
                           <button
@@ -1709,7 +1799,15 @@ export function SettingsModal() {
                                   <button
                                     key={rg.id}
                                     type="button"
-                                    onClick={() => setTplBaseUrl(rg.baseUrl)}
+                                    onClick={() => {
+                                      setTplBaseUrl(rg.baseUrl);
+                                      setTplProtocol((cur) =>
+                                        inferProtocolFromBaseUrl(
+                                          rg.baseUrl,
+                                          cur,
+                                        ),
+                                      );
+                                    }}
                                     className="rounded-md px-2 py-0.5 text-[11px] transition-colors"
                                     style={{
                                       boxShadow: active
@@ -1731,7 +1829,7 @@ export function SettingsModal() {
                           </div>
                         )}
 
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                           <div>
                             <label
                               className="mb-1 block text-[11.5px]"
@@ -1742,7 +1840,13 @@ export function SettingsModal() {
                             <input
                               type="text"
                               value={tplBaseUrl}
-                              onChange={(e) => setTplBaseUrl(e.target.value)}
+                              onChange={(e) => {
+                                const nextUrl = e.target.value;
+                                setTplBaseUrl(nextUrl);
+                                setTplProtocol((cur) =>
+                                  inferProtocolFromBaseUrl(nextUrl, cur),
+                                );
+                              }}
                               className="w-full rounded-lg border px-3 py-1.5 font-mono text-[12px] outline-none select-text"
                               style={{
                                 backgroundColor: "var(--bg-canvas)",
@@ -1750,6 +1854,36 @@ export function SettingsModal() {
                                 color: "var(--text-primary)",
                               }}
                             />
+                          </div>
+
+                          <div>
+                            <label
+                              className="mb-1 block text-[11.5px]"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              接口协议
+                            </label>
+                            <select
+                              data-testid="template-protocol-select"
+                              value={tplProtocol}
+                              onChange={(e) =>
+                                setTplProtocol(
+                                  e.target.value as EditableProtocol,
+                                )
+                              }
+                              className="w-full rounded-lg border px-3 py-1.5 text-[12px] outline-none"
+                              style={{
+                                backgroundColor: "var(--bg-canvas)",
+                                borderColor: "var(--border-default)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              {EDITABLE_PROTOCOL_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
                           </div>
 
                           <div>
@@ -2025,13 +2159,11 @@ export function SettingsModal() {
                                 color: "var(--text-primary)",
                               }}
                             >
-                              <option value="anthropic">Anthropic 协议</option>
-                              <option value="openai-chat">
-                                OpenAI Chat 兼容
-                              </option>
-                              <option value="openai-responses">
-                                OpenAI Responses
-                              </option>
+                              {EDITABLE_PROTOCOL_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
                             </select>
                           </div>
                         </div>
@@ -2557,6 +2689,39 @@ export function SettingsModal() {
                         : "待机中"}
                     </p>
                   </div>
+                </div>
+
+                {/* Cowork In-Process SDK MCP Diagnostics */}
+                <div
+                  className="rounded-xl border px-4 py-3 text-[12px]"
+                  style={{
+                    backgroundColor: "var(--bg-elevated)",
+                    borderColor: "var(--border-subtle)",
+                  }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span
+                      className="font-medium"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      Cowork 内置工具信道
+                    </span>
+                    <span
+                      className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                      style={{
+                        backgroundColor: "var(--success-soft)",
+                        color: "var(--success)",
+                      }}
+                    >
+                      控制信道进程内托管（cowork · scheduled-tasks · skills）
+                    </span>
+                  </div>
+                  <p
+                    className="mt-1.5 text-[11.5px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    通过 Claude Code 控制流隧道（sdkMcpServers）零端口直连，仅承载工作区交付、目录挂载、定时任务与技能能力。
+                  </p>
                 </div>
 
                 {/* VM Bundle Disk Status */}

@@ -6,6 +6,7 @@ import type {
   PendingApproval,
   PendingDialog,
   PermissionMode,
+  ThinkingEffortLevel,
 } from "@navis/ipc-contract";
 
 export interface ClaudeSpawnOptions {
@@ -14,11 +15,32 @@ export interface ClaudeSpawnOptions {
   resumeSessionId?: string;
   mcpConfigPath?: string;
   appendSystemPrompt?: string;
+  thinkingEnabled?: boolean;
+  thinkingEffort?: ThinkingEffortLevel;
   extraArgs?: string[];
+}
+
+export function mapEffortToClaudeCli(
+  effort?: ThinkingEffortLevel,
+): "low" | "medium" | "high" | "max" {
+  switch (effort) {
+    case "min":
+    case "low":
+      return "low";
+    case "high":
+      return "high";
+    case "max":
+      return "max";
+    case "med":
+    default:
+      return "medium";
+  }
 }
 
 export interface ClaudeInitializePayload {
   mcpServers?: Record<string, unknown>;
+  sdkMcpServers?: string[];
+  sdkMcpServerManifests?: Record<string, unknown>;
   appendSystemPrompt?: string;
   skillsPrompt?: string;
   permissionMode?: PermissionMode;
@@ -38,6 +60,8 @@ export interface ToolApprovalEvaluation {
 export interface ClaudeControlProtocolCallbacks {
   writeLine: (jsonLine: string) => void;
   emitEvent: (event: CoworkEvent) => void;
+  initialPermissionMode?: PermissionMode;
+  autoAllowTools?: Iterable<string>;
   evaluateToolUse?: (
     toolName: string,
     input: Record<string, unknown>,
@@ -50,8 +74,8 @@ export interface ClaudeControlProtocolCallbacks {
 
 const PERMISSION_MODE_MAP: Record<PermissionMode, string> = {
   ask: "default",
-  "auto-edit": "acceptEdits",
-  plan: "plan",
+  auto: "auto",
+  bypass: "bypassPermissions",
 };
 
 /**
@@ -71,6 +95,7 @@ export function buildClaudeCliArgs(options: ClaudeSpawnOptions): string[] {
     "--permission-prompt-tool=stdio",
     "--permission-mode",
     PERMISSION_MODE_MAP[options.permissionMode] ?? "default",
+    "--allow-dangerously-skip-permissions",
   ];
 
   if (options.model) {
@@ -84,6 +109,17 @@ export function buildClaudeCliArgs(options: ClaudeSpawnOptions): string[] {
   }
   if (options.appendSystemPrompt) {
     args.push("--append-system-prompt", options.appendSystemPrompt);
+  }
+  if (options.thinkingEnabled === false || options.thinkingEffort === "off") {
+    args.push("--thinking=disabled");
+  } else if (
+    options.thinkingEnabled === true ||
+    options.thinkingEffort !== undefined
+  ) {
+    args.push("--thinking=adaptive", "--thinking-display", "summarized");
+    if (options.thinkingEffort) {
+      args.push("--effort", mapEffortToClaudeCli(options.thinkingEffort));
+    }
   }
   if (options.extraArgs?.length) {
     args.push(...options.extraArgs);
@@ -132,6 +168,619 @@ function flattenToolResultContent(raw: unknown): string {
     return "";
   }
   return JSON.stringify(raw);
+}
+
+const SENSITIVE_PATH_PATTERN =
+  /(\.ssh[/\\]id_|[/\\]etc[/\\]shadow|\.aws[/\\]credentials)/i;
+const SENSITIVE_EDIT_PATTERN =
+  /(^|[/\\])(\.env($|\.)|\.ssh([/\\]|$)|kubeconfig|\.kube[/\\]config|id_rsa|credentials|\.git[/\\]config|\.bashrc$|\.zshrc$)|^\/etc\/|^[A-Za-z]:\\Windows\\/i;
+
+const BANNED_SHELL_VERBS = new Set([
+  "tee",
+  "xargs",
+  "eval",
+  "exec",
+  "source",
+  ".",
+  "rm",
+  "rmdir",
+  "unlink",
+  "del",
+  "remove-item",
+  "mv",
+  "cp",
+  "chmod",
+  "chown",
+  "chgrp",
+  "mkdir",
+  "touch",
+  "ln",
+  "dd",
+  "mkfs",
+  "mount",
+  "umount",
+  "kill",
+  "pkill",
+  "killall",
+  "sudo",
+  "su",
+  "doas",
+  "passwd",
+  "useradd",
+  "userdel",
+  "shutdown",
+  "reboot",
+  "systemctl",
+  "service",
+  "apt",
+  "apt-get",
+  "yum",
+  "dnf",
+  "brew",
+  "npm",
+  "pnpm",
+  "yarn",
+  "pip",
+  "cargo",
+]);
+
+const SAFE_POSIX_READ_VERBS = new Set([
+  "echo",
+  "printf",
+  "ls",
+  "dir",
+  "pwd",
+  "which",
+  "where",
+  "type",
+  "command",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "awk",
+  "cut",
+  "tr",
+  "sort",
+  "uniq",
+  "jq",
+  "yq",
+  "stat",
+  "file",
+  "du",
+  "df",
+  "free",
+  "uptime",
+  "uname",
+  "hostname",
+  "date",
+  "id",
+  "whoami",
+  "ps",
+  "ss",
+  "netstat",
+  "lsof",
+  "readlink",
+  "realpath",
+  "basename",
+  "dirname",
+  "true",
+  "false",
+  "test",
+  "[",
+]);
+
+const KUBECTL_SAFE_SUBCOMMANDS = new Set([
+  "get",
+  "describe",
+  "logs",
+  "top",
+  "version",
+  "cluster-info",
+  "api-resources",
+  "api-versions",
+  "explain",
+  "events",
+  "config",
+  "auth",
+]);
+
+const KUBECTL_VALUE_FLAGS = new Set([
+  "--context",
+  "-n",
+  "--namespace",
+  "--kubeconfig",
+  "-s",
+  "--server",
+  "-o",
+  "--output",
+  "-l",
+  "--selector",
+  "--field-selector",
+  "-c",
+  "--container",
+  "--tail",
+  "--since",
+  "--since-time",
+  "--as",
+  "--as-group",
+  "--request-timeout",
+  "--v",
+]);
+
+const HELM_SAFE_SUBCOMMANDS = new Set([
+  "list",
+  "ls",
+  "status",
+  "get",
+  "history",
+  "show",
+  "version",
+  "search",
+]);
+
+const GIT_SAFE_SUBCOMMANDS = new Set([
+  "status",
+  "log",
+  "diff",
+  "show",
+  "rev-parse",
+  "describe",
+  "ls-files",
+  "blame",
+  "branch",
+  "tag",
+  "remote",
+]);
+
+const CONTAINER_SAFE_SUBCOMMANDS = new Set([
+  "ps",
+  "images",
+  "logs",
+  "inspect",
+  "stats",
+  "info",
+  "version",
+]);
+
+const BLOCKED_ENV_NAMES = new Set([
+  "PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "NODE_OPTIONS",
+  "PERL5OPT",
+  "PYTHONPATH",
+]);
+
+interface ScannedShellScript {
+  segments: string[][];
+}
+
+function scanShellScript(command: string): ScannedShellScript | null {
+  const segments: string[][] = [];
+  let tokens: string[] = [];
+  let cur = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  const flushToken = () => {
+    if (inToken) {
+      tokens.push(cur);
+      cur = "";
+      inToken = false;
+    }
+  };
+  const flushSegment = () => {
+    flushToken();
+    if (tokens.length > 0) {
+      segments.push(tokens);
+      tokens = [];
+    }
+  };
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    const next = command[i + 1] ?? "";
+
+    if (escaped) {
+      cur += ch;
+      inToken = true;
+      escaped = false;
+      continue;
+    }
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        quote = null;
+      } else if (ch === "`" || (ch === "$" && next === "(")) {
+        return null;
+      } else {
+        cur += ch;
+      }
+      inToken = true;
+      continue;
+    }
+
+    // Outside quotes
+    if (ch === "\\") {
+      escaped = true;
+      inToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === "`" || (ch === "$" && next === "(") || (ch === "<" && next === "(") || (ch === ">" && next === "(")) {
+      return null;
+    }
+    if (ch === "\n" || ch === "\r" || ch === ";") {
+      flushSegment();
+      continue;
+    }
+    if (ch === "|") {
+      flushSegment();
+      if (next === "|") i++;
+      continue;
+    }
+    if (ch === "&") {
+      if (next === "&") {
+        flushSegment();
+        i++;
+        continue;
+      }
+      if (next === ">") {
+        // `&>target`: only allow `/dev/null`
+        i += 2;
+        if (command[i] === ">") i++;
+        while (i < command.length && (command[i] === " " || command[i] === "\t")) i++;
+        let target = "";
+        while (i < command.length && !/[\s;|&<>]/.test(command[i])) {
+          target += command[i++];
+        }
+        i--;
+        if (target !== "/dev/null") return null;
+        continue;
+      }
+      // Backgrounding `&`
+      return null;
+    }
+    if (ch === ">") {
+      // Handle `[12]>>?target`: peek backward inside `cur` for bare fd `1` or `2`
+      if (inToken && (cur === "1" || cur === "2")) {
+        cur = "";
+        inToken = false;
+      } else {
+        flushToken();
+      }
+      if (next === ">") i++;
+      i++;
+      while (i < command.length && (command[i] === " " || command[i] === "\t")) i++;
+      let target = "";
+      if (
+        command[i] === "&" &&
+        (command[i + 1] === "1" || command[i + 1] === "2") &&
+        (i + 2 >= command.length || /[\s;|&<>]/.test(command[i + 2]))
+      ) {
+        target = command.slice(i, i + 2);
+        i += 2;
+      } else {
+        while (i < command.length && !/[\s;|&<>]/.test(command[i])) {
+          target += command[i++];
+        }
+      }
+      i--;
+      if (target !== "&1" && target !== "&2" && target !== "/dev/null") {
+        return null;
+      }
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      flushToken();
+      continue;
+    }
+
+    cur += ch;
+    inToken = true;
+  }
+
+  if (quote !== null || escaped) {
+    return null;
+  }
+  flushSegment();
+  return { segments };
+}
+
+function getPositionalArgs(args: string[], valueFlags: Set<string>): string[] {
+  const positionals: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("-")) {
+      const eq = a.indexOf("=");
+      if (eq === -1 && valueFlags.has(a)) {
+        i++;
+      }
+      continue;
+    }
+    positionals.push(a);
+  }
+  return positionals;
+}
+
+function isSafeSegment(rawTokens: string[]): boolean {
+  let idx = 0;
+  let sawEnvAssignment = false;
+  while (idx < rawTokens.length) {
+    const tok = rawTokens[idx];
+    const eqIdx = tok.indexOf("=");
+    if (eqIdx > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tok.slice(0, eqIdx))) {
+      const envName = tok.slice(0, eqIdx).toUpperCase();
+      if (BLOCKED_ENV_NAMES.has(envName)) return false;
+      sawEnvAssignment = true;
+      idx++;
+      continue;
+    }
+    break;
+  }
+
+  if (idx >= rawTokens.length) {
+    return sawEnvAssignment;
+  }
+
+  const tokens = rawTokens.slice(idx);
+  const verb = (tokens[0].split(/[/\\]/).pop() ?? tokens[0]).toLowerCase();
+  const args = tokens.slice(1);
+
+  if (BANNED_SHELL_VERBS.has(verb)) {
+    return false;
+  }
+
+  if (SAFE_POSIX_READ_VERBS.has(verb)) {
+    return true;
+  }
+
+  if (verb === "kubectl") {
+    const pos = getPositionalArgs(args, KUBECTL_VALUE_FLAGS);
+    const sub = pos[0]?.toLowerCase();
+    if (!sub || !KUBECTL_SAFE_SUBCOMMANDS.has(sub)) return false;
+    if (sub === "config") {
+      return (
+        pos[1] === "get-contexts" ||
+        pos[1] === "current-context" ||
+        pos[1] === "view"
+      );
+    }
+    if (sub === "auth") {
+      return pos[1] === "can-i";
+    }
+    return true;
+  }
+
+  if (verb === "helm") {
+    const pos = getPositionalArgs(args, new Set(["-n", "--namespace", "--kubeconfig", "--kube-context"]));
+    const sub = pos[0]?.toLowerCase();
+    return Boolean(sub && HELM_SAFE_SUBCOMMANDS.has(sub));
+  }
+
+  if (verb === "git") {
+    const pos = getPositionalArgs(args, new Set(["-C", "--git-dir", "--work-tree", "-c"]));
+    const sub = pos[0]?.toLowerCase();
+    if (!sub || !GIT_SAFE_SUBCOMMANDS.has(sub)) return false;
+    if (sub === "branch") {
+      return !args.some(
+        (a) =>
+          a === "--delete" ||
+          a === "--move" ||
+          a === "--copy" ||
+          (/^-[^-]/.test(a) && /[dDmMcC]/.test(a)),
+      );
+    }
+    if (sub === "tag") {
+      return !args.some(
+        (a) => a === "--delete" || a === "--force" || (/^-[^-]/.test(a) && /[df]/.test(a)),
+      );
+    }
+    if (sub === "remote") {
+      return pos.length <= 1 || pos[1] === "show" || pos[1] === "get-url";
+    }
+    return true;
+  }
+
+  if (verb === "docker" || verb === "nerdctl" || verb === "crictl") {
+    const pos = getPositionalArgs(args, new Set(["-H", "--host", "--context"]));
+    const sub = pos[0]?.toLowerCase();
+    return Boolean(sub && CONTAINER_SAFE_SUBCOMMANDS.has(sub));
+  }
+
+  if (verb === "sed") {
+    return !args.some(
+      (a) => a === "--in-place" || a.startsWith("--in-place=") || (/^-[^-]/.test(a) && a.includes("i")),
+    );
+  }
+
+  if (verb === "find") {
+    return !args.some((a) =>
+      ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"].includes(a),
+    );
+  }
+
+  if (verb === "curl") {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (
+        ["-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-F", "--form", "-T", "--upload-file", "-o", "--output", "-O", "--remote-name"].includes(
+          a,
+        ) ||
+        a.startsWith("--data") ||
+        a.startsWith("--output=")
+      ) {
+        return false;
+      }
+      if (a === "-X" || a === "--request") {
+        const method = (args[i + 1] ?? "").toUpperCase();
+        if (method && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+          return false;
+        }
+        i++;
+      } else if (a.startsWith("-X") && !["-XGET", "-XHEAD", "-XOPTIONS"].includes(a.toUpperCase())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (verb === "wget") {
+    if (args.some((a) => a.startsWith("--post") || a === "-i")) return false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === "-O" || a === "--output-document") {
+        if (args[i + 1] !== "-") return false;
+        i++;
+      } else if (/^-[^-]*O/.test(a)) {
+        const rest = a.slice(a.indexOf("O") + 1);
+        const target = rest || args[i + 1];
+        if (target !== "-") return false;
+      }
+    }
+    return true;
+  }
+
+  if (verb === "go") {
+    const sub = args[0]?.toLowerCase();
+    return Boolean(sub && ["version", "env", "list", "vet", "test"].includes(sub));
+  }
+
+  if (verb === "node") {
+    return args.length === 1 && (args[0] === "-v" || args[0] === "--version");
+  }
+
+  if (verb === "python" || verb === "python3") {
+    return args.length === 1 && (args[0] === "-V" || args[0] === "--version");
+  }
+
+  return false;
+}
+
+/**
+ * Verifies whether a Bash command is strictly read-only so `auto` ("帮我批准")
+ * mode can execute inspection queries automatically without interruption, while
+ * failing closed to manual approval for mutations, redirections, or unknown commands.
+ */
+export function isSafeReadOnlyBashCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed || SENSITIVE_PATH_PATTERN.test(trimmed)) {
+    return false;
+  }
+  const scanned = scanShellScript(trimmed);
+  if (!scanned || scanned.segments.length === 0) {
+    return false;
+  }
+  const hasExecutableCommand = scanned.segments.some((seg) => {
+    const nonEnv = seg.some((tok) => {
+      const eqIdx = tok.indexOf("=");
+      return !(eqIdx > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tok.slice(0, eqIdx)));
+    });
+    return nonEnv;
+  });
+  if (!hasExecutableCommand) return false;
+  return scanned.segments.every(isSafeSegment);
+}
+
+const READ_ONLY_AUTO_TOOLS = new Set([
+  "read",
+  "read_file",
+  "view",
+  "glob",
+  "list_dir",
+  "ls",
+  "grep",
+  "search",
+  "websearch",
+  "web_search",
+  "webfetch",
+  "web_fetch",
+  "task",
+  "agent",
+  "todoread",
+  "todowrite",
+  "toolsearch",
+  "skill",
+  "notebookread",
+]);
+
+const FILE_EDIT_AUTO_TOOLS = new Set([
+  "write",
+  "write_file",
+  "edit",
+  "edit_file",
+  "multiedit",
+  "notebookedit",
+]);
+
+export function evaluateAutoModeRisk(
+  toolName: string,
+  input: Record<string, unknown>,
+): { risky: boolean; reason?: string } {
+  const lower = toolName.toLowerCase();
+  const filePath =
+    typeof input.file_path === "string"
+      ? input.file_path
+      : typeof input.path === "string"
+        ? input.path
+        : undefined;
+
+  if (READ_ONLY_AUTO_TOOLS.has(lower)) {
+    if (filePath && SENSITIVE_PATH_PATTERN.test(filePath)) {
+      return { risky: true, reason: "检测到读取敏感凭证路径" };
+    }
+    return { risky: false };
+  }
+
+  if (FILE_EDIT_AUTO_TOOLS.has(lower)) {
+    if (
+      !filePath ||
+      filePath.includes("..") ||
+      SENSITIVE_EDIT_PATTERN.test(filePath)
+    ) {
+      return { risky: true, reason: "检测到修改敏感或受限文件路径" };
+    }
+    return { risky: false };
+  }
+
+  if (lower === "bash" || lower === "shell" || lower === "run_command") {
+    const cmd = typeof input.command === "string" ? input.command : "";
+    return isSafeReadOnlyBashCommand(cmd)
+      ? { risky: false }
+      : { risky: true, reason: "检测到潜在风险命令" };
+  }
+
+  if (lower === "mcp__cowork__allow_cowork_file_delete" || lower.includes("delete")) {
+    return { risky: true, reason: "检测到删除权限请求" };
+  }
+
+  return { risky: true, reason: "检测到外部或高权限工具调用" };
 }
 
 function defaultEvaluateToolUse(
@@ -187,6 +836,7 @@ export class ClaudeControlProtocol {
   private readonly sessionId: string;
   private readonly cb: ClaudeControlProtocolCallbacks;
   private initialized = false;
+  private permissionMode: PermissionMode;
   private cliSessionId: string | undefined;
   private sawTextDeltaInTurn = false;
   private sawThinkingDeltaInTurn = false;
@@ -194,6 +844,7 @@ export class ClaudeControlProtocol {
   private readonly pendingApprovals = new Map<string, PendingCliApproval>();
   private readonly pendingDialogs = new Map<string, PendingCliDialog>();
   private readonly alwaysAllowedTools = new Set<string>();
+  private readonly autoAllowTools: Set<string>;
   private readonly recentTaskToolCalls = new Map<
     string,
     { toolId: string; role?: string; model?: string; description?: string }
@@ -203,6 +854,8 @@ export class ClaudeControlProtocol {
   constructor(sessionId: string, callbacks: ClaudeControlProtocolCallbacks) {
     this.sessionId = sessionId;
     this.cb = callbacks;
+    this.permissionMode = callbacks.initialPermissionMode ?? "auto";
+    this.autoAllowTools = new Set(callbacks.autoAllowTools ?? []);
   }
 
   get isInitialized(): boolean {
@@ -226,12 +879,21 @@ export class ClaudeControlProtocol {
    * with `--await-initialize`.
    */
   sendInitialize(payload: ClaudeInitializePayload = {}): Promise<unknown> {
+    if (payload.permissionMode) {
+      this.permissionMode = payload.permissionMode;
+    }
     const requestPayload: Record<string, unknown> = {
       subtype: "initialize",
       permissionMode:
-        PERMISSION_MODE_MAP[payload.permissionMode ?? "ask"] ?? "default",
+        PERMISSION_MODE_MAP[payload.permissionMode ?? this.permissionMode] ?? "auto",
     };
-    if (payload.mcpServers) {
+    if (payload.sdkMcpServers && payload.sdkMcpServers.length > 0) {
+      requestPayload.sdkMcpServers = payload.sdkMcpServers;
+    }
+    if (payload.sdkMcpServerManifests) {
+      requestPayload.sdkMcpServerManifests = payload.sdkMcpServerManifests;
+    }
+    if (payload.mcpServers && Object.keys(payload.mcpServers).length > 0) {
       requestPayload.mcpServers = payload.mcpServers;
     }
     if (payload.appendSystemPrompt || payload.skillsPrompt) {
@@ -280,14 +942,57 @@ export class ClaudeControlProtocol {
   }
 
   sendSetPermissionMode(mode: PermissionMode): Promise<unknown> {
+    this.permissionMode = mode;
     return this.sendHostControlRequest({
       subtype: "set_permission_mode",
       mode: PERMISSION_MODE_MAP[mode] ?? "default",
     });
   }
 
+  sendSetMaxThinkingTokens(
+    maxThinkingTokens: number | null,
+    thinkingDisplay?: "summarized" | "omitted" | "highlights" | null,
+  ): Promise<unknown> {
+    return this.sendHostControlRequest({
+      subtype: "set_max_thinking_tokens",
+      max_thinking_tokens: maxThinkingTokens,
+      ...(thinkingDisplay !== undefined
+        ? { thinking_display: thinkingDisplay }
+        : {}),
+    });
+  }
+
+  sendApplyFlagSettings(settings: Record<string, unknown>): Promise<unknown> {
+    return this.sendHostControlRequest({
+      subtype: "apply_flag_settings",
+      settings,
+    });
+  }
+
+  /**
+   * Pushes live thinking mode and effort updates into an active Claude session
+   * via `apply_flag_settings` + `set_max_thinking_tokens`.
+   */
+  async sendThinkingConfig(
+    thinkingEnabled: boolean,
+    thinkingEffort?: ThinkingEffortLevel,
+  ): Promise<void> {
+    if (!thinkingEnabled || thinkingEffort === "off") {
+      await this.sendSetMaxThinkingTokens(0, "omitted");
+      return;
+    }
+    await this.sendApplyFlagSettings({
+      effortLevel: mapEffortToClaudeCli(thinkingEffort),
+    });
+    await this.sendSetMaxThinkingTokens(null, "summarized");
+  }
+
   sendEndSession(): Promise<unknown> {
     return this.sendHostControlRequest({ subtype: "end_session" });
+  }
+
+  sendMcpSetServers(servers: Record<string, unknown>): Promise<unknown> {
+    return this.sendHostControlRequest({ subtype: "mcp_set_servers", servers });
   }
 
   respondToToolApproval(
@@ -511,12 +1216,27 @@ export class ClaudeControlProtocol {
         req.input && typeof req.input === "object" ? req.input : {}
       ) as Record<string, unknown>;
 
-      if (this.alwaysAllowedTools.has(toolName)) {
+      if (
+        this.permissionMode === "bypass" ||
+        this.alwaysAllowedTools.has(toolName) ||
+        this.autoAllowTools.has(toolName)
+      ) {
         this.writeControlResponseSuccess(requestId, {
           behavior: "allow",
           updatedInput: input,
         });
         return;
+      }
+
+      if (this.permissionMode === "auto") {
+        const autoRisk = evaluateAutoModeRisk(toolName, input);
+        if (!autoRisk.risky) {
+          this.writeControlResponseSuccess(requestId, {
+            behavior: "allow",
+            updatedInput: input,
+          });
+          return;
+        }
       }
 
       const evalResult = this.cb.evaluateToolUse
@@ -623,8 +1343,24 @@ export class ClaudeControlProtocol {
         );
         return;
       }
+      const rpcMsg = req.message;
+      const isNotification =
+        !rpcMsg ||
+        typeof rpcMsg !== "object" ||
+        !("id" in rpcMsg) ||
+        (rpcMsg as { id?: unknown }).id === undefined ||
+        (rpcMsg as { id?: unknown }).id === null;
+      if (isNotification) {
+        void Promise.resolve(this.cb.handleMcpMessage(serverName, rpcMsg)).catch(
+          () => undefined,
+        );
+        this.writeControlResponseSuccess(requestId, {
+          mcp_response: { jsonrpc: "2.0", result: {}, id: 0 },
+        });
+        return;
+      }
       try {
-        const result = await this.cb.handleMcpMessage(serverName, req.message);
+        const result = await this.cb.handleMcpMessage(serverName, rpcMsg);
         this.writeControlResponseSuccess(requestId, { mcp_response: result });
       } catch (err) {
         this.writeControlResponseError(
@@ -652,8 +1388,12 @@ export class ClaudeControlProtocol {
       const mcpServers = Array.isArray(msg.mcp_servers)
         ? (msg.mcp_servers as Array<{ name?: string; status?: string }>)
         : [];
-      const navisMcp = mcpServers.find((s) => s.name === "navis");
-      const mcpStatus = navisMcp?.status ?? (mcpServers[0]?.status || "absent");
+      const preferredMcp =
+        mcpServers.find((s) => s.name === "cowork") ??
+        mcpServers.find((s) => s.name === "navis") ??
+        mcpServers.find((s) => s.status === "connected") ??
+        mcpServers[0];
+      const mcpStatus = preferredMcp?.status || "absent";
 
       this.cb.emitEvent({
         type: "session.init",

@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   app,
   BrowserWindow,
+  dialog,
   net,
   protocol,
   utilityProcess,
@@ -249,6 +250,23 @@ if (!gotSingleInstanceLock) {
       cliWorker,
       mcpWorker,
       searchWorker,
+      selectFolder: async (opts) => {
+        const result = mainWindow
+          ? await dialog.showOpenDialog(mainWindow, {
+              title: opts?.title ?? "选择要共享给 Cowork 的文件夹",
+              defaultPath: opts?.defaultPath,
+              properties: ["openDirectory"],
+            })
+          : await dialog.showOpenDialog({
+              title: opts?.title ?? "选择要共享给 Cowork 的文件夹",
+              defaultPath: opts?.defaultPath,
+              properties: ["openDirectory"],
+            });
+        if (result.canceled || result.filePaths.length === 0) {
+          return null;
+        }
+        return result.filePaths[0];
+      },
       broadcastEvent,
     });
 

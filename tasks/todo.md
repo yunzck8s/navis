@@ -9,6 +9,20 @@
 ## 已完成
 
 ### 2026-12
+- [x] 对齐 Claude 权限三档体系（`请求批准` / `帮我批准 auto` / `完全访问权限 bypassPermissions`）
+  - 计划详情：[2026-12-14-permission-modes-alignment.md](plan/2026-12-14-permission-modes-alignment.md)
+- [x] 1:1 移植 Claude Desktop 19.9903.1.0 过渡旁白分类器与流式防闪缓冲
+  - 计划详情：[2026-12-14-claude-narration-classifier.md](plan/2026-12-14-claude-narration-classifier.md)
+- [x] 1:1 对齐新版 Claude Desktop `TurnStatus` 实时播报、分类总结与过渡旁白折叠
+  - 计划详情：[2026-12-14-claude-turn-status-live-labels.md](plan/2026-12-14-claude-turn-status-live-labels.md)
+- [x] 1:1 逆向对齐 Claude Desktop 19.9903.1.0 `TurnStatus` 思考与步骤体系（根治闪烁并完整移植）
+  - 计划详情：[2026-12-14-claude-turn-status-alignment.md](plan/2026-12-14-claude-turn-status-alignment.md)
+- [x] 打通 Navis 思考过程全链路并 1:1 对齐 Claude Desktop 19.9903.1
+  - 计划详情：[2026-12-14-claude-thinking-alignment.md](plan/2026-12-14-claude-thinking-alignment.md)
+- [x] 彻底移除生产路径中的 Mock MCP 工具与误导性技能引导
+  - 计划详情：[2026-12-14-remove-mock-mcp-tools.md](plan/2026-12-14-remove-mock-mcp-tools.md)
+- [x] 移植 Claude Cowork 进程内 SDK MCP 架构并净化 MCP 工具服务界面
+  - 计划详情：[2026-12-14-cowork-sdk-mcp.md](plan/2026-12-14-cowork-sdk-mcp.md)
 - [x] Navis Cowork × Claude Desktop 19.9903.1 对话页交互改版落地
   - 计划详情：[2026-12-14-claude-conversation-ui.md](plan/2026-12-14-claude-conversation-ui.md)
 - [x] 模型动态拉取与能力表、主/子 Agent 两层路由配置与 Claude 风格子 Agent 对话树落地

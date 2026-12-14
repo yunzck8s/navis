@@ -15,15 +15,20 @@ import {
   ChevronRight,
   Folder,
   FolderPlus,
+  Hand,
   Paperclip,
   Plus,
-  Shield,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
 } from "lucide-react";
-import type { MountMode } from "@navis/ipc-contract";
+import {
+  normalizePermissionMode,
+  type MountMode,
+  type PermissionMode,
+} from "@navis/ipc-contract";
 import {
   formatContextWindow,
   getConfiguredProfiles,
@@ -47,6 +52,37 @@ import {
   type PowerEffortOption,
 } from "./CodexPowerSlider";
 import { ToggleSwitch } from "./ToggleSwitch";
+
+function PermissionModeIcon({
+  mode,
+  className,
+}: {
+  mode: PermissionMode;
+  className?: string;
+}) {
+  if (mode === "ask") {
+    return <Hand className={className} />;
+  }
+  if (mode === "bypass") {
+    return <ShieldAlert className={className} />;
+  }
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.85}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <path d="M12 2.5L4.5 5.6v5.8c0 4.9 3.2 9.2 7.5 10.6 4.3-1.4 7.5-5.7 7.5-10.6V5.6L12 2.5z" />
+      <path d="M8.5 10.2l2.3 2-2.3 2" />
+      <path d="M12.5 14.5h3" />
+    </svg>
+  );
+}
 
 type OpenMenu =
   | null
@@ -149,7 +185,9 @@ export function ComposerCard({
   const hasTopPills = activeMounts.length > 0 || uploadedFiles.length > 0;
 
   const isRunning = activeSession?.status === "running";
-  const permissionMode = activeSession?.permissionMode ?? defaultPermissionMode;
+  const permissionMode = normalizePermissionMode(
+    activeSession?.permissionMode ?? defaultPermissionMode,
+  );
 
   const activeProfile = useMemo(() => {
     if (configuredProfiles.length === 0) return null;
@@ -177,16 +215,27 @@ export function ComposerCard({
 
   const showSlashMenu = draft === "/";
 
-  // Close popovers on outside click or Escape
+  // Close popovers on outside click (including clicking elsewhere in composer) or Escape
   useEffect(() => {
     if (!openMenu) return;
+    const activeMenuKey =
+      openMenu.kind === "mount" ? `mount:${openMenu.mountId}` : openMenu.kind;
     const handlePointerDown = (e: MouseEvent) => {
+      const el =
+        e.target instanceof Element
+          ? e.target
+          : e.target instanceof Node
+            ? e.target.parentElement
+            : null;
+      const popoverRoot = el?.closest("[data-popover-root]");
       if (
-        containerRef.current &&
-        !containerRef.current.contains(e.target as Node)
+        popoverRoot &&
+        containerRef.current?.contains(popoverRoot) &&
+        popoverRoot.getAttribute("data-popover-root") === activeMenuKey
       ) {
-        setOpenMenu(null);
+        return;
       }
+      setOpenMenu(null);
     };
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpenMenu(null);
@@ -325,7 +374,11 @@ export function ComposerCard({
             const isRwd = mount.mode === "rwd";
 
             return (
-              <div key={mount.id} className="relative">
+              <div
+                key={mount.id}
+                data-popover-root={`mount:${mount.id}`}
+                className="relative"
+              >
                 <button
                   type="button"
                   data-open={isOpen}
@@ -576,7 +629,7 @@ export function ComposerCard({
         {/* Left Tools: + Menu, Folder quick-add, Skills Popover */}
         <div className="flex items-center gap-1">
           {/* + Popover */}
-          <div className="relative">
+          <div data-popover-root="plus" className="relative">
             <button
               type="button"
               data-open={openMenu?.kind === "plus"}
@@ -643,7 +696,7 @@ export function ComposerCard({
           </button>
 
           {/* Skills quick toggle popover */}
-          <div className="relative">
+          <div data-popover-root="skills" className="relative">
             <button
               type="button"
               data-open={openMenu?.kind === "skills"}
@@ -758,7 +811,7 @@ export function ComposerCard({
               <ArrowRight className="size-3.5" />
             </button>
           ) : (
-            <div className="relative">
+            <div data-popover-root="model" className="relative">
               <button
                 type="button"
                 data-open={openMenu?.kind === "model"}
@@ -1116,8 +1169,8 @@ export function ComposerCard({
             </div>
           )}
 
-          {/* Permission Mode Compact Dropdown — Borderless Ghost + Zero-Lag Click */}
-          <div className="relative">
+          {/* Permission Mode Compact Dropdown — 3-Mode Claude Alignment */}
+          <div data-popover-root="permission" className="relative">
             <button
               type="button"
               data-open={openMenu?.kind === "permission"}
@@ -1130,9 +1183,17 @@ export function ComposerCard({
               }
               data-testid="permission-mode-trigger"
               className="cds-ghost-btn flex h-7 items-center gap-1 rounded-lg px-2 text-[11.5px]"
+              style={
+                permissionMode === "bypass"
+                  ? { color: "var(--permission-danger-fg)" }
+                  : undefined
+              }
               title="切换执行权限模式"
             >
-              <Shield className="size-3.5" />
+              <PermissionModeIcon
+                mode={permissionMode}
+                className="size-3.5 shrink-0"
+              />
               <span>{getPermissionModeLabel(permissionMode)}</span>
               <ChevronDown className="cds-chevron size-3 opacity-75" />
             </button>
@@ -1141,46 +1202,73 @@ export function ComposerCard({
               <div
                 data-testid="permission-mode-menu"
                 className={cn(
-                  "cds-popover-panel absolute right-0 z-30 w-60 rounded-2xl p-1.5",
+                  "cds-popover-panel absolute right-0 z-30 w-[284px] rounded-xl p-1",
                   rightPopoverPos,
                 )}
               >
                 {PERMISSION_MODE_OPTIONS.map((m) => {
                   const selected = permissionMode === m.id;
+                  const isDanger = m.tone === "danger";
                   return (
                     <button
                       key={m.id}
                       type="button"
                       data-testid={`permission-option-${m.id}`}
+                      data-selected={selected}
                       onClick={() => {
                         void setSessionPermissionMode(m.id);
                         setOpenMenu(null);
                       }}
-                      className="navis-row-hover flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left"
-                      style={
-                        selected
-                          ? { backgroundColor: "var(--bg-active)" }
-                          : undefined
-                      }
+                      className="navis-row-hover flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left"
                     >
-                      <div>
+                      <span
+                        className="flex shrink-0 items-center justify-center"
+                        style={{
+                          color: isDanger
+                            ? "var(--permission-danger-fg)"
+                            : selected
+                              ? "var(--text-primary)"
+                              : "var(--text-secondary)",
+                        }}
+                      >
+                        <PermissionModeIcon
+                          mode={m.id}
+                          className="size-3.5"
+                        />
+                      </span>
+                      <div className="min-w-0 flex-1">
                         <div
-                          className="text-[12.5px] font-medium"
-                          style={{ color: "var(--text-primary)" }}
+                          className="text-[12px] font-medium leading-tight"
+                          style={{
+                            color: isDanger
+                              ? "var(--permission-danger-fg)"
+                              : "var(--text-primary)",
+                          }}
                         >
                           {m.label}
                         </div>
                         <div
-                          className="mt-0.5 text-[11px]"
-                          style={{ color: "var(--text-muted)" }}
+                          className={cn(
+                            "mt-0.5 text-[10.5px] leading-tight",
+                            isDanger && "opacity-90",
+                          )}
+                          style={{
+                            color: isDanger
+                              ? "var(--permission-danger-fg)"
+                              : "var(--text-muted)",
+                          }}
                         >
                           {m.description}
                         </div>
                       </div>
                       {selected && (
                         <Check
-                          className="mt-0.5 size-3.5 shrink-0"
-                          style={{ color: "var(--accent)" }}
+                          className="size-3.5 shrink-0"
+                          style={{
+                            color: isDanger
+                              ? "var(--permission-danger-fg)"
+                              : "var(--text-primary)",
+                          }}
                         />
                       )}
                     </button>

@@ -24,6 +24,7 @@ import type {
   OutputPreview,
   PlatformInfo,
   ReadOutputPreviewRequest,
+  ReloadMcpServerRequest,
   RemoveMcpServerRequest,
   SaveModelProfileRequest,
   ScheduleIdRequest,
@@ -35,6 +36,7 @@ import type {
   SetExecutionModeRequest,
   SetPermissionModeRequest,
   SetSessionModelRequest,
+  SetThinkingConfigRequest,
   SkillInfo,
   TestModelProfileRequest,
   TestModelProfileResult,
@@ -72,6 +74,7 @@ export interface NavisPreloadApi {
     interruptSession(req: SessionIdRequest): Promise<{ ok: boolean }>;
     setModel(req: SetSessionModelRequest): Promise<CoworkSession>;
     setPermissionMode(req: SetPermissionModeRequest): Promise<CoworkSession>;
+    setThinkingConfig(req: SetThinkingConfigRequest): Promise<CoworkSession>;
     addFolderMount(req: AddFolderMountRequest): Promise<FolderMount>;
     updateFolderMountMode(req: UpdateFolderMountModeRequest): Promise<FolderMount>;
     uploadFiles(req: UploadFilesRequest): Promise<UploadedFile[]>;
@@ -120,6 +123,7 @@ export interface NavisPreloadApi {
     addServer(req: AddMcpServerRequest): Promise<McpServerConfig>;
     removeServer(req: RemoveMcpServerRequest): Promise<{ ok: boolean }>;
     toggleServer(req: ToggleMcpServerRequest): Promise<McpServerConfig>;
+    reloadServer(req: ReloadMcpServerRequest): Promise<McpServerConfig>;
   };
   schedules: {
     listSchedules(): Promise<ScheduleItem[]>;
