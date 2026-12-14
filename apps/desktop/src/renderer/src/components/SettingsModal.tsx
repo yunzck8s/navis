@@ -33,6 +33,7 @@ import type {
   TestModelProfileResult,
 } from "@navis/ipc-contract";
 import {
+  type EditableProtocol,
   formatContextWindow,
   getConfiguredProfiles,
   getEnabledModelsForProfile,
@@ -42,6 +43,7 @@ import {
   getProfileDisplayName,
   getProtocolLabel,
   getTrackLabel,
+  inferProtocolFromBaseUrl,
   PERMISSION_MODE_OPTIONS,
   PROVIDER_REGION_ENDPOINTS,
 } from "../lib/modelConfig";
@@ -49,8 +51,6 @@ import { formatBytes } from "../lib/utils";
 import { useAppStore, type SettingsTab } from "../store/useAppStore";
 import { AgentRoutingTab } from "./AgentRoutingTab";
 import { ModelSpecsTable } from "./ModelSpecsTable";
-
-type EditableProtocol = "anthropic" | "openai-chat" | "openai-responses";
 
 const EDITABLE_PROTOCOL_OPTIONS: Array<{
   value: EditableProtocol;
@@ -65,20 +65,6 @@ function toEditableProtocol(
   protocol: ModelProfile["protocol"],
 ): EditableProtocol {
   return protocol === "cli-native" ? "anthropic" : protocol;
-}
-
-function inferProtocolFromBaseUrl(
-  rawUrl: string,
-  current: EditableProtocol,
-): EditableProtocol {
-  const norm = rawUrl.trim().replace(/\/+$/, "").toLowerCase();
-  if (norm.endsWith("/anthropic") || norm.endsWith("/anthropic/v1")) {
-    return "anthropic";
-  }
-  if (norm.endsWith("/v1") && current === "anthropic") {
-    return "openai-chat";
-  }
-  return current;
 }
 
 function localizeCliNote(

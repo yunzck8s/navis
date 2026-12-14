@@ -948,3 +948,40 @@ export const PROVIDER_REGION_ENDPOINTS: Record<string, RegionEndpointOption[]> =
     { id: "intl", label: "阿里云国际站", baseUrl: "https://dashscope-intl.aliyuncs.com/apps/anthropic" },
   ],
 };
+
+export type EditableProtocol = "anthropic" | "openai-chat" | "openai-responses";
+
+export function inferProtocolFromBaseUrl(
+  rawUrl: string,
+  current: EditableProtocol,
+): EditableProtocol {
+  const norm = rawUrl.trim().replace(/\/+$/, "").toLowerCase();
+  if (norm.endsWith("/anthropic") || norm.endsWith("/anthropic/v1")) {
+    return "anthropic";
+  }
+  if (norm.endsWith("/v1") && current === "anthropic") {
+    return "openai-chat";
+  }
+  return current;
+}
+
+export function detectProtocolUrlMismatch(
+  baseUrl: string,
+  protocol: ModelProfile["protocol"],
+): string | null {
+  const norm = baseUrl.trim().replace(/\/+$/, "").toLowerCase();
+  if (!norm) return null;
+  if (
+    (norm.endsWith("/anthropic") || norm.endsWith("/anthropic/v1")) &&
+    (protocol === "openai-chat" || protocol === "openai-responses")
+  ) {
+    return "当前接口地址为 Anthropic 兼容端点（/anthropic），建议将协议切换为 Anthropic Messages（anthropic），否则网关会拼接 /chat/completions 导致 404。";
+  }
+  if (
+    (norm.endsWith("/chat/completions") || norm.endsWith("/responses")) &&
+    protocol === "anthropic"
+  ) {
+    return "当前接口地址指向 OpenAI 端点（/chat/completions 或 /responses），建议将协议切换为 OpenAI Chat / Responses。";
+  }
+  return null;
+}

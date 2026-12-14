@@ -1,0 +1,11 @@
+{
+  "apps/desktop/**/*.{ts,tsx,js,mjs,cjs,css}": [
+    "biome lint --no-errors-on-unmatched"
+  ],
+  "packages/ipc-contract/**/*.{ts,tsx,js,mjs,cjs}": [
+    "biome lint --no-errors-on-unmatched"
+  ],
+  "scripts/**/*.{js,mjs,cjs}": [
+    "biome lint --no-errors-on-unmatched"
+  ]
+}

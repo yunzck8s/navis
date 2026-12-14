@@ -12,6 +12,7 @@ import {
 } from "electron";
 import { EIPC_CHANNELS, type CoworkEvent } from "@navis/ipc-contract";
 import { CoworkManager, type WorkerPortLike } from "./coworkManager.js";
+import { createDevLogger } from "./devLogger.js";
 import { registerAllEipcHandlers } from "./ipcHandlers.js";
 import { OpsDaemonClient } from "./opsDaemonClient.js";
 import { SkillLoader } from "./skillLoader.js";
@@ -185,6 +186,21 @@ if (!gotSingleInstanceLock) {
     const dataDir = path.join(app.getPath("userData"), "navis-data");
     fs.mkdirSync(dataDir, { recursive: true });
 
+    const devLogger = createDevLogger(dataDir, {
+      startDir: mainDir,
+      isPackaged: app.isPackaged,
+    });
+    devLogger.log("main", `app ready (isPackaged=${String(app.isPackaged)})`);
+
+    process.on("uncaughtException", (err) => {
+      devLogger.log("main:uncaughtException", err.stack || err.message);
+    });
+    process.on("unhandledRejection", (reason) => {
+      const msg =
+        reason instanceof Error ? reason.stack || reason.message : String(reason);
+      devLogger.log("main:unhandledRejection", msg);
+    });
+
     const skillLoader = new SkillLoader({
       toggleStatePath: path.join(dataDir, "skills-state.json"),
     });
@@ -204,6 +220,7 @@ if (!gotSingleInstanceLock) {
       onScheduleFired: (scheduleId) => {
         void coworkManager?.runScheduleNow(scheduleId).catch(() => undefined);
       },
+      onLog: (source, line) => devLogger.log(source, line),
     });
     await opsDaemon.start().catch(() => false);
 
@@ -284,6 +301,23 @@ if (!gotSingleInstanceLock) {
 
     const { win } = createMainWindow();
     mainWindow = win;
+    win.webContents.on(
+      "console-message",
+      (_ev, level, message, line, sourceId) => {
+        if (level >= 2) {
+          devLogger.log(
+            "renderer",
+            `level=${level} ${sourceId}:${line} ${message}`,
+          );
+        }
+      },
+    );
+    win.webContents.on("render-process-gone", (_ev, details) => {
+      devLogger.log(
+        "renderer",
+        `render-process-gone reason=${details.reason} exitCode=${details.exitCode}`,
+      );
+    });
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {

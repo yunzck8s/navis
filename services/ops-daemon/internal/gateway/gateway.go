@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -365,7 +366,11 @@ func (g *Gateway) dispatchOnce(
 
 	if shouldFallbackStatus(resp.StatusCode) && canFallback {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		log.Printf("[gateway] upstream fallback: profile=%s protocol=%s %s %s -> %d", prof.ID, prof.Protocol, origReq.Method, redactURLForLog(targetURL), resp.StatusCode)
 		return resp.StatusCode, usageMetrics{}, true, errBytes, fmt.Errorf("upstream status %d", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Printf("[gateway] upstream error: profile=%s protocol=%s %s %s -> %d", prof.ID, prof.Protocol, origReq.Method, redactURLForLog(targetURL), resp.StatusCode)
 	}
 
 	// Copy response headers (excluding hop-by-hop headers).
@@ -424,9 +429,11 @@ func (g *Gateway) dispatchAnthropicToOpenAIChat(
 
 	if shouldFallbackStatus(resp.StatusCode) && canFallback {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		log.Printf("[gateway] upstream fallback: profile=%s protocol=%s %s %s -> %d", prof.ID, prof.Protocol, http.MethodPost, redactURLForLog(targetURL), resp.StatusCode)
 		return resp.StatusCode, usageMetrics{}, true, errBytes, fmt.Errorf("upstream status %d", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Printf("[gateway] upstream error: profile=%s protocol=%s %s %s -> %d", prof.ID, prof.Protocol, http.MethodPost, redactURLForLog(targetURL), resp.StatusCode)
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
@@ -492,6 +499,7 @@ func (g *Gateway) dispatchOpenAIChatToAnthropic(
 
 	if shouldFallbackStatus(resp.StatusCode) && canFallback {
 		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		log.Printf("[gateway] upstream fallback: profile=%s protocol=%s %s %s -> %d", prof.ID, prof.Protocol, http.MethodPost, redactURLForLog(targetURL), resp.StatusCode)
 		return resp.StatusCode, usageMetrics{}, true, errBytes, fmt.Errorf("upstream status %d", resp.StatusCode)
 	}
 	respBytes, err := io.ReadAll(resp.Body)
@@ -499,6 +507,7 @@ func (g *Gateway) dispatchOpenAIChatToAnthropic(
 		return http.StatusBadGateway, usageMetrics{}, false, nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Printf("[gateway] upstream error: profile=%s protocol=%s %s %s -> %d", prof.ID, prof.Protocol, http.MethodPost, redactURLForLog(targetURL), resp.StatusCode)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(respBytes)
@@ -661,4 +670,13 @@ func parseUpstreamURL(raw string) (*url.URL, error) {
 
 func shouldFallbackStatus(code int) bool {
 	return code == http.StatusTooManyRequests || code >= 500
+}
+
+// redactURLForLog strips query parameters and userinfo so API keys never reach logs.
+func redactURLForLog(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	return fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, u.Path)
 }

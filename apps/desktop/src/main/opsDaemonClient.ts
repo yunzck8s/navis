@@ -43,6 +43,7 @@ const opsDaemonClientDir = path.dirname(fileURLToPath(import.meta.url));
 export interface OpsDaemonCallbacks {
   onMcpApprovalRequested?: (approval: PendingApproval) => void;
   onScheduleFired?: (scheduleId: string) => void;
+  onLog?: (source: string, line: string) => void;
 }
 
 interface StoredProfileRecord {
@@ -313,6 +314,7 @@ export class OpsDaemonClient {
   private readonly presetById = new Map<string, ModelProfile>();
 
   private child: ChildProcess | null = null;
+  private stderrRl: readline.Interface | null = null;
   private jobId?: string;
   private ws: WebSocket | null = null;
   private addr: string | null = null;
@@ -435,6 +437,27 @@ export class OpsDaemonClient {
         },
       );
       this.child = child;
+      if (child.stderr) {
+        const stderrRl = readline.createInterface({ input: child.stderr });
+        this.stderrRl = stderrRl;
+        stderrRl.on("line", (line) => {
+          if (line.trim()) {
+            this.callbacks.onLog?.("ops-daemon", line);
+          }
+        });
+      }
+      child.once("exit", (code, signal) => {
+        if (this.stderrRl) {
+          this.stderrRl.close();
+          this.stderrRl = null;
+        }
+        if ((code !== null && code !== 0) || signal) {
+          this.callbacks.onLog?.(
+            "ops-daemon",
+            `process exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
+          );
+        }
+      });
       if (typeof child.pid === "number") {
         this.jobId = this.native.createProcessJob(child.pid, true);
       }
@@ -498,6 +521,10 @@ export class OpsDaemonClient {
       this.gatewayAddr = started.gatewayAddr ?? null;
       this.mcpUrl = started.mcpUrl ?? `http://${started.addr}/mcp`;
       this.connected = true;
+      this.callbacks.onLog?.(
+        "ops-daemon",
+        `started addr=${started.addr}${started.gatewayAddr ? ` gatewayAddr=${started.gatewayAddr}` : ""}`,
+      );
       this.connectWebSocket();
       return true;
     } catch {
@@ -508,6 +535,14 @@ export class OpsDaemonClient {
 
   stop(): void {
     this.connected = false;
+    if (this.stderrRl) {
+      try {
+        this.stderrRl.close();
+      } catch {
+        // ignore
+      }
+      this.stderrRl = null;
+    }
     if (this.ws) {
       try {
         this.ws.close();

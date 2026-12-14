@@ -11,3 +11,4 @@ packages/navis-native/target/
 packages/navis-native/*.node
 services/bin/
 services/**/*.exe
+.cache/

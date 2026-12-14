@@ -9,6 +9,8 @@
 ## 已完成
 
 ### 2026-12
+- [x] Navis 工程环境加固与复盘改进落地（CI、Biome/Husky、Go 保鲜守卫、Dev 日志、离线逆向索引与 Agent 文档）
+  - 计划详情：[2026-12-14-retro-env-hardening.md](plan/2026-12-14-retro-env-hardening.md)
 - [x] 对齐 Claude 权限三档体系（`请求批准` / `帮我批准 auto` / `完全访问权限 bypassPermissions`）
   - 计划详情：[2026-12-14-permission-modes-alignment.md](plan/2026-12-14-permission-modes-alignment.md)
 - [x] 1:1 移植 Claude Desktop 19.9903.1.0 过渡旁白分类器与流式防闪缓冲

@@ -13,13 +13,28 @@
     "npm": ">=10.0.0"
   },
   "scripts": {
+    "prepare": "husky",
+    "predev": "node scripts/build-go.mjs --ensure-fresh",
     "dev": "npm run dev --workspace=@navis/desktop",
     "build:native": "npm run build --workspace=@navis/native",
     "build:go": "node scripts/build-go.mjs",
     "build": "node scripts/run-workspaces.mjs build",
+    "lint": "biome lint",
     "typecheck": "node scripts/run-workspaces.mjs typecheck",
     "test": "node scripts/run-workspaces.mjs test",
     "test:native": "npm run test --workspace=@navis/native",
-    "test:go": "node scripts/build-go.mjs --test-only"
+    "test:go": "node scripts/build-go.mjs --test-only",
+    "vet:go": "node scripts/build-go.mjs --vet-only",
+    "check:go-fresh": "node scripts/build-go.mjs --check-fresh",
+    "check:skills": "node skills/validate-skills.mjs",
+    "check:fuses": "npm run fuses:check --workspace=@navis/desktop",
+    "check": "node scripts/run-check.mjs",
+    "inspect:session": "node scripts/inspect-latest-session.mjs",
+    "sync:claude-ref": "node scripts/sync-claude-ref.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "husky": "^9.1.7",
+    "lint-staged": "^17.7.0"
   }
 }
