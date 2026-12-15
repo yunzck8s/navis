@@ -70,6 +70,8 @@ export const EIPC_CHANNELS = {
     stopVM: eipcMessageChannel("vm", "stopVM"),
     getExecutionMode: eipcMessageChannel("vm", "getExecutionMode"),
     setExecutionMode: eipcMessageChannel("vm", "setExecutionMode"),
+    configure: eipcMessageChannel("vm", "configure"),
+    refreshProxy: eipcMessageChannel("vm", "refreshProxy"),
   },
   skills: {
     listSkills: eipcMessageChannel("skills", "listSkills"),
@@ -88,6 +90,27 @@ export const EIPC_CHANNELS = {
     toggleSchedule: eipcMessageChannel("schedules", "toggleSchedule"),
     deleteSchedule: eipcMessageChannel("schedules", "deleteSchedule"),
     runNow: eipcMessageChannel("schedules", "runNow"),
+  },
+  settings: {
+    get: eipcMessageChannel("settings", "get"),
+    update: eipcMessageChannel("settings", "update"),
+    resetShortcuts: eipcMessageChannel("settings", "resetShortcuts"),
+    openConfigFile: eipcMessageChannel("settings", "openConfigFile"),
+    openDevTools: eipcMessageChannel("settings", "openDevTools"),
+    restartOpsDaemon: eipcMessageChannel("settings", "restartOpsDaemon"),
+    exportDiagnostics: eipcMessageChannel("settings", "exportDiagnostics"),
+    clearCacheAndRestart: eipcMessageChannel("settings", "clearCacheAndRestart"),
+    exportAllSessions: eipcMessageChannel("settings", "exportAllSessions"),
+    pruneInactiveSessions: eipcMessageChannel("settings", "pruneInactiveSessions"),
+    testNotification: eipcMessageChannel("settings", "testNotification"),
+  },
+  storage: {
+    getInfo: eipcMessageChannel("storage", "getInfo"),
+    getBreakdown: eipcMessageChannel("storage", "getBreakdown"),
+    pickTargetFolder: eipcMessageChannel("storage", "pickTargetFolder"),
+    relocate: eipcMessageChannel("storage", "relocate"),
+    resetToDefault: eipcMessageChannel("storage", "resetToDefault"),
+    onProgress: eipcEventChannel("storage", "onProgress"),
   },
 } as const;
 

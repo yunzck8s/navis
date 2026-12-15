@@ -9,12 +9,13 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  AuthStatus,
-  CoworkEvent,
-  CoworkSession,
-  ModelProfile,
-  NavisPreloadApi,
+import {
+  DEFAULT_APP_SETTINGS,
+  type AuthStatus,
+  type CoworkEvent,
+  type CoworkSession,
+  type ModelProfile,
+  type NavisPreloadApi,
 } from "@navis/ipc-contract";
 import { getDefaultModelProfiles } from "../src/main/authEnvBuilder";
 import { App } from "../src/renderer/src/App";
@@ -253,6 +254,8 @@ function createMockNavisApi(opts?: {
         localExecConsented: true,
       })),
       setExecutionMode: vi.fn(async () => api.vm.getStatus()),
+      configure: vi.fn(async () => api.vm.getStatus()),
+      refreshProxy: vi.fn(async () => ({ ok: true })),
     },
     skills: {
       listSkills: vi.fn(async () => [
@@ -313,6 +316,79 @@ function createMockNavisApi(opts?: {
       deleteSchedule: vi.fn(async () => ({ ok: true })),
       runNow: vi.fn(async () => ({ ok: true })),
     },
+    settings: {
+      get: vi.fn(async () => ({ ...DEFAULT_APP_SETTINGS })),
+      update: vi.fn(async (patch) => ({ ...DEFAULT_APP_SETTINGS, ...patch })),
+      resetShortcuts: vi.fn(async () => ({
+        ...DEFAULT_APP_SETTINGS,
+        shortcuts: {},
+      })),
+      openConfigFile: vi.fn(async () => ({ ok: true })),
+      openDevTools: vi.fn(async () => ({ ok: true })),
+      restartOpsDaemon: vi.fn(async () => ({ ok: true })),
+      exportDiagnostics: vi.fn(async () => ({ ok: false, cancelled: true })),
+      clearCacheAndRestart: vi.fn(async () => ({ ok: true })),
+      exportAllSessions: vi.fn(async () => ({ ok: false, cancelled: true })),
+      pruneInactiveSessions: vi.fn(async () => ({
+        ok: true,
+        matchedCount: 0,
+        freedBytes: 0,
+        deletedIds: [],
+      })),
+      testNotification: vi.fn(async () => ({ ok: true })),
+    },
+    storage: {
+      getInfo: vi.fn(async () => ({
+        isCustomRoot: false,
+        rootDir: "C:\\Users\\demo\\AppData\\Roaming\\@navis\\desktop\\navis-data",
+        dataDir: "C:\\Users\\demo\\AppData\\Roaming\\@navis\\desktop\\navis-data",
+        vmBundleDir: "C:\\Users\\demo\\AppData\\Local\\Navis\\vm-bundle",
+        defaultDataDir:
+          "C:\\Users\\demo\\AppData\\Roaming\\@navis\\desktop\\navis-data",
+        defaultVmBundleDir: "C:\\Users\\demo\\AppData\\Local\\Navis\\vm-bundle",
+        canRelocate: true,
+        diskFreeBytes: 100 * 1024 * 1024 * 1024,
+        diskTotalBytes: 500 * 1024 * 1024 * 1024,
+      })),
+      getBreakdown: vi.fn(async () => ({
+        scannedAt: "2026-12-15T00:00:00.000Z",
+        totalBytes: 2048,
+        dataDir: "C:\\Users\\demo\\AppData\\Roaming\\@navis\\desktop\\navis-data",
+        vmBundleDir: "C:\\Users\\demo\\AppData\\Local\\Navis\\vm-bundle",
+        coworkTasks: {
+          totalBytes: 1024,
+          sessionCount: 1,
+          inactive30dBytes: 0,
+          inactive30dCount: 0,
+          transcriptsBytes: 512,
+          uploadsBytes: 256,
+          outputsBytes: 128,
+          metadataAndDbBytes: 128,
+        },
+        runtime: {
+          totalBytes: 1024,
+          items: [
+            {
+              name: "rootfs.vhdx",
+              label: "工作区系统镜像 (rootfs.vhdx)",
+              category: "workspace_image" as const,
+              exists: false,
+              sizeBytes: 0,
+            },
+          ],
+        },
+        cachesAndLogs: {
+          totalBytes: 0,
+          logsBytes: 0,
+          webCacheBytes: 0,
+          otherBytes: 0,
+        },
+      })),
+      pickTargetFolder: vi.fn(async () => ({ cancelled: true })),
+      relocate: vi.fn(async () => ({ ok: true })),
+      resetToDefault: vi.fn(async () => ({ ok: true })),
+      onProgress: vi.fn(() => () => undefined),
+    },
   };
 
   return {
@@ -332,6 +408,11 @@ afterEach(() => {
     initialized: false,
     activeView: "cowork",
     theme: "dark",
+    appSettings: { ...DEFAULT_APP_SETTINGS },
+    storageInfo: null,
+    storageBreakdown: null,
+    storageLoading: false,
+    storageMigrationProgress: null,
     sidebarOpen: true,
     inspectorOpen: false,
     inspectorTab: "workspace",
@@ -536,16 +617,35 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(screen.getByTestId("template-config-form")).toBeInTheDocument();
 
     // Switch to Appearance tab and toggle light theme
-    fireEvent.click(screen.getByTestId("settings-tab-general"));
+    fireEvent.click(screen.getByTestId("settings-tab-appearance"));
     fireEvent.click(screen.getByTestId("theme-option-light"));
     await waitFor(() => {
       expect(document.documentElement.classList.contains("dark")).toBe(false);
     });
 
-    // Switch to Advanced tab — quiet diagnostics without LocalExecConsent wall
-    fireEvent.click(screen.getByTestId("settings-tab-advanced"));
-    expect(screen.getByText("运行环境与沙箱诊断")).toBeInTheDocument();
+    // Verify Advanced tab is removed and 4-group Claude Desktop tabs exist
+    expect(screen.queryByTestId("settings-tab-advanced")).not.toBeInTheDocument();
+
+    // Desktop App tab: Storage section opens DeviceStorageDialog & StorageRelocateDialog
+    fireEvent.click(screen.getByTestId("settings-tab-desktop"));
+    expect(await screen.findByTestId("open-relocate-dialog-btn")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("open-device-storage-btn"));
+    expect(await screen.findByTestId("device-storage-dialog")).toBeInTheDocument();
+    expect(screen.getByText("运行环境与镜像 (Runtime)")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("关闭存储弹窗"));
+
+    // Developer tab: Micro-VM diagnostics live inside collapsible accordion
+    fireEvent.click(screen.getByTestId("settings-tab-developer"));
+    expect(screen.queryByTestId("vm-diagnostics-panel")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("toggle-vm-diagnostics-btn"));
+    expect(await screen.findByTestId("vm-diagnostics-panel")).toBeInTheDocument();
     expect(screen.queryByText(/LocalExecConsent/i)).not.toBeInTheDocument();
+
+    // Settings search finds cross-tab items and jumps directly
+    const searchInput = screen.getByTestId("settings-search-input");
+    fireEvent.change(searchInput, { target: { value: "换盘" } });
+    const searchResults = await screen.findByTestId("settings-search-results");
+    expect(searchResults).toHaveTextContent("存储文件夹（换盘迁移）与存储空间管理");
 
     fireEvent.click(screen.getByTestId("close-settings-btn"));
 

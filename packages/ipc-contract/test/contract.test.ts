@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  AppSettingsPatchSchema,
+  AppSettingsSchema,
   ApprovalDecideRequestSchema,
   CoworkEventSchema,
+  DEFAULT_APP_SETTINGS,
   EIPC_CHANNELS,
   PermissionModeSchema,
   SetExecutionModeRequestSchema,
   SetThinkingConfigRequestSchema,
+  StorageBreakdownSchema,
+  StorageRelocateRequestSchema,
   eipcEventChannel,
   eipcMessageChannel,
   normalizePermissionMode,
@@ -147,5 +152,70 @@ describe("@navis/ipc-contract", () => {
     expect(normalizePermissionMode("plan")).toBe("ask");
     expect(normalizePermissionMode("bypassPermissions")).toBe("bypass");
     expect(normalizePermissionMode(undefined)).toBe("auto");
+  });
+
+  it("parses AppSettings defaults, partial patches, and storage schemas", () => {
+    const parsedDefaults = AppSettingsSchema.parse({});
+    expect(parsedDefaults).toEqual(DEFAULT_APP_SETTINGS);
+    expect(parsedDefaults.theme).toBe("dark");
+    expect(parsedDefaults.hideGlobs).toContain(".env");
+
+    const patch = AppSettingsPatchSchema.parse({
+      theme: "system",
+      zoomFactor: 1.15,
+      displayName: "Rocket",
+    });
+    expect(patch.theme).toBe("system");
+    expect(AppSettingsPatchSchema.safeParse({ zoomFactor: 2.5 }).success).toBe(
+      false,
+    );
+
+    expect(
+      StorageRelocateRequestSchema.safeParse({
+        targetRootDir: "D:\\Navis",
+      }).success,
+    ).toBe(true);
+    expect(
+      StorageBreakdownSchema.safeParse({
+        scannedAt: "2026-12-15T00:00:00.000Z",
+        totalBytes: 1024,
+        dataDir: "D:\\Navis\\data",
+        vmBundleDir: "D:\\Navis\\vm-bundle",
+        coworkTasks: {
+          totalBytes: 512,
+          sessionCount: 2,
+          inactive30dBytes: 0,
+          inactive30dCount: 0,
+          transcriptsBytes: 256,
+          uploadsBytes: 128,
+          outputsBytes: 64,
+          metadataAndDbBytes: 64,
+        },
+        runtime: {
+          totalBytes: 256,
+          items: [
+            {
+              name: "rootfs.vhdx",
+              label: "工作区系统镜像",
+              category: "workspace_image",
+              exists: true,
+              sizeBytes: 256,
+            },
+          ],
+        },
+        cachesAndLogs: {
+          totalBytes: 256,
+          logsBytes: 128,
+          webCacheBytes: 128,
+          otherBytes: 0,
+        },
+      }).success,
+    ).toBe(true);
+    expect(EIPC_CHANNELS.settings.get).toBe(
+      "$eipc_message$_navis.settings_$_get",
+    );
+    expect(EIPC_CHANNELS.storage.onProgress).toBe(
+      "$eipc_event$_navis.storage_$_onProgress",
+    );
   });
 });

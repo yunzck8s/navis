@@ -959,3 +959,46 @@ func scanSchedule(sc scanner) (Schedule, error) {
 	item.UpdatedAt = parseTime(updated)
 	return item, nil
 }
+
+// NormalizeSessionWorkspaceDirs rebinds relocated session workspace_dir paths
+// to filepath.Join(sessionsDir, id) when the relocated directory exists on disk.
+func (s *Store) NormalizeSessionWorkspaceDirs(ctx context.Context, sessionsDir string) error {
+	if sessionsDir == "" {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, workspace_dir FROM sessions WHERE workspace_dir != ''`)
+	if err != nil {
+		return err
+	}
+	type pair struct {
+		id  string
+		dir string
+	}
+	var updates []pair
+	for rows.Next() {
+		var id, cur string
+		if err := rows.Scan(&id, &cur); err != nil {
+			rows.Close()
+			return err
+		}
+		expected := filepath.Join(sessionsDir, id)
+		if filepath.Clean(cur) == filepath.Clean(expected) {
+			continue
+		}
+		if info, statErr := os.Stat(expected); statErr == nil && info.IsDir() {
+			updates = append(updates, pair{id: id, dir: expected})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, u := range updates {
+		if _, err := s.db.ExecContext(ctx, `UPDATE sessions SET workspace_dir = ? WHERE id = ?`, u.dir, u.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}

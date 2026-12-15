@@ -307,8 +307,8 @@ function localizeRemoteTestMessage(
  * otherwise so dev & unit tests always work seamlessly.
  */
 export class OpsDaemonClient {
-  private readonly dataDir: string;
-  private readonly storePath: string;
+  private dataDir: string;
+  private storePath: string;
   private readonly callbacks: OpsDaemonCallbacks;
   private readonly native = getNativeBridge();
   private readonly presetById = new Map<string, ModelProfile>();
@@ -561,6 +561,15 @@ export class OpsDaemonClient {
     this.addr = null;
     this.gatewayAddr = null;
     this.mcpUrl = null;
+  }
+
+  async rebindDataDir(newDataDir: string): Promise<boolean> {
+    this.stop();
+    this.dataDir = newDataDir;
+    this.storePath = path.join(newDataDir, "ops-fallback-store.json");
+    this.disabledSubscriptionIds.clear();
+    this.loadLocalStore();
+    return await this.start().catch(() => false);
   }
 
   async listProfiles(): Promise<ModelProfile[]> {
@@ -976,6 +985,7 @@ export class OpsDaemonClient {
    */
   async fetchProfileModels(
     req: FetchProfileModelsRequest,
+    cliOverrides?: { claudeBinPath?: string; codexBinPath?: string },
   ): Promise<FetchProfileModelsResult> {
     const start = Date.now();
     const record = req.id ? this.localProfiles.get(req.id) : undefined;
@@ -988,11 +998,15 @@ export class OpsDaemonClient {
     if (track === "subscription") {
       let result: FetchProfileModelsResult;
       if (harness === "codex" || req.id === "chatgpt-codex-subscription") {
-        result = await discoverCodexSubscriptionModels();
+        result = await discoverCodexSubscriptionModels({
+          codexBinPath: cliOverrides?.codexBinPath,
+        });
       } else {
         const auth = detectCliAuthStatus({
           opsDaemonConnected: this.connected,
           opsDaemonAddr: this.addr ?? undefined,
+          claudeBinPath: cliOverrides?.claudeBinPath,
+          codexBinPath: cliOverrides?.codexBinPath,
         });
         const models = getCuratedModelsForProvider("claude");
         const syncedAt = new Date().toISOString();

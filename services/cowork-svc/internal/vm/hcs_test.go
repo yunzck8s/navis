@@ -4,6 +4,8 @@ package vm
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/yunzck8s/navis/services/pkg/vmproto"
@@ -151,5 +153,17 @@ func TestWindowsHCSProcsAndHostMemory(t *testing.T) {
 	}
 	if mem.RecommendedVMMB > 8192 {
 		t.Fatalf("RecommendedVMMB %d exceeded 8192 MiB cap", mem.RecommendedVMMB)
+	}
+}
+
+func TestResolveArtifactPathsDetectsSessionData(t *testing.T) {
+	dir := t.TempDir()
+	sessionData := filepath.Join(dir, "sessiondata.vhdx")
+	if err := os.WriteFile(sessionData, []byte("vhdx"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	resolved := (VMConfig{BundleDir: dir}).ResolveArtifactPaths()
+	if resolved.SessionDataPath != sessionData {
+		t.Fatalf("SessionDataPath = %q, want %q", resolved.SessionDataPath, sessionData)
 	}
 }

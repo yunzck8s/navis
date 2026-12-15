@@ -568,11 +568,16 @@ export function ComposerCard({
                 return;
               }
             }
-            if (
-              e.key === "Enter" &&
-              !e.shiftKey &&
-              !e.nativeEvent.isComposing
-            ) {
+            const sendKey = useAppStore.getState().appSettings.sendKey;
+            const shouldSend =
+              sendKey === "mod+enter"
+                ? e.key === "Enter" &&
+                  (e.ctrlKey || e.metaKey) &&
+                  !e.nativeEvent.isComposing
+                : e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing;
+            if (shouldSend) {
               e.preventDefault();
               onSend();
             }

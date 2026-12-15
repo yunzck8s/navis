@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -74,6 +75,12 @@ func (c VMConfig) ResolveArtifactPaths() VMConfig {
 		}
 		if out.NavisBinPath == "" {
 			out.NavisBinPath = filepath.Join(out.BundleDir, ArtifactNavisBin)
+		}
+		if out.SessionDataPath == "" {
+			candidate := filepath.Join(out.BundleDir, "sessiondata.vhdx")
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				out.SessionDataPath = candidate
+			}
 		}
 	}
 	if out.MemoryMB == 0 {

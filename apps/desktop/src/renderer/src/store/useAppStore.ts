@@ -1,8 +1,11 @@
 import { create } from "zustand";
 import {
+  DEFAULT_APP_SETTINGS,
   normalizePermissionMode,
   type AddMcpServerRequest,
   AgentModelConfig,
+  AppSettings,
+  AppSettingsPatch,
   ApprovalDecision,
   AuthStatus,
   CoworkEvent,
@@ -24,7 +27,14 @@ import {
   ScheduleItem,
   SetExecutionModeRequest,
   SkillInfo,
+  StorageBreakdown,
+  StorageInfo,
+  StorageMigrationProgress,
+  StorageRelocateRequest,
+  StorageRelocateResult,
+  StorageResetRequest,
   TestModelProfileResult,
+  ThemeMode,
   TimelineEntry,
   TranscriptSearchHit,
   UsageSummary,
@@ -34,21 +44,33 @@ import { getConfiguredProfiles, getProfileDisplayName } from "../lib/modelConfig
 import { getNavisApi } from "../lib/navisClient";
 
 export type NavView = "cowork" | "skills-mcp" | "schedules";
-export type SettingsTab = "models" | "agents" | "general" | "advanced";
+export type SettingsTab =
+  | "models"
+  | "usage"
+  | "agents"
+  | "appearance"
+  | "personalization"
+  | "capabilities"
+  | "notifications"
+  | "privacy"
+  | "cowork"
+  | "customize"
+  | "desktop"
+  | "developer";
 export type InspectorTab = "workspace" | "outputs";
 export type ThinkingEffort = "min" | "low" | "med" | "high" | "max";
 
-function readStoredTheme(): "dark" | "light" {
+function readStoredTheme(): ThemeMode {
   try {
     const val = window.localStorage?.getItem("navis.theme");
-    if (val === "light" || val === "dark") return val;
+    if (val === "light" || val === "dark" || val === "system") return val;
   } catch {
     // ignore storage errors
   }
   return "dark";
 }
 
-function writeStoredTheme(theme: "dark" | "light"): void {
+function writeStoredTheme(theme: ThemeMode): void {
   try {
     window.localStorage?.setItem("navis.theme", theme);
   } catch {
@@ -130,7 +152,12 @@ function joinHostPath(baseDir: string, ...segments: string[]): string {
 interface AppState {
   initialized: boolean;
   activeView: NavView;
-  theme: "dark" | "light";
+  theme: ThemeMode;
+  appSettings: AppSettings;
+  storageInfo: StorageInfo | null;
+  storageBreakdown: StorageBreakdown | null;
+  storageLoading: boolean;
+  storageMigrationProgress: StorageMigrationProgress | null;
   sidebarOpen: boolean;
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
@@ -166,8 +193,18 @@ interface AppState {
   toastMessage: string | null;
 
   setActiveView(view: NavView): void;
-  setTheme(theme: "dark" | "light"): void;
+  setTheme(theme: ThemeMode): void;
   toggleTheme(): void;
+  loadAppSettings(): Promise<void>;
+  updateAppSettings(patch: AppSettingsPatch): Promise<AppSettings>;
+  resetAppShortcuts(): Promise<AppSettings>;
+  refreshStorageInfo(): Promise<void>;
+  refreshStorageBreakdown(): Promise<void>;
+  relocateStorage(req: StorageRelocateRequest): Promise<StorageRelocateResult>;
+  resetStorageToDefault(
+    req?: StorageResetRequest,
+  ): Promise<StorageRelocateResult>;
+  setStorageMigrationProgress(progress: StorageMigrationProgress | null): void;
   toggleSidebar(): void;
   setSidebarOpen(open: boolean): void;
   toggleInspector(): void;
@@ -502,6 +539,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
   activeView: "cowork",
   theme: readStoredTheme(),
+  appSettings: { ...DEFAULT_APP_SETTINGS, theme: readStoredTheme() },
+  storageInfo: null,
+  storageBreakdown: null,
+  storageLoading: false,
+  storageMigrationProgress: null,
   sidebarOpen: true,
   inspectorOpen: false,
   inspectorTab: "workspace",
@@ -543,14 +585,128 @@ export const useAppStore = create<AppState>((set, get) => ({
   setActiveView: (view) => set({ activeView: view }),
   setTheme: (theme) => {
     writeStoredTheme(theme);
-    set({ theme });
+    set((s) => ({
+      theme,
+      appSettings: { ...s.appSettings, theme },
+    }));
+    void getNavisApi().settings.update({ theme }).catch(() => undefined);
   },
-  toggleTheme: () =>
-    set((s) => {
-      const next = s.theme === "dark" ? "light" : "dark";
-      writeStoredTheme(next);
-      return { theme: next };
-    }),
+  toggleTheme: () => {
+    const s = get();
+    const isDarkNow =
+      s.theme === "dark" ||
+      (s.theme === "system" &&
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
+    const next: ThemeMode = isDarkNow ? "light" : "dark";
+    s.setTheme(next);
+  },
+  async loadAppSettings() {
+    try {
+      const next = await getNavisApi().settings.get();
+      writeStoredTheme(next.theme);
+      writeStoredPermissionMode(next.defaultPermissionMode);
+      writeStoredThinkingEnabled(next.defaultThinkingEnabled);
+      const effort = next.defaultThinkingEffort === "off" ? "high" : next.defaultThinkingEffort;
+      writeStoredThinkingEffort(effort);
+      set({
+        appSettings: next,
+        theme: next.theme,
+        defaultPermissionMode: next.defaultPermissionMode,
+        thinkingEnabled: next.defaultThinkingEnabled,
+        thinkingEffort: effort,
+      });
+    } catch {
+      // ignore fallback errors
+    }
+  },
+  async updateAppSettings(patch) {
+    const prev = get().appSettings;
+    const optimistic = { ...prev, ...patch };
+    set({
+      appSettings: optimistic,
+      ...(patch.theme ? { theme: patch.theme } : {}),
+      ...(patch.defaultPermissionMode
+        ? { defaultPermissionMode: patch.defaultPermissionMode }
+        : {}),
+      ...(patch.defaultThinkingEnabled !== undefined
+        ? { thinkingEnabled: patch.defaultThinkingEnabled }
+        : {}),
+      ...(patch.defaultThinkingEffort && patch.defaultThinkingEffort !== "off"
+        ? { thinkingEffort: patch.defaultThinkingEffort }
+        : {}),
+    });
+    if (patch.theme) writeStoredTheme(patch.theme);
+    if (patch.defaultPermissionMode) {
+      writeStoredPermissionMode(patch.defaultPermissionMode);
+    }
+    if (patch.defaultThinkingEnabled !== undefined) {
+      writeStoredThinkingEnabled(patch.defaultThinkingEnabled);
+    }
+    if (patch.defaultThinkingEffort && patch.defaultThinkingEffort !== "off") {
+      writeStoredThinkingEffort(patch.defaultThinkingEffort);
+    }
+    try {
+      const saved = await getNavisApi().settings.update(patch);
+      set({ appSettings: saved });
+      return saved;
+    } catch (err) {
+      set({ appSettings: prev });
+      throw err;
+    }
+  },
+  async resetAppShortcuts() {
+    const saved = await getNavisApi().settings.resetShortcuts();
+    set({ appSettings: saved });
+    return saved;
+  },
+  async refreshStorageInfo() {
+    try {
+      const storageInfo = await getNavisApi().storage.getInfo();
+      set({ storageInfo });
+    } catch {
+      // ignore
+    }
+  },
+  async refreshStorageBreakdown() {
+    set({ storageLoading: true });
+    try {
+      const storageBreakdown = await getNavisApi().storage.getBreakdown();
+      set({ storageBreakdown });
+    } finally {
+      set({ storageLoading: false });
+    }
+  },
+  async relocateStorage(req) {
+    set({ storageMigrationProgress: null });
+    const res = await getNavisApi().storage.relocate(req);
+    if (res.ok) {
+      await Promise.all([
+        get().refreshStorageInfo(),
+        get().refreshSessions(),
+        get().refreshVmStatus(),
+        get().loadAppSettings(),
+      ]);
+      get().showToast(`存储目录已迁移至 ${res.rootDir}`);
+    }
+    return res;
+  },
+  async resetStorageToDefault(req) {
+    set({ storageMigrationProgress: null });
+    const res = await getNavisApi().storage.resetToDefault(req);
+    if (res.ok) {
+      await Promise.all([
+        get().refreshStorageInfo(),
+        get().refreshSessions(),
+        get().refreshVmStatus(),
+        get().loadAppSettings(),
+      ]);
+      get().showToast("已恢复默认存储目录");
+    }
+    return res;
+  },
+  setStorageMigrationProgress: (progress) =>
+    set({ storageMigrationProgress: progress }),
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
   setSidebarOpen: (open) => set({ sidebarOpen: open }),
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
@@ -588,11 +744,23 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   setDefaultPermissionMode: (mode) => {
     writeStoredPermissionMode(mode);
-    set({ defaultPermissionMode: mode });
+    set((s) => ({
+      defaultPermissionMode: mode,
+      appSettings: { ...s.appSettings, defaultPermissionMode: mode },
+    }));
+    void getNavisApi()
+      .settings.update({ defaultPermissionMode: mode })
+      .catch(() => undefined);
   },
   setThinkingEnabled: (enabled) => {
     writeStoredThinkingEnabled(enabled);
-    set({ thinkingEnabled: enabled });
+    set((s) => ({
+      thinkingEnabled: enabled,
+      appSettings: { ...s.appSettings, defaultThinkingEnabled: enabled },
+    }));
+    void getNavisApi()
+      .settings.update({ defaultThinkingEnabled: enabled })
+      .catch(() => undefined);
     const sessionId = get().activeSessionId;
     if (sessionId) {
       void getNavisApi()
@@ -606,7 +774,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   setThinkingEffort: (effort) => {
     writeStoredThinkingEffort(effort);
-    set({ thinkingEnabled: true, thinkingEffort: effort });
+    set((s) => ({
+      thinkingEnabled: true,
+      thinkingEffort: effort,
+      appSettings: {
+        ...s.appSettings,
+        defaultThinkingEnabled: true,
+        defaultThinkingEffort: effort,
+      },
+    }));
+    void getNavisApi()
+      .settings.update({
+        defaultThinkingEnabled: true,
+        defaultThinkingEffort: effort,
+      })
+      .catch(() => undefined);
     const sessionId = get().activeSessionId;
     if (sessionId) {
       void getNavisApi()
@@ -639,6 +821,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       skills,
       mcpServers,
       schedules,
+      appSettings,
+      storageInfo,
     ] = await Promise.all([
       safeIpcCall(() => api.window.getPlatformInfo(), state.platformInfo),
       safeIpcCall(() => api.window.isMaximized(), false),
@@ -652,7 +836,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       safeIpcCall(() => api.skills.listSkills(), []),
       safeIpcCall(() => api.mcp.listServers(), []),
       safeIpcCall(() => api.schedules.listSchedules(), []),
+      safeIpcCall(() => api.settings.get(), state.appSettings),
+      safeIpcCall(() => api.storage.getInfo(), null),
     ]);
+
+    const effort =
+      appSettings.defaultThinkingEffort === "off"
+        ? state.thinkingEffort
+        : appSettings.defaultThinkingEffort;
+    writeStoredTheme(appSettings.theme);
+    writeStoredPermissionMode(appSettings.defaultPermissionMode);
+    writeStoredThinkingEnabled(appSettings.defaultThinkingEnabled);
+    writeStoredThinkingEffort(effort);
 
     let activeSession: CoworkSession | null = null;
     let activeSessionId: string | null = null;
@@ -681,6 +876,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       skills,
       mcpServers,
       schedules,
+      appSettings,
+      theme: appSettings.theme,
+      defaultPermissionMode: appSettings.defaultPermissionMode,
+      thinkingEnabled: appSettings.defaultThinkingEnabled,
+      thinkingEffort: effort,
+      storageInfo,
     });
   },
 
@@ -1402,6 +1603,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             ? event.mounts
             : activeSession.mounts;
         if (
+          state.appSettings.autoOpenOutputs &&
           event.type === "output.updated" &&
           event.presentedPaths &&
           event.presentedPaths.length > 0

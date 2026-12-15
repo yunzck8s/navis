@@ -9,6 +9,8 @@
 ## 已完成
 
 ### 2026-12
+- [x] 1:1 复刻 Claude Desktop 设置菜单与统一跨盘存储迁移
+  - 计划详情：[2026-12-15-settings-claude-parity-and-storage-relocation.md](plan/2026-12-15-settings-claude-parity-and-storage-relocation.md)
 - [x] Navis 工程环境加固与复盘改进落地（CI、Biome/Husky、Go 保鲜守卫、Dev 日志、离线逆向索引与 Agent 文档）
   - 计划详情：[2026-12-14-retro-env-hardening.md](plan/2026-12-14-retro-env-hardening.md)
 - [x] 对齐 Claude 权限三档体系（`请求批准` / `帮我批准 auto` / `完全访问权限 bypassPermissions`）

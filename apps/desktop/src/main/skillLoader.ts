@@ -105,7 +105,7 @@ function stripFrontmatter(md: string): string {
 
 export class SkillLoader {
   private readonly skillsDirs: string[];
-  private readonly toggleStatePath?: string;
+  private toggleStatePath?: string;
   private disabledIds = new Set<string>();
   private cache: LoadedSkill[] = [];
 
@@ -199,6 +199,13 @@ export class SkillLoader {
         `### Skill: ${s.name} (${s.category})\n${s.description}\n${s.body.slice(0, 1200)}`,
     );
     return `## Active Navis Cowork Skills\n\n${sections.join("\n\n")}`;
+  }
+
+  rebindDataDir(newDataDir: string): void {
+    this.toggleStatePath = path.join(newDataDir, "skills-state.json");
+    this.disabledIds.clear();
+    this.loadToggleState();
+    this.listSkills();
   }
 
   private loadToggleState(): void {

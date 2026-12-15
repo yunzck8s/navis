@@ -134,7 +134,7 @@ function startSession(
   };
 
   if (msg.harness === "claude") {
-    const launch = resolveClaudeBinary();
+    const launch = resolveClaudeBinary(msg.claudeBinPath);
     if (!launch) {
       emitEvent({
         type: "error",
@@ -261,7 +261,7 @@ function startSession(
   }
 
   // Codex app-server harness
-  const launch = resolveCodexBinary();
+  const launch = resolveCodexBinary(msg.codexBinPath);
   if (!launch) {
     emitEvent({
       type: "error",

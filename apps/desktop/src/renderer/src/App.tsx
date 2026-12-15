@@ -9,55 +9,141 @@ import { Sidebar } from "./components/Sidebar";
 import { SkillsMcpView } from "./components/SkillsMcpView";
 import { TitleBar } from "./components/TitleBar";
 import { getNavisApi } from "./lib/navisClient";
+import { matchesShortcut, resolveShortcut } from "./lib/shortcuts";
 import { useAppStore } from "./store/useAppStore";
+
+const INTERFACE_FONT_STACK: Record<string, string> = {
+  system:
+    '"Inter", "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", system-ui, sans-serif',
+  sans: '"Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+  mono: '"JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace',
+  readable:
+    '"Atkinson Hyperlegible", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+};
+
+const RESPONSE_FONT_STACK: Record<string, string> = {
+  match: "var(--font-interface)",
+  sans: '"Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+  serif: '"Georgia", "Noto Serif SC", "Songti SC", "SimSun", serif',
+  mono: '"JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace',
+  readable:
+    '"Atkinson Hyperlegible", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+};
+
+const CHAT_WIDTH_PX: Record<string, string> = {
+  narrow: "640px",
+  medium: "760px",
+  wide: "960px",
+};
 
 export function App() {
   const activeView = useAppStore((s) => s.activeView);
   const theme = useAppStore((s) => s.theme);
+  const appSettings = useAppStore((s) => s.appSettings);
   const toastMessage = useAppStore((s) => s.toastMessage);
   const clearToast = useAppStore((s) => s.clearToast);
   const bootstrap = useAppStore((s) => s.bootstrap);
   const applyCoworkEvent = useAppStore((s) => s.applyCoworkEvent);
+  const setStorageMigrationProgress = useAppStore(
+    (s) => s.setStorageMigrationProgress,
+  );
 
   useEffect(() => {
     void bootstrap();
-    const unsub = getNavisApi().cowork.onEvent((event) => {
+    const api = getNavisApi();
+    const unsubEvent = api.cowork.onEvent((event) => {
       applyCoworkEvent(event);
     });
-    return () => unsub();
-  }, [bootstrap, applyCoworkEvent]);
+    const unsubStorage = api.storage.onProgress((progress) => {
+      setStorageMigrationProgress(progress);
+    });
+    const handleTrayNewSession = () => {
+      void useAppStore.getState().createSession();
+    };
+    window.addEventListener("navis:new-session", handleTrayNewSession);
+    return () => {
+      unsubEvent();
+      unsubStorage();
+      window.removeEventListener("navis:new-session", handleTrayNewSession);
+    };
+  }, [bootstrap, applyCoworkEvent, setStorageMigrationProgress]);
 
   useEffect(() => {
     const root = document.documentElement;
-    if (theme === "dark") {
-      root.classList.add("dark");
-    } else {
-      root.classList.remove("dark");
+    const applyResolvedTheme = () => {
+      const prefersDark =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-color-scheme: dark)")?.matches;
+      const isDark =
+        theme === "dark" || (theme === "system" && Boolean(prefersDark));
+      root.classList.toggle("dark", isDark);
+    };
+    applyResolvedTheme();
+
+    if (theme === "system" && typeof window !== "undefined" && window.matchMedia) {
+      const mql = window.matchMedia("(prefers-color-scheme: dark)");
+      mql.addEventListener?.("change", applyResolvedTheme);
+      return () => mql.removeEventListener?.("change", applyResolvedTheme);
     }
+    return undefined;
   }, [theme]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty(
+      "--font-interface",
+      INTERFACE_FONT_STACK[appSettings.interfaceFont] ??
+        INTERFACE_FONT_STACK.system,
+    );
+    root.style.setProperty(
+      "--font-response",
+      RESPONSE_FONT_STACK[appSettings.responseFont] ??
+        RESPONSE_FONT_STACK.match,
+    );
+    root.style.setProperty(
+      "--navis-chat-max-w",
+      CHAT_WIDTH_PX[appSettings.chatWidth] ?? CHAT_WIDTH_PX.medium,
+    );
+    if (appSettings.reducedMotion === "reduced") {
+      root.setAttribute("data-reduced-motion", "true");
+    } else {
+      root.removeAttribute("data-reduced-motion");
+    }
+  }, [
+    appSettings.interfaceFont,
+    appSettings.responseFont,
+    appSettings.chatWidth,
+    appSettings.reducedMotion,
+  ]);
 
   // Global Claude Desktop–style keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
+      const shortcuts = useAppStore.getState().appSettings.shortcuts;
+      const target = e.target;
+      const isRecording =
+        target instanceof Element &&
+        Boolean(target.closest("[data-shortcut-recorder='true']"));
+      if (isRecording) return;
 
-      if (mod && key === "k") {
+      if (
+        matchesShortcut(e, resolveShortcut("commandPalette", shortcuts))
+      ) {
         e.preventDefault();
         useAppStore.getState().toggleCommandPalette();
         return;
       }
-      if (mod && key === "b") {
+      if (matchesShortcut(e, resolveShortcut("toggleSidebar", shortcuts))) {
         e.preventDefault();
         useAppStore.getState().toggleSidebar();
         return;
       }
-      if (mod && key === "n") {
+      if (matchesShortcut(e, resolveShortcut("newSession", shortcuts))) {
         e.preventDefault();
         void useAppStore.getState().createSession();
         return;
       }
-      if (mod && key === ",") {
+      if (matchesShortcut(e, resolveShortcut("openSettings", shortcuts))) {
         e.preventDefault();
         const s = useAppStore.getState();
         if (s.settingsOpen) {
@@ -65,6 +151,14 @@ export function App() {
         } else {
           s.openSettings();
         }
+        return;
+      }
+      if (matchesShortcut(e, resolveShortcut("focusComposer", shortcuts))) {
+        e.preventDefault();
+        const composer = document.querySelector<HTMLTextAreaElement>(
+          '[data-testid="cowork-composer"]',
+        );
+        composer?.focus();
         return;
       }
       if (e.key === "Escape") {

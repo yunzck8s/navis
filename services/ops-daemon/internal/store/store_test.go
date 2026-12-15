@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -158,5 +159,22 @@ func TestStoreWALAndAllTables(t *testing.T) {
 	sc, err := st.GetSchedule(ctx, "sched-1")
 	if err != nil || !sc.ReadOnly {
 		t.Fatalf("expected schedule ReadOnly=true, got err=%v sc=%+v", err, sc)
+	}
+
+	// 7. NormalizeSessionWorkspaceDirs after storage relocation
+	newSessionsDir := filepath.Join(t.TempDir(), "sessions")
+	relocatedSessDir := filepath.Join(newSessionsDir, "sess-1")
+	if err := os.MkdirAll(relocatedSessDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := st.NormalizeSessionWorkspaceDirs(ctx, newSessionsDir); err != nil {
+		t.Fatalf("NormalizeSessionWorkspaceDirs: %v", err)
+	}
+	gotSess, err := st.GetSession(ctx, "sess-1")
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if gotSess.WorkspaceDir != relocatedSessDir {
+		t.Fatalf("WorkspaceDir = %q, want %q", gotSess.WorkspaceDir, relocatedSessDir)
 	}
 }

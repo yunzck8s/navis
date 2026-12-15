@@ -262,6 +262,23 @@ func (m *Manager) Configure(_ context.Context, p vmproto.ConfigureParams) (vmpro
 		m.cfg.CPUCount = p.CPUCount
 	}
 	if p.BundleDir != "" {
+		if p.BundleDir != m.cfg.BundleDir {
+			if p.SessionDataPath == "" {
+				m.cfg.SessionDataPath = ""
+			}
+			if p.KernelPath == "" {
+				m.cfg.KernelPath = ""
+			}
+			if p.InitrdPath == "" {
+				m.cfg.InitrdPath = ""
+			}
+			if p.RootfsPath == "" {
+				m.cfg.RootfsPath = ""
+			}
+			if p.NavisBinPath == "" {
+				m.cfg.NavisBinPath = ""
+			}
+		}
 		m.cfg.BundleDir = p.BundleDir
 	}
 	if p.SessionDataPath != "" {
@@ -279,7 +296,7 @@ func (m *Manager) Configure(_ context.Context, p vmproto.ConfigureParams) (vmpro
 	if p.NavisBinPath != "" {
 		m.cfg.NavisBinPath = p.NavisBinPath
 	}
-	if len(p.HideGlobs) > 0 {
+	if p.HideGlobs != nil {
 		m.hideGlobs = append([]string(nil), p.HideGlobs...)
 	}
 	cfgSnapshot := m.cfg

@@ -188,17 +188,34 @@
   body {
     background-color: var(--bg-canvas);
     color: var(--text-primary);
-    font-family:
+    font-family: var(
+      --font-interface,
       "Inter",
       "PingFang SC",
       "Microsoft YaHei UI",
       "Segoe UI Variable",
       system-ui,
-      sans-serif;
+      sans-serif
+    );
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
     user-select: none;
+  }
+
+  .navis-response-font {
+    font-family: var(
+      --font-response,
+      var(
+        --font-interface,
+        "Inter",
+        "PingFang SC",
+        "Microsoft YaHei UI",
+        "Segoe UI Variable",
+        system-ui,
+        sans-serif
+      )
+    );
   }
 
   code,
@@ -1474,4 +1491,19 @@ aside:hover .df-sidebar-hover-reveal,
     background-clip: border-box !important;
     color: var(--text-secondary) !important;
   }
+}
+
+/* Explicit user reduced-motion preference + Claude Desktop hairline settings list */
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  transition-delay: 0ms !important;
+  scroll-behavior: auto !important;
+}
+
+.settings-group-dividers > [data-settings-row] + [data-settings-row] {
+  border-top: 1px solid var(--border-hairline);
 }

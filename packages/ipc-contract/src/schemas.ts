@@ -836,3 +836,290 @@ export const ScheduleIdRequestSchema = z.object({
   scheduleId: z.string().min(1),
 });
 export type ScheduleIdRequest = z.infer<typeof ScheduleIdRequestSchema>;
+
+/* -------------------------------------------------------------------------- */
+/*  navis.vm (configure & proxy)                                              */
+/* -------------------------------------------------------------------------- */
+
+export const VmConfigureRequestSchema = z.object({
+  memoryMb: z.number().int().nonnegative().max(65536).optional(),
+  cpuCount: z.number().int().nonnegative().max(64).optional(),
+  idleTimeoutSec: z.number().int().nonnegative().max(86400).optional(),
+  hideGlobs: z.array(z.string()).optional(),
+  bundleDir: z.string().optional(),
+  sessionDataPath: z.string().optional(),
+});
+export type VmConfigureRequest = z.infer<typeof VmConfigureRequestSchema>;
+
+export const VmRefreshProxyRequestSchema = z.object({
+  httpProxy: z.string().optional(),
+  httpsProxy: z.string().optional(),
+  noProxy: z.string().optional(),
+});
+export type VmRefreshProxyRequest = z.infer<
+  typeof VmRefreshProxyRequestSchema
+>;
+
+/* -------------------------------------------------------------------------- */
+/*  navis.settings                                                            */
+/* -------------------------------------------------------------------------- */
+
+export const ThemeModeSchema = z.enum(["system", "light", "dark"]);
+export type ThemeMode = z.infer<typeof ThemeModeSchema>;
+
+export const InterfaceFontSchema = z.enum([
+  "system",
+  "sans",
+  "mono",
+  "readable",
+]);
+export type InterfaceFont = z.infer<typeof InterfaceFontSchema>;
+
+export const ResponseFontSchema = z.enum([
+  "match",
+  "sans",
+  "serif",
+  "mono",
+  "readable",
+]);
+export type ResponseFont = z.infer<typeof ResponseFontSchema>;
+
+export const ChatWidthSchema = z.enum(["narrow", "medium", "wide"]);
+export type ChatWidth = z.infer<typeof ChatWidthSchema>;
+
+export const MotionPreferenceSchema = z.enum(["system", "reduced"]);
+export type MotionPreference = z.infer<typeof MotionPreferenceSchema>;
+
+export const SendKeySchema = z.enum(["enter", "mod+enter"]);
+export type SendKey = z.infer<typeof SendKeySchema>;
+
+export const ProxyModeSchema = z.enum(["system", "custom", "direct"]);
+export type ProxyMode = z.infer<typeof ProxyModeSchema>;
+
+export const NotificationSoundSchema = z.enum(["system", "none"]);
+export type NotificationSound = z.infer<typeof NotificationSoundSchema>;
+
+export const DEFAULT_HIDE_GLOBS = [
+  ".env",
+  ".env.*",
+  "*.pem",
+  "*.key",
+  ".ssh/**",
+  ".aws/**",
+] as const;
+
+export const AppSettingsSchema = z.object({
+  // Appearance & Accessibility
+  theme: ThemeModeSchema.default("dark"),
+  interfaceFont: InterfaceFontSchema.default("system"),
+  responseFont: ResponseFontSchema.default("match"),
+  chatWidth: ChatWidthSchema.default("medium"),
+  zoomFactor: z.number().min(0.8).max(1.5).default(1),
+  reducedMotion: MotionPreferenceSchema.default("system"),
+  autoScrollOnSend: z.boolean().default(true),
+
+  // Personalization
+  displayName: z.string().max(80).default(""),
+  workRole: z.string().max(120).default(""),
+  globalInstructions: z.string().max(8000).default(""),
+
+  // Capabilities
+  defaultThinkingEnabled: z.boolean().default(true),
+  defaultThinkingEffort: ThinkingEffortLevelSchema.default("high"),
+  autoOpenOutputs: z.boolean().default(true),
+  renderDiagrams: z.boolean().default(true),
+  sendKey: SendKeySchema.default("enter"),
+
+  // Notifications
+  notificationsEnabled: z.boolean().default(true),
+  notifyOnTurnComplete: z.boolean().default(true),
+  notifyOnApprovalNeeded: z.boolean().default(true),
+  notifyOnScheduleRun: z.boolean().default(true),
+  notificationSound: NotificationSoundSchema.default("system"),
+  flashTaskbarOnNotify: z.boolean().default(true),
+
+  // Cowork
+  defaultPermissionMode: PermissionModeSchema.default("auto"),
+  trustedFolders: z.array(z.string()).default([]),
+  hideGlobs: z.array(z.string()).default([...DEFAULT_HIDE_GLOBS]),
+  proxyMode: ProxyModeSchema.default("system"),
+  httpProxy: z.string().default(""),
+  httpsProxy: z.string().default(""),
+  noProxy: z.string().default(""),
+
+  // Agent & CLI binaries
+  claudeBinPath: z.string().default(""),
+  codexBinPath: z.string().default(""),
+
+  // Desktop app
+  launchAtLogin: z.boolean().default(false),
+  keepInTray: z.boolean().default(true),
+  quickEntryShortcut: z.string().default("Alt+Space"),
+  keepAwakeWhileRunning: z.boolean().default(false),
+  askWhereToSaveDownloads: z.boolean().default(true),
+  shortcuts: z.record(z.string()).default({}),
+
+  // Developer / Micro-VM
+  vmMemoryMb: z.number().int().nonnegative().max(65536).default(0),
+  vmCpuCount: z.number().int().nonnegative().max(64).default(0),
+  vmIdleTimeoutSec: z.number().int().nonnegative().max(86400).default(1800),
+});
+export type AppSettings = z.infer<typeof AppSettingsSchema>;
+
+export const AppSettingsPatchSchema = AppSettingsSchema.partial();
+export type AppSettingsPatch = z.infer<typeof AppSettingsPatchSchema>;
+
+export const DEFAULT_APP_SETTINGS: AppSettings = AppSettingsSchema.parse({});
+
+export const OpenConfigFileRequestSchema = z.object({
+  target: z.enum(["mcp", "settings", "logs", "dataDir"]),
+});
+export type OpenConfigFileRequest = z.infer<typeof OpenConfigFileRequestSchema>;
+
+export const PruneInactiveSessionsRequestSchema = z.object({
+  olderThanDays: z.number().int().min(1).max(365).default(30),
+  dryRun: z.boolean().default(false),
+});
+export type PruneInactiveSessionsRequest = z.infer<
+  typeof PruneInactiveSessionsRequestSchema
+>;
+
+export const PruneInactiveSessionsResultSchema = z.object({
+  ok: z.boolean(),
+  matchedCount: z.number().int().nonnegative(),
+  freedBytes: z.number().nonnegative(),
+  deletedIds: z.array(z.string()),
+});
+export type PruneInactiveSessionsResult = z.infer<
+  typeof PruneInactiveSessionsResultSchema
+>;
+
+export const ExportDataResultSchema = z.object({
+  ok: z.boolean(),
+  cancelled: z.boolean().optional(),
+  exportedPath: z.string().optional(),
+  itemCount: z.number().int().nonnegative().optional(),
+  error: z.string().optional(),
+});
+export type ExportDataResult = z.infer<typeof ExportDataResultSchema>;
+
+/* -------------------------------------------------------------------------- */
+/*  navis.storage                                                             */
+/* -------------------------------------------------------------------------- */
+
+export const StorageInfoSchema = z.object({
+  isCustomRoot: z.boolean(),
+  rootDir: z.string(),
+  dataDir: z.string(),
+  vmBundleDir: z.string(),
+  defaultDataDir: z.string(),
+  defaultVmBundleDir: z.string(),
+  canRelocate: z.boolean(),
+  blockedReason: z.string().optional(),
+  diskFreeBytes: z.number().nonnegative(),
+  diskTotalBytes: z.number().nonnegative(),
+});
+export type StorageInfo = z.infer<typeof StorageInfoSchema>;
+
+export const StorageRuntimeArtifactItemSchema = z.object({
+  name: z.string(),
+  label: z.string(),
+  category: z.enum(["workspace_image", "data_disk", "other"]),
+  exists: z.boolean(),
+  sizeBytes: z.number().nonnegative(),
+});
+export type StorageRuntimeArtifactItem = z.infer<
+  typeof StorageRuntimeArtifactItemSchema
+>;
+
+export const StorageBreakdownSchema = z.object({
+  scannedAt: z.string(),
+  totalBytes: z.number().nonnegative(),
+  dataDir: z.string(),
+  vmBundleDir: z.string(),
+  coworkTasks: z.object({
+    totalBytes: z.number().nonnegative(),
+    sessionCount: z.number().int().nonnegative(),
+    inactive30dBytes: z.number().nonnegative(),
+    inactive30dCount: z.number().int().nonnegative(),
+    transcriptsBytes: z.number().nonnegative(),
+    uploadsBytes: z.number().nonnegative(),
+    outputsBytes: z.number().nonnegative(),
+    metadataAndDbBytes: z.number().nonnegative(),
+  }),
+  runtime: z.object({
+    totalBytes: z.number().nonnegative(),
+    items: z.array(StorageRuntimeArtifactItemSchema),
+  }),
+  cachesAndLogs: z.object({
+    totalBytes: z.number().nonnegative(),
+    logsBytes: z.number().nonnegative(),
+    webCacheBytes: z.number().nonnegative(),
+    otherBytes: z.number().nonnegative(),
+  }),
+});
+export type StorageBreakdown = z.infer<typeof StorageBreakdownSchema>;
+
+export const StorageTargetPickResultSchema = z.object({
+  cancelled: z.boolean(),
+  path: z.string().optional(),
+  valid: z.boolean().optional(),
+  error: z.string().optional(),
+  errorCode: z.string().optional(),
+  targetFreeBytes: z.number().nonnegative().optional(),
+  requiredBytes: z.number().nonnegative().optional(),
+});
+export type StorageTargetPickResult = z.infer<
+  typeof StorageTargetPickResultSchema
+>;
+
+export const StorageRelocateRequestSchema = z.object({
+  targetRootDir: z.string().min(1),
+  cleanupOld: z.boolean().default(false),
+});
+export type StorageRelocateRequest = z.infer<
+  typeof StorageRelocateRequestSchema
+>;
+
+export const StorageResetRequestSchema = z.object({
+  cleanupOld: z.boolean().default(false),
+});
+export type StorageResetRequest = z.infer<typeof StorageResetRequestSchema>;
+
+export const StorageRelocateResultSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  errorCode: z.string().optional(),
+  rootDir: z.string().optional(),
+  dataDir: z.string().optional(),
+  vmBundleDir: z.string().optional(),
+  relaunching: z.boolean().optional(),
+  hotRebound: z.boolean().optional(),
+});
+export type StorageRelocateResult = z.infer<typeof StorageRelocateResultSchema>;
+
+export const StorageMigrationPhaseSchema = z.enum([
+  "validating",
+  "stopping",
+  "copying",
+  "rewriting",
+  "switching",
+  "cleaning",
+  "restarting",
+  "done",
+  "error",
+]);
+export type StorageMigrationPhase = z.infer<typeof StorageMigrationPhaseSchema>;
+
+export const StorageMigrationProgressSchema = z.object({
+  phase: StorageMigrationPhaseSchema,
+  copiedBytes: z.number().nonnegative(),
+  totalBytes: z.number().nonnegative(),
+  copiedFiles: z.number().int().nonnegative(),
+  totalFiles: z.number().int().nonnegative(),
+  currentItem: z.string().optional(),
+  message: z.string(),
+});
+export type StorageMigrationProgress = z.infer<
+  typeof StorageMigrationProgressSchema
+>;

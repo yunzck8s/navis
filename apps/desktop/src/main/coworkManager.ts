@@ -50,6 +50,7 @@ import {
   SessionPathTranslator,
 } from "./pathSecurity.js";
 import type { SkillLoader } from "./skillLoader.js";
+import type { SettingsStore } from "./settingsStore.js";
 import type { VmClient } from "./vmClient.js";
 import { createCoworkInternalServers } from "./internalMcp/coworkSdkServer.js";
 import {
@@ -95,6 +96,12 @@ export interface CoworkManagerDeps {
     SearchWorkerOutboundMessage
   >;
   getAuthStatus?: () => AuthStatus;
+  settingsStore?: SettingsStore;
+  onNotify?: (payload: {
+    kind: "turn_complete" | "approval_needed" | "schedule_run";
+    title: string;
+    body: string;
+  }) => void;
   selectFolder?: (opts?: {
     title?: string;
     defaultPath?: string;
@@ -223,9 +230,9 @@ function buildPreviewUrl(sessionId: string, relativePath: string): string {
 }
 
 export class CoworkManager {
-  readonly sessionsDir: string;
-  private readonly mcpStatePath: string;
-  private readonly schedulesStatePath: string;
+  sessionsDir: string;
+  private mcpStatePath: string;
+  private schedulesStatePath: string;
   private readonly deps: CoworkManagerDeps;
   private readonly native = getNativeBridge();
 
@@ -417,6 +424,101 @@ export class CoworkManager {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
+  hasActiveSessions(): boolean {
+    if (this.runningCliSessions.size > 0 || this.vmSessions.size > 0) {
+      return true;
+    }
+    for (const session of this.sessions.values()) {
+      if (
+        session.status === "running" ||
+        session.status === "waiting_approval" ||
+        session.status === "waiting_dialog"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  pauseWatchers(): void {
+    for (const watcher of this.outputWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.outputWatchers.clear();
+  }
+
+  rebindDataDir(newDataDir: string): void {
+    this.pauseWatchers();
+    this.sessionsDir = path.join(newDataDir, "sessions");
+    this.mcpStatePath = path.join(newDataDir, "mcp-servers.json");
+    this.schedulesStatePath = path.join(newDataDir, "schedules.json");
+    this.sessions.clear();
+    this.loadSessionsFromDisk();
+    this.mcpServers.clear();
+    this.loadMcpServers();
+    this.schedules.clear();
+    this.loadSchedules();
+  }
+
+  exportAllSessions(destFilePath: string): number {
+    const all = Array.from(this.sessions.values());
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      version: 1,
+      sessionCount: all.length,
+      sessions: all,
+    };
+    fs.mkdirSync(path.dirname(destFilePath), { recursive: true });
+    fs.writeFileSync(destFilePath, JSON.stringify(payload, null, 2), "utf8");
+    return all.length;
+  }
+
+  async pruneInactiveSessions(
+    olderThanDays = 30,
+    dryRun = false,
+  ): Promise<{
+    ok: boolean;
+    matchedCount: number;
+    freedBytes: number;
+    deletedIds: string[];
+  }> {
+    const cutoff = Date.now() - olderThanDays * 24 * 60 * 60 * 1000;
+    const matchedIds: string[] = [];
+    let freedBytes = 0;
+
+    for (const session of this.sessions.values()) {
+      if (
+        session.status === "running" ||
+        session.status === "waiting_approval" ||
+        session.status === "waiting_dialog"
+      ) {
+        continue;
+      }
+      const updatedMs = Date.parse(session.updatedAt || session.createdAt || "");
+      if (Number.isFinite(updatedMs) && updatedMs < cutoff) {
+        matchedIds.push(session.id);
+        freedBytes += measureDirBytes(session.workspaceDir);
+      }
+    }
+
+    if (!dryRun) {
+      for (const id of matchedIds) {
+        await this.deleteSession(id);
+      }
+    }
+
+    return {
+      ok: true,
+      matchedCount: matchedIds.length,
+      freedBytes,
+      deletedIds: dryRun ? [] : matchedIds,
+    };
+  }
+
   getSession(sessionId: string): CoworkSession | null {
     const s = this.sessions.get(sessionId);
     if (!s) return null;
@@ -428,9 +530,12 @@ export class CoworkManager {
     if (this.deps.getAuthStatus) {
       return this.deps.getAuthStatus();
     }
+    const settings = this.deps.settingsStore?.get();
     return detectCliAuthStatus({
       opsDaemonConnected: this.deps.opsDaemon.isConnected,
       opsDaemonAddr: this.deps.opsDaemon.daemonAddr,
+      claudeBinPath: settings?.claudeBinPath || undefined,
+      codexBinPath: settings?.codexBinPath || undefined,
     });
   }
 
@@ -695,10 +800,11 @@ export class CoworkManager {
                 .join("\n\n"),
             });
 
+        const hideGlobs = this.deps.settingsStore?.get().hideGlobs;
         for (const mount of session.mounts) {
           if (mount.mode !== "off") {
             await this.deps.vmClient
-              .mountPath(session.id, mount)
+              .mountPath(session.id, mount, hideGlobs)
               .catch(() => undefined);
           }
         }
@@ -830,6 +936,7 @@ export class CoworkManager {
 
       const claudeMcp = isCodex ? null : this.buildClaudeMcpLaunchConfig();
 
+      const settings = this.deps.settingsStore?.get();
       this.runningCliSessions.add(session.id);
       this.deps.cliWorker.postMessage({
         type: "start_session",
@@ -852,6 +959,8 @@ export class CoworkManager {
         skillsPrompt: this.deps.skillLoader.buildActiveSkillsPrompt(),
         thinkingEnabled,
         thinkingEffort,
+        claudeBinPath: settings?.claudeBinPath || undefined,
+        codexBinPath: settings?.codexBinPath || undefined,
       });
     } else if (thinkingChanged && session.harness === "claude") {
       this.deps.cliWorker.postMessage({
@@ -1018,7 +1127,8 @@ export class CoworkManager {
         (typeof this.deps.vmClient.isConnected !== "function" ||
           this.deps.vmClient.isConnected())
       ) {
-        await this.deps.vmClient.mountPath(session.id, existing).catch(() => undefined);
+        const hideGlobs = this.deps.settingsStore?.get().hideGlobs;
+        await this.deps.vmClient.mountPath(session.id, existing, hideGlobs).catch(() => undefined);
       }
       this.deps.broadcastEvent({
         type: "mounts.updated",
@@ -1051,7 +1161,8 @@ export class CoworkManager {
       (typeof this.deps.vmClient.isConnected !== "function" ||
         this.deps.vmClient.isConnected())
     ) {
-      await this.deps.vmClient.mountPath(session.id, mount).catch(() => undefined);
+      const hideGlobs = this.deps.settingsStore?.get().hideGlobs;
+      await this.deps.vmClient.mountPath(session.id, mount, hideGlobs).catch(() => undefined);
     }
 
     this.deps.broadcastEvent({
@@ -1083,7 +1194,8 @@ export class CoworkManager {
       (typeof this.deps.vmClient.isConnected !== "function" ||
         this.deps.vmClient.isConnected())
     ) {
-      await this.deps.vmClient.mountPath(session.id, mount).catch(() => undefined);
+      const hideGlobs = this.deps.settingsStore?.get().hideGlobs;
+      await this.deps.vmClient.mountPath(session.id, mount, hideGlobs).catch(() => undefined);
     }
 
     this.deps.broadcastEvent({
@@ -1284,6 +1396,11 @@ export class CoworkManager {
       sessionId: localized.sessionId,
       timestamp: localized.createdAt,
       approval: localized,
+    });
+    this.deps.onNotify?.({
+      kind: "approval_needed",
+      title: "Navis 需要您的审批",
+      body: localized.title || localized.toolName,
     });
   }
 
@@ -1568,6 +1685,11 @@ export class CoworkManager {
     });
     item.lastStatus = sent.ok ? "ok" : "error";
     this.saveSchedules();
+    this.deps.onNotify?.({
+      kind: "schedule_run",
+      title: `定时任务已触发：${item.name}`,
+      body: sent.ok ? "已开始执行定时任务。" : "定时任务启动失败。",
+    });
     return { ok: sent.ok, sessionId: session.id };
   }
 
@@ -1864,6 +1986,11 @@ export class CoworkManager {
         event.approval = enriched;
         session.pendingApprovals = this.countPendingForSession(session.id);
         session.status = "waiting_approval";
+        this.deps.onNotify?.({
+          kind: "approval_needed",
+          title: "Navis 需要您的审批",
+          body: enriched.title || enriched.toolName,
+        });
         return;
       }
       case "dialog.requested": {
@@ -1871,6 +1998,11 @@ export class CoworkManager {
         event.dialog = localized;
         this.pendingDialogs.set(localized.id, localized);
         session.status = "waiting_dialog";
+        this.deps.onNotify?.({
+          kind: "approval_needed",
+          title: "Navis 需要您的确认",
+          body: localized.title || localized.prompt,
+        });
         return;
       }
       case "subagent.started": {
@@ -1989,6 +2121,11 @@ export class CoworkManager {
             event.costUsd ?? 0,
           );
         }
+        this.deps.onNotify?.({
+          kind: "turn_complete",
+          title: event.isError ? "任务执行异常" : "Navis 已完成回复",
+          body: session.title,
+        });
         return;
       }
       case "error": {
@@ -2089,7 +2226,7 @@ export class CoworkManager {
         ? `/sessions/${session.id}/uploads`
         : path.join(session.workspaceDir, "uploads");
 
-    return [
+    const lines = [
       "You are running inside a Navis Cowork Workspace session.",
       `- Session Uploads (read-only user attachments): ${upDir}`,
       `- Session Outputs (place final user deliverables here): ${outDir}`,
@@ -2097,7 +2234,26 @@ export class CoworkManager {
       mountLines,
       "Respect mount modes strictly: RO = read-only, RW = read/write without delete, RWD = full read/write/delete.",
       "- Built-in Cowork Tools: call `present_files` to surface final deliverables in the user's Outputs drawer; call `request_cowork_directory` when you need access to a new host folder; call `allow_cowork_file_delete` before deleting files in an RW mount.",
-    ].join("\n");
+    ];
+
+    const settings = this.deps.settingsStore?.get();
+    if (settings) {
+      const profileBits: string[] = [];
+      if (settings.displayName.trim()) {
+        profileBits.push(`User Name: ${settings.displayName.trim()}`);
+      }
+      if (settings.workRole.trim()) {
+        profileBits.push(`User Role / Domain: ${settings.workRole.trim()}`);
+      }
+      if (profileBits.length > 0) {
+        lines.push("", "## User Profile", ...profileBits);
+      }
+      if (settings.globalInstructions.trim()) {
+        lines.push("", "## User Global Instructions", settings.globalInstructions.trim());
+      }
+    }
+
+    return lines.join("\n");
   }
 
   private buildClaudeMcpLaunchConfig(): {
@@ -2190,6 +2346,11 @@ export class CoworkManager {
         sessionId: localized.sessionId,
         timestamp: localized.createdAt,
         approval: localized,
+      });
+      this.deps.onNotify?.({
+        kind: "approval_needed",
+        title: "Navis 需要您的审批",
+        body: localized.title || localized.toolName,
       });
     });
   }
@@ -2403,6 +2564,7 @@ export class CoworkManager {
         const parsed = JSON.parse(
           fs.readFileSync(metaPath, "utf8"),
         ) as CoworkSession;
+        parsed.workspaceDir = path.join(this.sessionsDir, dirent.name);
         parsed.permissionMode = normalizePermissionMode(parsed.permissionMode);
         parsed.status = "idle";
         parsed.pendingApprovals = 0;
@@ -2515,4 +2677,27 @@ function matchesSimpleCron(expr: string, date: Date): boolean {
     check(month, date.getMonth() + 1) &&
     check(dow, date.getDay())
   );
+}
+
+function measureDirBytes(dirPath: string): number {
+  if (!dirPath || !fs.existsSync(dirPath)) return 0;
+  let total = 0;
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    try {
+      for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+        const full = path.join(cur, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(full);
+        } else if (entry.isFile()) {
+          total += fs.statSync(full).size;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return total;
 }

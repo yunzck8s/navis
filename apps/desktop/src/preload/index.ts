@@ -3,6 +3,7 @@ import {
   EIPC_CHANNELS,
   type CoworkEvent,
   type NavisPreloadApi,
+  type StorageMigrationProgress,
 } from "@navis/ipc-contract";
 
 /**
@@ -105,6 +106,8 @@ const navisApi: NavisPreloadApi = {
     getExecutionMode: () => invokeTyped(EIPC_CHANNELS.vm.getExecutionMode),
     setExecutionMode: (req) =>
       invokeTyped(EIPC_CHANNELS.vm.setExecutionMode, req),
+    configure: (req) => invokeTyped(EIPC_CHANNELS.vm.configure, req),
+    refreshProxy: (req) => invokeTyped(EIPC_CHANNELS.vm.refreshProxy, req),
   },
   skills: {
     listSkills: () => invokeTyped(EIPC_CHANNELS.skills.listSkills),
@@ -126,6 +129,46 @@ const navisApi: NavisPreloadApi = {
     deleteSchedule: (req) =>
       invokeTyped(EIPC_CHANNELS.schedules.deleteSchedule, req),
     runNow: (req) => invokeTyped(EIPC_CHANNELS.schedules.runNow, req),
+  },
+  settings: {
+    get: () => invokeTyped(EIPC_CHANNELS.settings.get),
+    update: (patch) => invokeTyped(EIPC_CHANNELS.settings.update, patch),
+    resetShortcuts: () => invokeTyped(EIPC_CHANNELS.settings.resetShortcuts),
+    openConfigFile: (req) =>
+      invokeTyped(EIPC_CHANNELS.settings.openConfigFile, req),
+    openDevTools: () => invokeTyped(EIPC_CHANNELS.settings.openDevTools),
+    restartOpsDaemon: () =>
+      invokeTyped(EIPC_CHANNELS.settings.restartOpsDaemon),
+    exportDiagnostics: () =>
+      invokeTyped(EIPC_CHANNELS.settings.exportDiagnostics),
+    clearCacheAndRestart: () =>
+      invokeTyped(EIPC_CHANNELS.settings.clearCacheAndRestart),
+    exportAllSessions: () =>
+      invokeTyped(EIPC_CHANNELS.settings.exportAllSessions),
+    pruneInactiveSessions: (req) =>
+      invokeTyped(EIPC_CHANNELS.settings.pruneInactiveSessions, req),
+    testNotification: () =>
+      invokeTyped(EIPC_CHANNELS.settings.testNotification),
+  },
+  storage: {
+    getInfo: () => invokeTyped(EIPC_CHANNELS.storage.getInfo),
+    getBreakdown: () => invokeTyped(EIPC_CHANNELS.storage.getBreakdown),
+    pickTargetFolder: () => invokeTyped(EIPC_CHANNELS.storage.pickTargetFolder),
+    relocate: (req) => invokeTyped(EIPC_CHANNELS.storage.relocate, req),
+    resetToDefault: (req) =>
+      invokeTyped(EIPC_CHANNELS.storage.resetToDefault, req),
+    onProgress: (listener: (progress: StorageMigrationProgress) => void) => {
+      const handler = (
+        _evt: Electron.IpcRendererEvent,
+        payload: StorageMigrationProgress,
+      ) => {
+        listener(payload);
+      };
+      ipcRenderer.on(EIPC_CHANNELS.storage.onProgress, handler);
+      return () => {
+        ipcRenderer.removeListener(EIPC_CHANNELS.storage.onProgress, handler);
+      };
+    },
   },
 };
 

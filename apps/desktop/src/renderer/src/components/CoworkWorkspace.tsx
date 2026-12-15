@@ -334,7 +334,7 @@ function AssistantMessageRow({
     <div
       data-cds="AssistantMessage"
       data-pending-fold={pendingFold ? "true" : undefined}
-      className="cds-msg-group cds-message-fade-up py-0.5"
+      className="cds-msg-group cds-message-fade-up navis-response-font py-0.5"
     >
       <MarkdownView content={text} streaming={streaming} />
       {!(streaming || pendingFold) && (
@@ -418,6 +418,8 @@ export function CoworkWorkspace() {
   const decideApproval = useAppStore((s) => s.decideApproval);
   const answerDialog = useAppStore((s) => s.answerDialog);
   const openSettings = useAppStore((s) => s.openSettings);
+  const displayName = useAppStore((s) => s.appSettings.displayName);
+  const autoScrollOnSend = useAppStore((s) => s.appSettings.autoScrollOnSend);
 
   const [draft, setDraft] = useState("");
   const [dragOver, setDragOver] = useState(false);
@@ -433,7 +435,11 @@ export function CoworkWorkspace() {
   const prevEmptyRef = useRef<boolean | null>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const greeting = useMemo(() => getTimeGreeting(), []);
+  const greeting = useMemo(() => {
+    const base = getTimeGreeting();
+    const trimmed = displayName?.trim();
+    return trimmed ? `${trimmed}，${base}` : base;
+  }, [displayName]);
 
   const sessionApprovals = pendingApprovals.filter(
     (a) => !activeSession || a.sessionId === activeSession.id,
@@ -538,6 +544,7 @@ export function CoworkWorkspace() {
     setUserScrolledUp(false);
     const attachmentNames = activeSession?.uploads.map((u) => u.relativePath);
     void sendMessage(text, attachmentNames).then(() => {
+      if (!autoScrollOnSend) return;
       setTimeout(() => {
         const el = scrollRef.current;
         if (!el) return;
@@ -585,7 +592,12 @@ export function CoworkWorkspace() {
   const persistentComposer = (
     <div
       ref={composerSlotRef}
-      className={cn("w-full", showEmptyState ? "max-w-[720px]" : "mx-auto max-w-[760px]")}
+      className={cn(
+        "w-full",
+        showEmptyState
+          ? "max-w-[720px]"
+          : "mx-auto max-w-[var(--navis-chat-max-w,760px)]",
+      )}
     >
       <ComposerCard
         draft={draft}
@@ -760,7 +772,7 @@ export function CoworkWorkspace() {
             className="min-h-0 flex-1 overflow-y-auto px-6 pt-3 pb-10"
             data-testid="cowork-timeline"
           >
-            <div className="mx-auto max-w-[760px] space-y-5">
+            <div className="mx-auto max-w-[var(--navis-chat-max-w,760px)] space-y-5">
               {renderBlocks.map((block, blockIdx) => {
                 switch (block.kind) {
                   case "user":
@@ -897,7 +909,7 @@ export function CoworkWorkspace() {
 
           {/* Bottom Docked Tray: Inline HITL Approval/Elicitation + Persistent Composer */}
           <div className="navis-composer-mask shrink-0 px-6 pt-3 pb-5">
-            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-3">
+            <div className="mx-auto flex w-full max-w-[var(--navis-chat-max-w,760px)] flex-col gap-3">
               {sessionApprovals.length > 0 && (
                 <div className="cds-approval-promote max-h-[42vh] space-y-2.5 overflow-y-auto">
                   {sessionApprovals.map((approval, idx) => (

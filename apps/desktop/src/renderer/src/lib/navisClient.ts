@@ -1,4 +1,7 @@
-import type { NavisPreloadApi } from "@navis/ipc-contract";
+import {
+  DEFAULT_APP_SETTINGS,
+  type NavisPreloadApi,
+} from "@navis/ipc-contract";
 
 const noopFallback: NavisPreloadApi = {
   window: {
@@ -128,6 +131,8 @@ const noopFallback: NavisPreloadApi = {
     stopVM: async () => noopFallback.vm.getStatus(),
     getExecutionMode: async () => ({ mode: "vm", localExecConsented: true }),
     setExecutionMode: async () => noopFallback.vm.getStatus(),
+    configure: async () => noopFallback.vm.getStatus(),
+    refreshProxy: async () => ({ ok: false, error: "当前为预览模式" }),
   },
   skills: {
     listSkills: async () => [],
@@ -159,6 +164,68 @@ const noopFallback: NavisPreloadApi = {
     deleteSchedule: async () => ({ ok: true }),
     runNow: async () => ({ ok: false }),
   },
+  settings: {
+    get: async () => ({ ...DEFAULT_APP_SETTINGS }),
+    update: async (patch) => ({ ...DEFAULT_APP_SETTINGS, ...patch }),
+    resetShortcuts: async () => ({ ...DEFAULT_APP_SETTINGS, shortcuts: {} }),
+    openConfigFile: async () => ({ ok: false, error: "当前为预览模式" }),
+    openDevTools: async () => ({ ok: false }),
+    restartOpsDaemon: async () => ({ ok: false, error: "当前为预览模式" }),
+    exportDiagnostics: async () => ({ ok: false, cancelled: true }),
+    clearCacheAndRestart: async () => ({ ok: false }),
+    exportAllSessions: async () => ({ ok: false, cancelled: true }),
+    pruneInactiveSessions: async () => ({
+      ok: true,
+      matchedCount: 0,
+      freedBytes: 0,
+      deletedIds: [],
+    }),
+    testNotification: async () => ({ ok: false }),
+  },
+  storage: {
+    getInfo: async () => ({
+      isCustomRoot: false,
+      rootDir: "",
+      dataDir: "",
+      vmBundleDir: "",
+      defaultDataDir: "",
+      defaultVmBundleDir: "",
+      canRelocate: false,
+      blockedReason: "当前为预览模式",
+      diskFreeBytes: 0,
+      diskTotalBytes: 0,
+    }),
+    getBreakdown: async () => ({
+      scannedAt: new Date().toISOString(),
+      totalBytes: 0,
+      dataDir: "",
+      vmBundleDir: "",
+      coworkTasks: {
+        totalBytes: 0,
+        sessionCount: 0,
+        inactive30dBytes: 0,
+        inactive30dCount: 0,
+        transcriptsBytes: 0,
+        uploadsBytes: 0,
+        outputsBytes: 0,
+        metadataAndDbBytes: 0,
+      },
+      runtime: {
+        totalBytes: 0,
+        items: [],
+      },
+      cachesAndLogs: {
+        totalBytes: 0,
+        logsBytes: 0,
+        webCacheBytes: 0,
+        otherBytes: 0,
+      },
+    }),
+    pickTargetFolder: async () => ({ cancelled: true }),
+    relocate: async () => ({ ok: false, error: "当前为预览模式" }),
+    resetToDefault: async () => ({ ok: false, error: "当前为预览模式" }),
+    onProgress: () => () => undefined,
+  },
 };
 
 export function getNavisApi(): NavisPreloadApi {
@@ -175,5 +242,7 @@ export function getNavisApi(): NavisPreloadApi {
     skills: { ...noopFallback.skills, ...(bridge.skills ?? {}) },
     mcp: { ...noopFallback.mcp, ...(bridge.mcp ?? {}) },
     schedules: { ...noopFallback.schedules, ...(bridge.schedules ?? {}) },
+    settings: { ...noopFallback.settings, ...(bridge.settings ?? {}) },
+    storage: { ...noopFallback.storage, ...(bridge.storage ?? {}) },
   };
 }

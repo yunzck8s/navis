@@ -27,14 +27,12 @@ function parseArgs(argv) {
   return opts;
 }
 
-function getDefaultSessionsDir() {
+function getUserDataDir() {
   if (process.platform === "win32") {
     return path.join(
       process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"),
       "@navis",
       "desktop",
-      "navis-data",
-      "sessions",
     );
   }
   if (process.platform === "darwin") {
@@ -44,17 +42,29 @@ function getDefaultSessionsDir() {
       "Application Support",
       "@navis",
       "desktop",
-      "navis-data",
-      "sessions",
     );
   }
   return path.join(
     process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
     "@navis",
     "desktop",
-    "navis-data",
-    "sessions",
   );
+}
+
+function getDefaultSessionsDir() {
+  const userDataDir = getUserDataDir();
+  const pointerPath = path.join(userDataDir, "storage-config.json");
+  if (fs.existsSync(pointerPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pointerPath, "utf8"));
+      if (parsed?.customRootDir) {
+        return path.join(parsed.customRootDir, "data", "sessions");
+      }
+    } catch {
+      // fallback to default
+    }
+  }
+  return path.join(userDataDir, "navis-data", "sessions");
 }
 
 function truncate(val, max = 140) {

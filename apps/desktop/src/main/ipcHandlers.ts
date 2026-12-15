@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import {
   app,
   dialog,
@@ -13,6 +15,7 @@ import {
   AddMcpServerRequestSchema,
   AgentModelConfigSchema,
   AnswerDialogRequestSchema,
+  AppSettingsPatchSchema,
   ApprovalDecideRequestSchema,
   CreateScheduleRequestSchema,
   CreateSessionRequestSchema,
@@ -20,7 +23,9 @@ import {
   EIPC_CHANNELS,
   ExportOutputRequestSchema,
   FetchProfileModelsRequestSchema,
+  OpenConfigFileRequestSchema,
   OpenPathRequestSchema,
+  PruneInactiveSessionsRequestSchema,
   ReadOutputPreviewRequestSchema,
   ReloadMcpServerRequestSchema,
   RemoveMcpServerRequestSchema,
@@ -34,6 +39,8 @@ import {
   SetPermissionModeRequestSchema,
   SetSessionModelRequestSchema,
   SetThinkingConfigRequestSchema,
+  StorageRelocateRequestSchema,
+  StorageResetRequestSchema,
   TestModelProfileRequestSchema,
   ToggleMcpServerRequestSchema,
   ToggleScheduleRequestSchema,
@@ -42,13 +49,18 @@ import {
   TriggerOfficialLoginRequestSchema,
   UpdateFolderMountModeRequestSchema,
   UploadFilesRequestSchema,
+  VmConfigureRequestSchema,
+  VmRefreshProxyRequestSchema,
   type PlatformInfo,
 } from "@navis/ipc-contract";
 import { detectCliAuthStatus } from "./authEnvBuilder.js";
 import type { CoworkManager } from "./coworkManager.js";
+import type { DesktopIntegrationManager } from "./desktopIntegration.js";
 import { getNativeBridge } from "./nativeBridge.js";
 import type { OpsDaemonClient } from "./opsDaemonClient.js";
+import type { SettingsStore } from "./settingsStore.js";
 import type { SkillLoader } from "./skillLoader.js";
+import type { StorageManager } from "./storageManager.js";
 import type { VmClient } from "./vmClient.js";
 
 export interface IpcHandlerDeps {
@@ -57,6 +69,10 @@ export interface IpcHandlerDeps {
   opsDaemon: OpsDaemonClient;
   vmClient: VmClient;
   skillLoader: SkillLoader;
+  settingsStore: SettingsStore;
+  storageManager: StorageManager;
+  desktopIntegration: DesktopIntegrationManager;
+  getDevLogPath: () => string;
   windowMaterial: "mica" | "vibrancy" | "none";
 }
 
@@ -87,7 +103,17 @@ function registerHandler<TResult>(
 }
 
 export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
-  const { getMainWindow, cowork, opsDaemon, vmClient, skillLoader } = deps;
+  const {
+    getMainWindow,
+    cowork,
+    opsDaemon,
+    vmClient,
+    skillLoader,
+    settingsStore,
+    storageManager,
+    desktopIntegration,
+    getDevLogPath,
+  } = deps;
 
   /* ------------------------------------------------------------------------ */
   /*  navis.window                                                            */
@@ -261,20 +287,24 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     const req = ExportOutputRequestSchema.parse(raw);
     let destDir = req.destinationDir;
     if (!destDir) {
-      const win = getMainWindow();
-      const picked = win
-        ? await dialog.showOpenDialog(win, {
-            title: "选择导出目录",
-            properties: ["openDirectory"],
-          })
-        : await dialog.showOpenDialog({
-            title: "选择导出目录",
-            properties: ["openDirectory"],
-          });
-      if (picked.canceled || picked.filePaths.length === 0) {
-        return { ok: false, cancelled: true };
+      if (!settingsStore.get().askWhereToSaveDownloads) {
+        destDir = app.getPath("downloads");
+      } else {
+        const win = getMainWindow();
+        const picked = win
+          ? await dialog.showOpenDialog(win, {
+              title: "选择导出目录",
+              properties: ["openDirectory"],
+            })
+          : await dialog.showOpenDialog({
+              title: "选择导出目录",
+              properties: ["openDirectory"],
+            });
+        if (picked.canceled || picked.filePaths.length === 0) {
+          return { ok: false, cancelled: true };
+        }
+        destDir = picked.filePaths[0];
       }
-      destDir = picked.filePaths[0];
     }
     return cowork.exportOutput(req, destDir);
   });
@@ -327,7 +357,11 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
 
   registerHandler(EIPC_CHANNELS.models.fetchModels, (_evt, raw) => {
     const req = FetchProfileModelsRequestSchema.parse(raw);
-    return opsDaemon.fetchProfileModels(req);
+    const settings = settingsStore.get();
+    return opsDaemon.fetchProfileModels(req, {
+      claudeBinPath: settings.claudeBinPath || undefined,
+      codexBinPath: settings.codexBinPath || undefined,
+    });
   });
 
   registerHandler(EIPC_CHANNELS.models.getAgentConfig, () =>
@@ -339,12 +373,15 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     return opsDaemon.saveAgentModelConfig(cfg);
   });
 
-  registerHandler(EIPC_CHANNELS.models.getAuthStatus, () =>
-    detectCliAuthStatus({
+  registerHandler(EIPC_CHANNELS.models.getAuthStatus, () => {
+    const settings = settingsStore.get();
+    return detectCliAuthStatus({
       opsDaemonConnected: opsDaemon.isConnected,
       opsDaemonAddr: opsDaemon.daemonAddr,
-    }),
-  );
+      claudeBinPath: settings.claudeBinPath || undefined,
+      codexBinPath: settings.codexBinPath || undefined,
+    });
+  });
 
   registerHandler(EIPC_CHANNELS.models.triggerOfficialLogin, (_evt, raw) => {
     const req = TriggerOfficialLoginRequestSchema.parse(raw);
@@ -406,6 +443,14 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   registerHandler(EIPC_CHANNELS.vm.setExecutionMode, (_evt, raw) => {
     const req = SetExecutionModeRequestSchema.parse(raw);
     return vmClient.setExecutionMode(req);
+  });
+  registerHandler(EIPC_CHANNELS.vm.configure, (_evt, raw) => {
+    const req = VmConfigureRequestSchema.parse(raw);
+    return vmClient.configure(req);
+  });
+  registerHandler(EIPC_CHANNELS.vm.refreshProxy, (_evt, raw) => {
+    const req = VmRefreshProxyRequestSchema.optional().parse(raw);
+    return vmClient.refreshProxy(req);
   });
 
   /* ------------------------------------------------------------------------ */
@@ -473,5 +518,292 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   registerHandler(EIPC_CHANNELS.schedules.runNow, (_evt, raw) => {
     const req = ScheduleIdRequestSchema.parse(raw);
     return cowork.runScheduleNow(req.scheduleId);
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /*  navis.settings                                                          */
+  /* ------------------------------------------------------------------------ */
+
+  registerHandler(EIPC_CHANNELS.settings.get, () => settingsStore.get());
+
+  registerHandler(EIPC_CHANNELS.settings.update, (_evt, raw) => {
+    const patch = AppSettingsPatchSchema.parse(raw);
+    const updated = settingsStore.update(patch);
+    desktopIntegration.applySettings(updated, cowork.hasActiveSessions());
+    vmClient.setVmTuning({
+      memoryMb: updated.vmMemoryMb,
+      cpuCount: updated.vmCpuCount,
+      idleTimeoutSec: updated.vmIdleTimeoutSec,
+      hideGlobs: updated.hideGlobs,
+    });
+    if (
+      patch.vmMemoryMb !== undefined ||
+      patch.vmCpuCount !== undefined ||
+      patch.vmIdleTimeoutSec !== undefined ||
+      patch.hideGlobs !== undefined
+    ) {
+      if (vmClient.isConnected()) {
+        void vmClient
+          .configure({
+            memoryMb: updated.vmMemoryMb,
+            cpuCount: updated.vmCpuCount,
+            idleTimeoutSec: updated.vmIdleTimeoutSec,
+            hideGlobs: updated.hideGlobs,
+          })
+          .catch(() => undefined);
+      }
+    }
+    if (
+      patch.proxyMode !== undefined ||
+      patch.httpProxy !== undefined ||
+      patch.httpsProxy !== undefined ||
+      patch.noProxy !== undefined
+    ) {
+      if (vmClient.isConnected()) {
+        if (updated.proxyMode === "custom") {
+          void vmClient
+            .refreshProxy({
+              httpProxy: updated.httpProxy,
+              httpsProxy: updated.httpsProxy,
+              noProxy: updated.noProxy,
+            })
+            .catch(() => undefined);
+        } else if (updated.proxyMode === "direct") {
+          void vmClient
+            .refreshProxy({ httpProxy: "", httpsProxy: "", noProxy: "*" })
+            .catch(() => undefined);
+        } else {
+          void vmClient.refreshProxy({}).catch(() => undefined);
+        }
+      }
+    }
+    return updated;
+  });
+
+  registerHandler(EIPC_CHANNELS.settings.resetShortcuts, () => {
+    return settingsStore.resetShortcuts();
+  });
+
+  registerHandler(EIPC_CHANNELS.settings.openConfigFile, async (_evt, raw) => {
+    const req = OpenConfigFileRequestSchema.parse(raw);
+    const { dataDir } = storageManager.getPaths();
+    let targetPath: string;
+    switch (req.target) {
+      case "mcp": {
+        targetPath = path.join(dataDir, "mcp-servers.json");
+        if (!fs.existsSync(targetPath)) {
+          fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+          fs.writeFileSync(targetPath, "[]\n", "utf8");
+        }
+        break;
+      }
+      case "settings": {
+        targetPath = settingsStore.getFilePath();
+        if (!fs.existsSync(targetPath)) {
+          fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+          fs.writeFileSync(
+            targetPath,
+            JSON.stringify(settingsStore.get(), null, 2),
+            "utf8",
+          );
+        }
+        break;
+      }
+      case "logs": {
+        const logFile = getDevLogPath();
+        targetPath = path.dirname(logFile);
+        fs.mkdirSync(targetPath, { recursive: true });
+        break;
+      }
+      case "dataDir": {
+        targetPath = dataDir;
+        fs.mkdirSync(targetPath, { recursive: true });
+        break;
+      }
+    }
+    const err = await shell.openPath(targetPath);
+    return err
+      ? { ok: false, path: targetPath, error: err }
+      : { ok: true, path: targetPath };
+  });
+
+  registerHandler(EIPC_CHANNELS.settings.openDevTools, () => {
+    const win = getMainWindow();
+    if (!win || win.isDestroyed()) return { ok: false };
+    win.webContents.openDevTools({ mode: "detach" });
+    return { ok: true };
+  });
+
+  registerHandler(EIPC_CHANNELS.settings.restartOpsDaemon, async () => {
+    try {
+      opsDaemon.stop();
+      const started = await opsDaemon.start();
+      return started
+        ? { ok: true }
+        : { ok: false, error: "ops-daemon 重启后未就绪" };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+
+  registerHandler(EIPC_CHANNELS.settings.exportDiagnostics, async () => {
+    const win = getMainWindow();
+    const defaultName = `navis-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+    const picked = win
+      ? await dialog.showSaveDialog(win, {
+          title: "导出诊断报告",
+          defaultPath: path.join(app.getPath("downloads"), defaultName),
+          filters: [{ name: "JSON", extensions: ["json"] }],
+        })
+      : await dialog.showSaveDialog({
+          title: "导出诊断报告",
+          defaultPath: path.join(app.getPath("downloads"), defaultName),
+          filters: [{ name: "JSON", extensions: ["json"] }],
+        });
+
+    if (picked.canceled || !picked.filePath) {
+      return { ok: false, cancelled: true };
+    }
+
+    const settings = settingsStore.get();
+    const logPath = getDevLogPath();
+    let recentLogs = "";
+    try {
+      if (fs.existsSync(logPath)) {
+        const raw = fs.readFileSync(logPath, "utf8");
+        recentLogs = raw.split(/\r?\n/).slice(-300).join("\n");
+      }
+    } catch {
+      recentLogs = "";
+    }
+
+    const [vmStatus, daemonHealth] = await Promise.all([
+      vmClient.getStatus().catch(() => null),
+      opsDaemon.healthz().catch(() => null),
+    ]);
+
+    const report = {
+      generatedAt: new Date().toISOString(),
+      platform: {
+        platform: process.platform,
+        arch: process.arch,
+        osRelease: os.release(),
+        appVersion: app.getVersion(),
+        electronVersion: process.versions.electron,
+        nodeVersion: process.versions.node,
+      },
+      storage: storageManager.getInfo(),
+      opsDaemon: {
+        connected: opsDaemon.isConnected,
+        addr: opsDaemon.daemonAddr,
+        health: daemonHealth,
+      },
+      vmStatus,
+      settings: {
+        ...settings,
+        globalInstructions: `[len=${settings.globalInstructions.length}]`,
+      },
+      recentLogs,
+    };
+
+    fs.writeFileSync(picked.filePath, JSON.stringify(report, null, 2), "utf8");
+    return { ok: true, exportedPath: picked.filePath };
+  });
+
+  registerHandler(EIPC_CHANNELS.settings.clearCacheAndRestart, async () => {
+    const win = getMainWindow();
+    if (win && !win.isDestroyed()) {
+      await win.webContents.session.clearCache().catch(() => undefined);
+    }
+    if (app.isPackaged) {
+      desktopIntegration.markQuitting();
+      app.relaunch();
+      app.exit(0);
+    } else if (win && !win.isDestroyed()) {
+      win.webContents.reloadIgnoringCache();
+    }
+    return { ok: true };
+  });
+
+  registerHandler(EIPC_CHANNELS.settings.exportAllSessions, async () => {
+    const win = getMainWindow();
+    const defaultName = `navis-sessions-${new Date().toISOString().slice(0, 10)}.json`;
+    const picked = win
+      ? await dialog.showSaveDialog(win, {
+          title: "导出全部会话记录",
+          defaultPath: path.join(app.getPath("downloads"), defaultName),
+          filters: [{ name: "JSON", extensions: ["json"] }],
+        })
+      : await dialog.showSaveDialog({
+          title: "导出全部会话记录",
+          defaultPath: path.join(app.getPath("downloads"), defaultName),
+          filters: [{ name: "JSON", extensions: ["json"] }],
+        });
+
+    if (picked.canceled || !picked.filePath) {
+      return { ok: false, cancelled: true };
+    }
+
+    const itemCount = cowork.exportAllSessions(picked.filePath);
+    return { ok: true, exportedPath: picked.filePath, itemCount };
+  });
+
+  registerHandler(EIPC_CHANNELS.settings.pruneInactiveSessions, (_evt, raw) => {
+    const req = PruneInactiveSessionsRequestSchema.optional().parse(raw);
+    return cowork.pruneInactiveSessions(
+      req?.olderThanDays ?? 30,
+      req?.dryRun ?? false,
+    );
+  });
+
+  registerHandler(EIPC_CHANNELS.settings.testNotification, () => {
+    const ok = desktopIntegration.notifyUser(settingsStore.get(), {
+      kind: "test",
+      title: "Navis 通知测试",
+      body: "桌面通知已启用，任务完成或需要审批时将提醒您。",
+    });
+    return { ok };
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /*  navis.storage                                                           */
+  /* ------------------------------------------------------------------------ */
+
+  registerHandler(EIPC_CHANNELS.storage.getInfo, () =>
+    storageManager.getInfo(),
+  );
+
+  registerHandler(EIPC_CHANNELS.storage.getBreakdown, () =>
+    storageManager.getBreakdown(),
+  );
+
+  registerHandler(EIPC_CHANNELS.storage.pickTargetFolder, async () => {
+    const win = getMainWindow();
+    const result = win
+      ? await dialog.showOpenDialog(win, {
+          title: "选择新的 Navis 存储根目录（例如 D:\\Navis）",
+          properties: ["openDirectory", "createDirectory"],
+        })
+      : await dialog.showOpenDialog({
+          title: "选择新的 Navis 存储根目录（例如 D:\\Navis）",
+          properties: ["openDirectory", "createDirectory"],
+        });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { cancelled: true };
+    }
+    return storageManager.validateTargetRoot(result.filePaths[0]);
+  });
+
+  registerHandler(EIPC_CHANNELS.storage.relocate, (_evt, raw) => {
+    const req = StorageRelocateRequestSchema.parse(raw);
+    return storageManager.relocate(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.storage.resetToDefault, (_evt, raw) => {
+    const req = StorageResetRequestSchema.optional().parse(raw);
+    return storageManager.resetToDefault(req);
   });
 }

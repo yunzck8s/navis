@@ -4,6 +4,8 @@ import type {
   AddMcpServerRequest,
   AgentModelConfig,
   AnswerDialogRequest,
+  AppSettings,
+  AppSettingsPatch,
   ApprovalDecideRequest,
   AuthStatus,
   CoworkSession,
@@ -12,6 +14,7 @@ import type {
   CreateSessionRequest,
   DeleteModelProfileRequest,
   ExecutionMode,
+  ExportDataResult,
   ExportOutputRequest,
   FetchProfileModelsRequest,
   FetchProfileModelsResult,
@@ -19,10 +22,13 @@ import type {
   ListPendingApprovalsResponse,
   McpServerConfig,
   ModelProfile,
+  OpenConfigFileRequest,
   OpenPathRequest,
   OutputArtifact,
   OutputPreview,
   PlatformInfo,
+  PruneInactiveSessionsRequest,
+  PruneInactiveSessionsResult,
   ReadOutputPreviewRequest,
   ReloadMcpServerRequest,
   RemoveMcpServerRequest,
@@ -38,6 +44,13 @@ import type {
   SetSessionModelRequest,
   SetThinkingConfigRequest,
   SkillInfo,
+  StorageBreakdown,
+  StorageInfo,
+  StorageMigrationProgress,
+  StorageRelocateRequest,
+  StorageRelocateResult,
+  StorageResetRequest,
+  StorageTargetPickResult,
   TestModelProfileRequest,
   TestModelProfileResult,
   ToggleMcpServerRequest,
@@ -51,6 +64,8 @@ import type {
   UploadedFile,
   UploadFilesRequest,
   UsageSummary,
+  VmConfigureRequest,
+  VmRefreshProxyRequest,
   VmStatus,
 } from "./schemas.js";
 
@@ -113,6 +128,8 @@ export interface NavisPreloadApi {
     stopVM(): Promise<VmStatus>;
     getExecutionMode(): Promise<{ mode: ExecutionMode; localExecConsented: boolean }>;
     setExecutionMode(req: SetExecutionModeRequest): Promise<VmStatus>;
+    configure(req: VmConfigureRequest): Promise<VmStatus>;
+    refreshProxy(req?: VmRefreshProxyRequest): Promise<{ ok: boolean; error?: string }>;
   };
   skills: {
     listSkills(): Promise<SkillInfo[]>;
@@ -131,5 +148,32 @@ export interface NavisPreloadApi {
     toggleSchedule(req: ToggleScheduleRequest): Promise<ScheduleItem>;
     deleteSchedule(req: ScheduleIdRequest): Promise<{ ok: boolean }>;
     runNow(req: ScheduleIdRequest): Promise<{ ok: boolean; sessionId?: string }>;
+  };
+  settings: {
+    get(): Promise<AppSettings>;
+    update(patch: AppSettingsPatch): Promise<AppSettings>;
+    resetShortcuts(): Promise<AppSettings>;
+    openConfigFile(
+      req: OpenConfigFileRequest,
+    ): Promise<{ ok: boolean; path?: string; error?: string }>;
+    openDevTools(): Promise<{ ok: boolean }>;
+    restartOpsDaemon(): Promise<{ ok: boolean; error?: string }>;
+    exportDiagnostics(): Promise<ExportDataResult>;
+    clearCacheAndRestart(): Promise<{ ok: boolean }>;
+    exportAllSessions(): Promise<ExportDataResult>;
+    pruneInactiveSessions(
+      req?: PruneInactiveSessionsRequest,
+    ): Promise<PruneInactiveSessionsResult>;
+    testNotification(): Promise<{ ok: boolean }>;
+  };
+  storage: {
+    getInfo(): Promise<StorageInfo>;
+    getBreakdown(): Promise<StorageBreakdown>;
+    pickTargetFolder(): Promise<StorageTargetPickResult>;
+    relocate(req: StorageRelocateRequest): Promise<StorageRelocateResult>;
+    resetToDefault(req?: StorageResetRequest): Promise<StorageRelocateResult>;
+    onProgress(
+      listener: (progress: StorageMigrationProgress) => void,
+    ): () => void;
   };
 }

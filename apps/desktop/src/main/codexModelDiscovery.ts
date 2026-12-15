@@ -138,9 +138,10 @@ export function mapCodexModelListPayload(result: unknown): ModelCapabilitySpec[]
  */
 export async function discoverCodexSubscriptionModels(opts?: {
   timeoutMs?: number;
+  codexBinPath?: string;
 }): Promise<FetchProfileModelsResult> {
   const start = Date.now();
-  const launch = resolveCodexBinary();
+  const launch = resolveCodexBinary(opts?.codexBinPath);
   if (!launch) {
     const fallback = getCuratedModelsForProvider("codex");
     return {

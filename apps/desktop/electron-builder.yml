@@ -23,6 +23,10 @@ extraResources:
     filter:
       - "navis-ops-daemon*"
       - "navis-cowork-svc*"
+  - from: build/icon.ico
+    to: icon.ico
+  - from: build/appicon.png
+    to: appicon.png
 win:
   target:
     - target: nsis

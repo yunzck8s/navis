@@ -1,0 +1,472 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Plus, RefreshCw, Search, X } from "lucide-react";
+import { useAppStore } from "../../store/useAppStore";
+import { DeviceStorageDialog } from "./DeviceStorageDialog";
+import { StorageRelocateDialog } from "./StorageRelocateDialog";
+import { SETTINGS_NAV, SETTINGS_SEARCH_CATALOG } from "./searchCatalog";
+import { AgentsTab } from "./tabs/AgentsTab";
+import { AppearanceTab } from "./tabs/AppearanceTab";
+import { CapabilitiesTab } from "./tabs/CapabilitiesTab";
+import { CoworkTab } from "./tabs/CoworkTab";
+import { type CustomizeSubTab, CustomizeTab } from "./tabs/CustomizeTab";
+import { DesktopAppTab } from "./tabs/DesktopAppTab";
+import { DeveloperTab } from "./tabs/DeveloperTab";
+import { ModelsTab } from "./tabs/ModelsTab";
+import { NotificationsTab } from "./tabs/NotificationsTab";
+import { PersonalizationTab } from "./tabs/PersonalizationTab";
+import { PrivacyTab } from "./tabs/PrivacyTab";
+import { UsageTab } from "./tabs/UsageTab";
+
+const GROUPS: Array<0 | 1 | 2 | 3> = [0, 1, 2, 3];
+
+export function SettingsModal() {
+  const initialized = useAppStore((s) => s.initialized);
+  const open = useAppStore((s) => s.settingsOpen);
+  const closeSettings = useAppStore((s) => s.closeSettings);
+  const settingsTab = useAppStore((s) => s.settingsTab);
+  const setSettingsTab = useAppStore((s) => s.setSettingsTab);
+  const prewarmSettings = useAppStore((s) => s.prewarmSettings);
+  const profiles = useAppStore((s) => s.profiles);
+  const refreshModelsAndAuth = useAppStore((s) => s.refreshModelsAndAuth);
+
+  const [showAddProvider, setShowAddProvider] = useState(false);
+  const [customizeSubTab, setCustomizeSubTab] =
+    useState<CustomizeSubTab>("mcp");
+  const [desktopDrillIn, setDesktopDrillIn] = useState<string | null>(null);
+  const [storageDialogOpen, setStorageDialogOpen] = useState(false);
+  const [relocateDialogOpen, setRelocateDialogOpen] = useState(false);
+
+  const [settingsSearch, setSettingsSearch] = useState("");
+  const [highlightedAnchor, setHighlightedAnchor] = useState<string | null>(
+    null,
+  );
+  const [settleTimedOut, setSettleTimedOut] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setShowAddProvider(false);
+      setDesktopDrillIn(null);
+      setStorageDialogOpen(false);
+      setRelocateDialogOpen(false);
+      setSettingsSearch("");
+      setHighlightedAnchor(null);
+      setSettleTimedOut(false);
+      return;
+    }
+    prewarmSettings();
+  }, [open, prewarmSettings]);
+
+  useEffect(() => {
+    if (settingsTab !== "models") {
+      setShowAddProvider(false);
+    }
+    if (settingsTab !== "desktop") {
+      setDesktopDrillIn(null);
+    }
+  }, [settingsTab]);
+
+  useEffect(() => {
+    if (!open || initialized) {
+      setSettleTimedOut(false);
+      return;
+    }
+    const timer = setTimeout(() => setSettleTimedOut(true), 500);
+    return () => clearTimeout(timer);
+  }, [open, initialized]);
+
+  useEffect(() => {
+    if (bodyScrollRef.current && !highlightedAnchor) {
+      bodyScrollRef.current.scrollTop = 0;
+    }
+  }, [settingsTab, highlightedAnchor]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open]);
+
+  const searchMatches = useMemo(() => {
+    const q = settingsSearch.trim().toLowerCase();
+    if (!q) return [];
+    return SETTINGS_SEARCH_CATALOG.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q),
+    );
+  }, [settingsSearch]);
+
+  if (!open) return null;
+
+  const jumpToItem = (item: (typeof SETTINGS_SEARCH_CATALOG)[number]) => {
+    setSettingsTab(item.tab);
+    if (item.tab === "models") {
+      setShowAddProvider(
+        item.id === "official-subs" || item.id === "api-templates",
+      );
+    }
+    if (item.tab === "customize" && (item.subTab === "mcp" || item.subTab === "skills")) {
+      setCustomizeSubTab(item.subTab);
+    }
+    if (item.tab === "desktop") {
+      setDesktopDrillIn(item.drillIn ?? null);
+    }
+    setSettingsSearch("");
+    setHighlightedAnchor(item.id);
+    requestAnimationFrame(() => {
+      const target = document.getElementById(`settings-anchor-${item.id}`);
+      target?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    });
+    setTimeout(() => {
+      setHighlightedAnchor((cur) => (cur === item.id ? null : cur));
+    }, 2000);
+  };
+
+  const handleRefreshModels = async () => {
+    setRefreshingModels(true);
+    try {
+      await refreshModelsAndAuth();
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
+  const activeNav = SETTINGS_NAV.find((n) => n.id === settingsTab);
+  const paneTitle =
+    settingsTab === "models"
+      ? showAddProvider
+        ? "添加供应商与订阅"
+        : "已添加的供应商与订阅"
+      : (activeNav?.label ?? "设置");
+
+  const waitingColdSettle = !initialized && profiles.length === 0;
+
+  return (
+    <div
+      data-testid="settings-modal"
+      className="cds-dialog-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
+      onClick={closeSettings}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="设置"
+        className="cds-dialog-panel grid h-[min(800px,calc(100dvh-2.5rem))] w-[calc(100vw-2rem)] max-w-[1024px] grid-cols-[220px_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-2xl border"
+        style={{
+          backgroundColor: "var(--bg-canvas)",
+          borderColor: "var(--border-machined)",
+          boxShadow: "var(--shadow-popover)",
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 1:1 Claude Desktop Spanning Top Header */}
+        <div
+          data-testid="settings-top-row"
+          className="col-span-full row-start-1 flex min-h-12 items-center justify-between border-b pr-3 pl-5"
+          style={{
+            backgroundColor: "var(--bg-sidebar)",
+            borderColor: "var(--border-hairline)",
+          }}
+        >
+          <div className="flex items-center gap-3">
+            <span
+              className="text-[15px] font-semibold leading-5"
+              style={{ color: "var(--text-primary)" }}
+            >
+              设置
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={closeSettings}
+            data-testid="close-settings-btn"
+            className="cds-ghost-btn cds-icon-press flex size-7 items-center justify-center rounded-md"
+            style={{ color: "var(--text-muted)" }}
+            aria-label="关闭设置"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+
+        {/* Left 220px Navigation Sidebar with Search + 4 Untitled Groups */}
+        <nav
+          className="row-start-2 flex min-h-0 w-[220px] flex-col border-r"
+          style={{
+            backgroundColor: "var(--bg-sidebar)",
+            borderColor: "var(--border-hairline)",
+          }}
+          aria-label="设置分类"
+        >
+          {/* Search Input (Ctrl+F) */}
+          <div className="px-3.5 pt-3.5 pb-2">
+            <div className="relative">
+              <Search
+                className="pointer-events-none absolute top-2.5 left-2.5 size-3.5"
+                style={{ color: "var(--text-muted)" }}
+              />
+              <input
+                ref={searchInputRef}
+                type="text"
+                data-testid="settings-search-input"
+                value={settingsSearch}
+                onChange={(e) => setSettingsSearch(e.target.value)}
+                placeholder="搜索设置 (Ctrl+F)"
+                aria-label="搜索设置项"
+                className="h-8 w-full rounded-lg pr-2 pl-8 text-[12.5px] outline-none"
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  boxShadow: "inset 0 0 0 1px var(--border-hairline)",
+                  color: "var(--text-primary)",
+                }}
+              />
+            </div>
+          </div>
+
+          {/* Grouped Navigation List */}
+          <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3.5 pt-1 pb-4">
+            {GROUPS.map((groupId, gIdx) => {
+              const items = SETTINGS_NAV.filter((n) => n.group === groupId);
+              return (
+                <div key={groupId}>
+                  {gIdx > 0 && (
+                    <div
+                      className="mx-1.5 mb-2.5 border-t"
+                      style={{ borderColor: "var(--border-hairline)" }}
+                    />
+                  )}
+                  <div className="space-y-0.5">
+                    {items.map((item) => {
+                      const Icon = item.icon;
+                      const active = settingsTab === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setSettingsTab(item.id);
+                            setSettingsSearch("");
+                          }}
+                          data-testid={`settings-tab-${item.id}`}
+                          className="cds-ghost-btn flex min-h-8 w-full items-center gap-2.5 rounded-lg px-2 py-1 text-[13.5px]"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: "var(--bg-active)",
+                                  color: "var(--text-primary)",
+                                  fontWeight: 500,
+                                }
+                              : { color: "var(--text-secondary)" }
+                          }
+                        >
+                          <Icon className="size-4 shrink-0" />
+                          <span className="truncate">{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </nav>
+
+        {/* Right Scrollable Content Pane */}
+        <div
+          className="row-start-2 flex min-h-0 min-w-0 flex-col"
+          style={{ backgroundColor: "var(--bg-canvas)" }}
+        >
+          {/* Contextual Sub-header */}
+          <div
+            className="flex min-h-12 shrink-0 items-center justify-between border-b px-6"
+            style={{ borderColor: "var(--border-hairline)" }}
+          >
+            <div className="flex items-center gap-2.5">
+              {settingsTab === "models" && showAddProvider && (
+                <button
+                  type="button"
+                  data-testid="back-to-providers-btn"
+                  onClick={() => setShowAddProvider(false)}
+                  className="cds-ghost-btn flex items-center gap-1 rounded-lg px-2 py-1 text-[12px]"
+                  style={{
+                    boxShadow: "inset 0 0 0 1px var(--border-hairline)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <ArrowLeft className="size-3.5" />
+                  <span>返回</span>
+                </button>
+              )}
+              <h2
+                className="text-[15px] font-semibold leading-5"
+                style={{ color: "var(--text-primary)" }}
+              >
+                {paneTitle}
+              </h2>
+            </div>
+
+            {settingsTab === "models" && !showAddProvider && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshModels()}
+                  disabled={refreshingModels}
+                  className="cds-ghost-btn flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] whitespace-nowrap"
+                  style={{
+                    boxShadow: "inset 0 0 0 1px var(--border-hairline)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <RefreshCw
+                    className={`size-3.5 ${refreshingModels ? "animate-spin" : ""}`}
+                  />
+                  <span>{refreshingModels ? "刷新中…" : "刷新状态"}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="add-provider-btn"
+                  onClick={() => setShowAddProvider(true)}
+                  className="navis-accent-btn flex items-center gap-1 rounded-lg px-3 py-1 text-[12px] font-medium whitespace-nowrap"
+                >
+                  <Plus className="size-3.5" />
+                  <span>添加供应商</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Search Matches Strip */}
+          {settingsSearch.trim() && (
+            <div
+              data-testid="settings-search-results"
+              className="max-h-48 space-y-1 overflow-y-auto border-b px-5 py-2"
+              style={{
+                backgroundColor: "var(--bg-sidebar)",
+                borderColor: "var(--border-hairline)",
+              }}
+            >
+              {searchMatches.length === 0 ? (
+                <div
+                  className="px-2 py-1.5 text-[12.5px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  未找到匹配的设置项
+                </div>
+              ) : (
+                searchMatches.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => jumpToItem(m)}
+                    className="navis-row-hover flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12.5px]"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    <span>{m.title}</span>
+                    <span
+                      className="text-[11.5px]"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {SETTINGS_NAV.find((n) => n.id === m.tab)?.label}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+
+          {/* Tab Body */}
+          <div
+            ref={bodyScrollRef}
+            key={settingsTab}
+            className="cds-arrive min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]"
+          >
+            {waitingColdSettle ? (
+              settleTimedOut ? (
+                <div className="space-y-4">
+                  <div className="cds-skel h-20 w-full" />
+                  <div className="cds-skel h-28 w-full" />
+                  <div className="cds-skel h-24 w-full" />
+                </div>
+              ) : (
+                <div className="h-40" aria-busy="true" />
+              )
+            ) : (
+              <>
+                {settingsTab === "models" && (
+                  <ModelsTab
+                    showAddProvider={showAddProvider}
+                    setShowAddProvider={setShowAddProvider}
+                    highlightedAnchor={highlightedAnchor}
+                  />
+                )}
+                {settingsTab === "usage" && (
+                  <UsageTab highlightedAnchor={highlightedAnchor} />
+                )}
+                {settingsTab === "agents" && (
+                  <AgentsTab highlightedAnchor={highlightedAnchor} />
+                )}
+                {settingsTab === "appearance" && (
+                  <AppearanceTab highlightedAnchor={highlightedAnchor} />
+                )}
+                {settingsTab === "personalization" && (
+                  <PersonalizationTab highlightedAnchor={highlightedAnchor} />
+                )}
+                {settingsTab === "capabilities" && (
+                  <CapabilitiesTab highlightedAnchor={highlightedAnchor} />
+                )}
+                {settingsTab === "notifications" && (
+                  <NotificationsTab highlightedAnchor={highlightedAnchor} />
+                )}
+                {settingsTab === "privacy" && (
+                  <PrivacyTab highlightedAnchor={highlightedAnchor} />
+                )}
+                {settingsTab === "cowork" && (
+                  <CoworkTab highlightedAnchor={highlightedAnchor} />
+                )}
+                {settingsTab === "customize" && (
+                  <CustomizeTab
+                    initialSubTab={customizeSubTab}
+                    highlightedAnchor={highlightedAnchor}
+                  />
+                )}
+                {settingsTab === "desktop" && (
+                  <DesktopAppTab
+                    drillIn={desktopDrillIn}
+                    setDrillIn={setDesktopDrillIn}
+                    onOpenStorageDialog={() => setStorageDialogOpen(true)}
+                    onOpenRelocateDialog={() => setRelocateDialogOpen(true)}
+                    highlightedAnchor={highlightedAnchor}
+                  />
+                )}
+                {settingsTab === "developer" && (
+                  <DeveloperTab highlightedAnchor={highlightedAnchor} />
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Sub-Dialogs */}
+      <DeviceStorageDialog
+        open={storageDialogOpen}
+        onClose={() => setStorageDialogOpen(false)}
+      />
+      <StorageRelocateDialog
+        open={relocateDialogOpen}
+        onClose={() => setRelocateDialogOpen(false)}
+      />
+    </div>
+  );
+}

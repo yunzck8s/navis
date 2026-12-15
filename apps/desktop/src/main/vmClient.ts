@@ -8,6 +8,8 @@ import type {
   FolderMount,
   SetExecutionModeRequest,
   VmBundleDiskStatus,
+  VmConfigureRequest,
+  VmRefreshProxyRequest,
   VmStatus,
 } from "@navis/ipc-contract";
 
@@ -149,8 +151,8 @@ interface PersistedVmState {
  */
 export class VmClient {
   private readonly pipePath: string;
-  private readonly bundleDir: string;
-  private readonly stateFilePath?: string;
+  private bundleDir: string;
+  private stateFilePath?: string;
   private readonly onEvent?: (method: string, params: Record<string, unknown>) => void;
   private socket: net.Socket | null = null;
   private connectPromise: Promise<void> | null = null;
@@ -165,6 +167,12 @@ export class VmClient {
     executionMode: "vm",
     localExecConsented: false,
   };
+  private tuning: {
+    memoryMb?: number;
+    cpuCount?: number;
+    idleTimeoutSec?: number;
+    hideGlobs?: string[];
+  } = {};
 
   constructor(opts: VmClientOptions = {}) {
     this.pipePath = opts.pipePath || getDefaultVmServicePipePath();
@@ -176,6 +184,34 @@ export class VmClient {
 
   get isEventsSubscribed(): boolean {
     return this.eventsSubscribed;
+  }
+
+  getBundleDir(): string {
+    return this.bundleDir;
+  }
+
+  setVmTuning(tuning: {
+    memoryMb?: number;
+    cpuCount?: number;
+    idleTimeoutSec?: number;
+    hideGlobs?: string[];
+  }): void {
+    this.tuning = {
+      ...this.tuning,
+      ...tuning,
+      hideGlobs: tuning.hideGlobs ? [...tuning.hideGlobs] : this.tuning.hideGlobs,
+    };
+  }
+
+  async rebindPaths(bundleDir: string, stateFilePath?: string): Promise<void> {
+    this.bundleDir = bundleDir;
+    if (stateFilePath !== undefined) {
+      this.stateFilePath = stateFilePath;
+      this.loadPersistedState();
+    }
+    if (this.isConnected()) {
+      await this.configure({ bundleDir }).catch(() => undefined);
+    }
   }
 
   isConnected(): boolean {
@@ -304,12 +340,25 @@ export class VmClient {
           };
         }
 
-        if (diag.bundleDir) {
+        if (diag.bundleDir && vmRunning) {
           effectiveBundleDir = diag.bundleDir;
           bundleDisks = this.inspectBundleDisks(effectiveBundleDir);
+        } else if (
+          diag.bundleDir &&
+          path.resolve(diag.bundleDir).toLowerCase() !==
+            path.resolve(this.bundleDir).toLowerCase()
+        ) {
+          // Keep Navis configured bundleDir authoritative when VM is stopped
+          void this.call(
+            "configure",
+            this.buildConfigurePayload({ bundleDir: this.bundleDir }),
+            2000,
+          ).catch(() => undefined);
         }
-        if (typeof diag.bundleReady === "boolean") {
+        if (typeof diag.bundleReady === "boolean" && vmRunning) {
           bundleReady = diag.bundleReady;
+        } else {
+          bundleReady = bundleDisks.every((d) => d.exists);
         }
       } else {
         const runningRes = (await this.call("isRunning", {}, 1500)) as
@@ -382,8 +431,83 @@ export class VmClient {
     };
   }
 
+  private buildConfigurePayload(
+    req?: VmConfigureRequest,
+  ): Record<string, unknown> {
+    const bundleDir = req?.bundleDir || this.bundleDir;
+    const sessionDataCandidate =
+      req?.sessionDataPath || path.join(bundleDir, "sessiondata.vhdx");
+    const hasSessionData =
+      Boolean(sessionDataCandidate) && fs.existsSync(sessionDataCandidate);
+
+    const payload: Record<string, unknown> = {
+      bundleDir,
+    };
+    if (hasSessionData) {
+      payload.sessionDataPath = sessionDataCandidate;
+    }
+    const mem = req?.memoryMb ?? this.tuning.memoryMb;
+    if (typeof mem === "number" && mem > 0) {
+      payload.memoryMb = mem;
+    }
+    const cpu = req?.cpuCount ?? this.tuning.cpuCount;
+    if (typeof cpu === "number" && cpu > 0) {
+      payload.cpuCount = cpu;
+    }
+    const idle = req?.idleTimeoutSec ?? this.tuning.idleTimeoutSec;
+    if (typeof idle === "number" && idle > 0) {
+      payload.idleTimeoutSec = idle;
+    }
+    const hideGlobs = req?.hideGlobs ?? this.tuning.hideGlobs;
+    if (Array.isArray(hideGlobs)) {
+      payload.hideGlobs = hideGlobs;
+    }
+    return payload;
+  }
+
+  async configure(req?: VmConfigureRequest): Promise<VmStatus> {
+    if (req) {
+      this.setVmTuning({
+        memoryMb: req.memoryMb,
+        cpuCount: req.cpuCount,
+        idleTimeoutSec: req.idleTimeoutSec,
+        hideGlobs: req.hideGlobs,
+      });
+    }
+    if (this.isConnected() || (await this.tryConnectQuietly(1000))) {
+      await this.call(
+        "configure",
+        this.buildConfigurePayload(req),
+        5000,
+      ).catch(() => undefined);
+    }
+    return this.getStatus();
+  }
+
+  async refreshProxy(
+    req?: VmRefreshProxyRequest,
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      await this.call(
+        "refreshProxy",
+        {
+          httpProxy: req?.httpProxy ?? "",
+          httpsProxy: req?.httpsProxy ?? "",
+          noProxy: req?.noProxy ?? "",
+        },
+        4000,
+      );
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   async startVM(): Promise<VmStatus> {
-    await this.call("configure", { bundleDir: this.bundleDir }, 5000).catch(
+    await this.call("configure", this.buildConfigurePayload(), 5000).catch(
       () => undefined,
     );
     await this.call(
@@ -399,7 +523,12 @@ export class VmClient {
     return this.getStatus();
   }
 
-  async mountPath(sessionId: string, mount: FolderMount): Promise<unknown> {
+  async mountPath(
+    sessionId: string,
+    mount: FolderMount,
+    hideGlobs?: string[],
+  ): Promise<unknown> {
+    const effectiveGlobs = hideGlobs ?? this.tuning.hideGlobs;
     return this.call("mountPath", {
       sessionId,
       shareName: mount.name,
@@ -407,6 +536,9 @@ export class VmClient {
       hostPath: mount.hostPath,
       guestPath: mount.vmPath,
       mode: mount.mode,
+      ...(effectiveGlobs && effectiveGlobs.length > 0
+        ? { hideGlobs: effectiveGlobs }
+        : {}),
     });
   }
 

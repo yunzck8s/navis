@@ -174,6 +174,15 @@ export function resolveCodexBinary(explicitPath?: string): ResolvedCliLaunch | n
   );
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
+      if (process.platform === "win32" && candidate.toLowerCase().endsWith(".cmd")) {
+        const unwrapped = unwrapWindowsCmdShim(candidate);
+        if (unwrapped) return unwrapped;
+        return {
+          command: process.env.ComSpec || "cmd.exe",
+          prefixArgs: ["/d", "/s", "/c", candidate],
+          displayPath: candidate,
+        };
+      }
       return { command: candidate, prefixArgs: [], displayPath: candidate };
     }
   }

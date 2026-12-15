@@ -32,6 +32,8 @@ export type CliWorkerInboundMessage =
       skillsPrompt?: string;
       thinkingEnabled?: boolean;
       thinkingEffort?: ThinkingEffortLevel;
+      claudeBinPath?: string;
+      codexBinPath?: string;
     }
   | {
       type: "send_message";

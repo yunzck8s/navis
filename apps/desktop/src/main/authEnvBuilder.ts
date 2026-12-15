@@ -573,11 +573,13 @@ export function buildSessionHarnessEnv(
 export function detectCliAuthStatus(opts?: {
   opsDaemonConnected?: boolean;
   opsDaemonAddr?: string;
+  claudeBinPath?: string;
+  codexBinPath?: string;
 }): AuthStatus {
   const home = os.homedir();
 
   // Detect Claude Code CLI (metadata check only — zero OAuth scraping)
-  const claudeBin = resolveClaudeBinary();
+  const claudeBin = resolveClaudeBinary(opts?.claudeBinPath);
   let claudeAuthenticated = false;
   let claudeAccountLabel: string | undefined;
 
@@ -620,7 +622,7 @@ export function detectCliAuthStatus(opts?: {
   };
 
   // Detect OpenAI Codex CLI (presence check only — zero token extraction)
-  const codexBin = resolveCodexBinary();
+  const codexBin = resolveCodexBinary(opts?.codexBinPath);
   const codexAuthPath = path.join(home, ".codex", "auth.json");
   const codexAuthenticated = fs.existsSync(codexAuthPath);
 

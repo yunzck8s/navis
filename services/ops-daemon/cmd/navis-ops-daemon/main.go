@@ -64,6 +64,12 @@ func main() {
 	}
 	defer st.Close()
 
+	if *workspaceDir != "" {
+		if err := st.NormalizeSessionWorkspaceDirs(context.Background(), *workspaceDir); err != nil {
+			log.Printf("normalize session workspace dirs: %v", err)
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

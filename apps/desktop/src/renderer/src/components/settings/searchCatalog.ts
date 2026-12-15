@@ -1,0 +1,194 @@
+import {
+  Activity,
+  Bell,
+  Blocks,
+  Bot,
+  Code2,
+  FolderCog,
+  KeyRound,
+  Monitor,
+  Palette,
+  Shield,
+  Sparkles,
+  UserCircle2,
+} from "lucide-react";
+import type { SettingsTab } from "../../store/useAppStore";
+
+export interface SettingsNavItem {
+  id: SettingsTab;
+  label: string;
+  icon: typeof KeyRound;
+  group: 0 | 1 | 2 | 3;
+}
+
+/**
+ * 1:1 Claude Desktop 4-group sidebar structure (adapted to Navis local-first stack):
+ * Group 0: 模型与订阅 / 用量 / Agent 调度
+ * Group 1: 外观 / 个性化 / 功能能力 / 通知 / 隐私与数据
+ * Group 2: Cowork / 自定义
+ * Group 3: 桌面应用 / 开发者
+ */
+export const SETTINGS_NAV: SettingsNavItem[] = [
+  { id: "models", label: "模型与订阅", icon: KeyRound, group: 0 },
+  { id: "usage", label: "用量", icon: Activity, group: 0 },
+  { id: "agents", label: "Agent 调度", icon: Bot, group: 0 },
+
+  { id: "appearance", label: "外观", icon: Palette, group: 1 },
+  { id: "personalization", label: "个性化", icon: UserCircle2, group: 1 },
+  { id: "capabilities", label: "功能能力", icon: Sparkles, group: 1 },
+  { id: "notifications", label: "通知", icon: Bell, group: 1 },
+  { id: "privacy", label: "隐私与数据", icon: Shield, group: 1 },
+
+  { id: "cowork", label: "Cowork", icon: FolderCog, group: 2 },
+  { id: "customize", label: "自定义", icon: Blocks, group: 2 },
+
+  { id: "desktop", label: "桌面应用", icon: Monitor, group: 3 },
+  { id: "developer", label: "开发者", icon: Code2, group: 3 },
+];
+
+export interface SettingsSearchItem {
+  id: string;
+  tab: SettingsTab;
+  title: string;
+  keywords: string;
+  subTab?: string;
+  drillIn?: string;
+}
+
+export const SETTINGS_SEARCH_CATALOG: SettingsSearchItem[] = [
+  {
+    id: "enabled-models",
+    tab: "models",
+    title: "已启用模型与能力表",
+    keywords: "models enabled active 模型 已启用 上下文 能力",
+  },
+  {
+    id: "official-subs",
+    tab: "models",
+    title: "官方订阅（Claude / Codex CLI）",
+    keywords: "claude codex oauth cli 订阅 登录",
+  },
+  {
+    id: "api-templates",
+    tab: "models",
+    title: "API 密钥与编程套餐模板",
+    keywords: "api key deepseek kimi glm qwen minimax openrouter ollama",
+  },
+  {
+    id: "usage-summary",
+    tab: "usage",
+    title: "Token 用量与估算费用明细",
+    keywords: "usage token cost 费用 用量 统计",
+  },
+  {
+    id: "agent-routing",
+    tab: "agents",
+    title: "主 / 子 Agent 模型分层调度",
+    keywords: "subagent agent explore plan review 子agent 调度 分层",
+  },
+  {
+    id: "cli-binaries",
+    tab: "agents",
+    title: "CLI 可执行文件路径覆盖（Claude / Codex）",
+    keywords: "cli binary path claude codex 可执行文件 路径",
+  },
+  {
+    id: "theme-appearance",
+    tab: "appearance",
+    title: "颜色主题（跟随系统 / 浅色 / 深色）",
+    keywords: "theme dark light system 主题 外观 深色 浅色 跟随系统",
+  },
+  {
+    id: "fonts-and-width",
+    tab: "appearance",
+    title: "界面字体、回复字体、对话宽度与界面缩放",
+    keywords: "font width zoom 字体 对话宽度 缩放",
+  },
+  {
+    id: "accessibility-motion",
+    tab: "appearance",
+    title: "动态效果与发送自动滚动",
+    keywords: "motion reduced scroll 无障碍 动效 滚动",
+  },
+  {
+    id: "personalization-profile",
+    tab: "personalization",
+    title: "个人称呼、工作背景与全局指令",
+    keywords: "personalization display name role instructions 个性化 称呼 全局指令",
+  },
+  {
+    id: "capabilities-thinking",
+    tab: "capabilities",
+    title: "默认深度思考、产物自动预览与发送快捷键",
+    keywords: "thinking effort artifacts send key enter 思考 推理 产物 快捷键",
+  },
+  {
+    id: "notifications-desktop",
+    tab: "notifications",
+    title: "桌面系统通知、提示音与任务栏闪烁",
+    keywords: "notification sound flash taskbar 通知 提示音 闪烁",
+  },
+  {
+    id: "privacy-data",
+    tab: "privacy",
+    title: "导出全部会话、清理过期会话与缓存",
+    keywords: "privacy export prune clear cache 隐私 导出 清理 缓存",
+  },
+  {
+    id: "cowork-permissions",
+    tab: "cowork",
+    title: "新建任务默认权限模式",
+    keywords: "permission ask auto bypass 权限 默认模式",
+  },
+  {
+    id: "cowork-trusted-folders",
+    tab: "cowork",
+    title: "受信任文件夹、敏感文件隐藏规则与网络代理",
+    keywords: "trusted folder hideglobs proxy 文件夹 隐藏规则 代理",
+  },
+  {
+    id: "customize-mcp",
+    tab: "customize",
+    subTab: "mcp",
+    title: "MCP 连接器与外部工具服务",
+    keywords: "mcp connector server 连接器 工具",
+  },
+  {
+    id: "customize-skills",
+    tab: "customize",
+    subTab: "skills",
+    title: "Cowork 协作技能包",
+    keywords: "skills 技能",
+  },
+  {
+    id: "desktop-startup-tray",
+    tab: "desktop",
+    title: "开机自启、系统托盘常驻与全局唤起热键",
+    keywords: "startup login tray hotkey quick entry 开机 托盘 热键",
+  },
+  {
+    id: "desktop-storage",
+    tab: "desktop",
+    title: "存储文件夹（换盘迁移）与存储空间管理",
+    keywords: "storage relocate disk space 换盘 迁移 存储 磁盘 空间",
+  },
+  {
+    id: "desktop-shortcuts",
+    tab: "desktop",
+    drillIn: "shortcuts",
+    title: "自定义键盘快捷键",
+    keywords: "shortcuts keybindings 快捷键 按键",
+  },
+  {
+    id: "developer-tools",
+    tab: "developer",
+    title: "本地 MCP 配置、日志目录、诊断报告与 DevTools",
+    keywords: "developer mcp config logs diagnostics devtools 开发者 日志 诊断",
+  },
+  {
+    id: "vm-diagnostics",
+    tab: "developer",
+    title: "运行环境与 Micro-VM 沙箱诊断及 CPU/内存调节",
+    keywords: "vm micro-vm hyper-v sandbox cpu memory 沙箱 虚拟化 内存",
+  },
+];

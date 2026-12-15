@@ -10,13 +10,23 @@ import {
   utilityProcess,
   type UtilityProcess,
 } from "electron";
-import { EIPC_CHANNELS, type CoworkEvent } from "@navis/ipc-contract";
+import {
+  EIPC_CHANNELS,
+  type CoworkEvent,
+  type StorageMigrationProgress,
+} from "@navis/ipc-contract";
 import { CoworkManager, type WorkerPortLike } from "./coworkManager.js";
+import { DesktopIntegrationManager } from "./desktopIntegration.js";
 import { createDevLogger } from "./devLogger.js";
 import { registerAllEipcHandlers } from "./ipcHandlers.js";
 import { OpsDaemonClient } from "./opsDaemonClient.js";
+import { SettingsStore } from "./settingsStore.js";
 import { SkillLoader } from "./skillLoader.js";
-import { VmClient } from "./vmClient.js";
+import {
+  resolveInitialStoragePaths,
+  StorageManager,
+} from "./storageManager.js";
+import { getDefaultVmBundleDir, VmClient } from "./vmClient.js";
 import type {
   CliWorkerInboundMessage,
   CliWorkerOutboundMessage,
@@ -48,6 +58,8 @@ let mainWindow: BrowserWindow | null = null;
 let coworkManager: CoworkManager | null = null;
 let opsDaemon: OpsDaemonClient | null = null;
 let vmClient: VmClient | null = null;
+let settingsStore: SettingsStore | null = null;
+let desktopIntegration: DesktopIntegrationManager | null = null;
 const spawnedWorkers: UtilityProcess[] = [];
 
 function wrapUtilityProcess<TIn, TOut>(
@@ -171,26 +183,45 @@ function broadcastEvent(event: CoworkEvent): void {
   }
 }
 
+function broadcastStorageProgress(progress: StorageMigrationProgress): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(EIPC_CHANNELS.storage.onProgress, progress);
+  }
+}
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
+    if (desktopIntegration) {
+      desktopIntegration.showMainWindow();
+      return;
+    }
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
+      if (!mainWindow.isVisible()) mainWindow.show();
       mainWindow.focus();
     }
   });
 
   app.whenReady().then(async () => {
-    const dataDir = path.join(app.getPath("userData"), "navis-data");
+    const userDataDir = app.getPath("userData");
+    const initialPaths = resolveInitialStoragePaths(
+      userDataDir,
+      getDefaultVmBundleDir(),
+    );
+    const dataDir = initialPaths.dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
 
     const devLogger = createDevLogger(dataDir, {
       startDir: mainDir,
       isPackaged: app.isPackaged,
     });
-    devLogger.log("main", `app ready (isPackaged=${String(app.isPackaged)})`);
+    devLogger.log(
+      "main",
+      `app ready (isPackaged=${String(app.isPackaged)}, dataDir=${dataDir}, vmBundleDir=${initialPaths.vmBundleDir})`,
+    );
 
     process.on("uncaughtException", (err) => {
       devLogger.log("main:uncaughtException", err.stack || err.message);
@@ -201,15 +232,25 @@ if (!gotSingleInstanceLock) {
       devLogger.log("main:unhandledRejection", msg);
     });
 
+    settingsStore = new SettingsStore(dataDir);
+    const initialSettings = settingsStore.get();
+
     const skillLoader = new SkillLoader({
       toggleStatePath: path.join(dataDir, "skills-state.json"),
     });
 
     vmClient = new VmClient({
+      bundleDir: initialPaths.vmBundleDir,
       stateFilePath: path.join(dataDir, "vm-state.json"),
       onEvent: (method, params) => {
         coworkManager?.handleVmEvent(method, params);
       },
+    });
+    vmClient.setVmTuning({
+      memoryMb: initialSettings.vmMemoryMb,
+      cpuCount: initialSettings.vmCpuCount,
+      idleTimeoutSec: initialSettings.vmIdleTimeoutSec,
+      hideGlobs: initialSettings.hideGlobs,
     });
     void vmClient.tryConnectQuietly().catch(() => false);
 
@@ -259,11 +300,32 @@ if (!gotSingleInstanceLock) {
       }
     });
 
+    desktopIntegration = new DesktopIntegrationManager({
+      mainDir,
+      getMainWindow: () => mainWindow,
+      onNewSession: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.executeJavaScript(
+            'window.dispatchEvent(new CustomEvent("navis:new-session"))',
+          ).catch(() => undefined);
+        }
+      },
+      onBeforeQuitRequested: () => {
+        desktopIntegration?.markQuitting();
+      },
+    });
+
     coworkManager = new CoworkManager({
       dataDir,
       opsDaemon,
       vmClient,
       skillLoader,
+      settingsStore,
+      onNotify: (payload) => {
+        if (settingsStore && desktopIntegration) {
+          desktopIntegration.notifyUser(settingsStore.get(), payload);
+        }
+      },
       cliWorker,
       mcpWorker,
       searchWorker,
@@ -284,7 +346,47 @@ if (!gotSingleInstanceLock) {
         }
         return result.filePaths[0];
       },
-      broadcastEvent,
+      broadcastEvent: (ev) => {
+        broadcastEvent(ev);
+        if (
+          settingsStore &&
+          desktopIntegration &&
+          coworkManager &&
+          (ev.type === "session.init" || ev.type === "turn.done" || ev.type === "error")
+        ) {
+          desktopIntegration.updateKeepAwake(
+            settingsStore.get(),
+            coworkManager.hasActiveSessions(),
+          );
+        }
+      },
+    });
+
+    const storageManager = new StorageManager({
+      userDataDir,
+      defaultVmBundleDir: getDefaultVmBundleDir(),
+      getDevLogPath: () => devLogger.logPath,
+      hasActiveSessions: () => coworkManager?.hasActiveSessions() ?? false,
+      pauseWatchers: () => coworkManager?.pauseWatchers(),
+      stopOpsDaemon: () => {
+        opsDaemon?.stop();
+      },
+      stopVm: async () => {
+        if (vmClient?.isConnected()) {
+          await vmClient.stopVM().catch(() => undefined);
+        }
+      },
+      onRebind: async (next) => {
+        settingsStore?.rebindDataDir(next.dataDir);
+        skillLoader.rebindDataDir(next.dataDir);
+        await vmClient?.rebindPaths(
+          next.vmBundleDir,
+          path.join(next.dataDir, "vm-state.json"),
+        );
+        await opsDaemon?.rebindDataDir(next.dataDir);
+        coworkManager?.rebindDataDir(next.dataDir);
+      },
+      onProgress: broadcastStorageProgress,
     });
 
     registerSafeNavisFileProtocol(coworkManager);
@@ -296,11 +398,27 @@ if (!gotSingleInstanceLock) {
       opsDaemon,
       vmClient,
       skillLoader,
+      settingsStore,
+      storageManager,
+      desktopIntegration,
+      getDevLogPath: () => devLogger.logPath,
       windowMaterial: material,
     });
 
     const { win } = createMainWindow();
     mainWindow = win;
+    desktopIntegration.attachWindowCloseHandler(
+      win,
+      () => settingsStore?.get() ?? initialSettings,
+    );
+    win.once("ready-to-show", () => {
+      if (settingsStore && desktopIntegration) {
+        desktopIntegration.applySettings(
+          settingsStore.get(),
+          coworkManager?.hasActiveSessions() ?? false,
+        );
+      }
+    });
     win.webContents.on(
       "console-message",
       (_ev, level, message, line, sourceId) => {
@@ -321,18 +439,33 @@ if (!gotSingleInstanceLock) {
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {
-        mainWindow = createMainWindow().win;
+        const nextWin = createMainWindow().win;
+        mainWindow = nextWin;
+        if (settingsStore && desktopIntegration) {
+          desktopIntegration.attachWindowCloseHandler(
+            nextWin,
+            () => settingsStore?.get() ?? initialSettings,
+          );
+        }
+      } else {
+        desktopIntegration?.showMainWindow();
       }
     });
   });
 
   app.on("window-all-closed", () => {
+    const keepInTray = settingsStore?.get().keepInTray ?? false;
+    if (keepInTray) {
+      return;
+    }
     if (process.platform !== "darwin") {
       app.quit();
     }
   });
 
   app.on("before-quit", () => {
+    desktopIntegration?.markQuitting();
+    desktopIntegration?.dispose();
     coworkManager?.dispose();
     opsDaemon?.stop();
     vmClient?.dispose();
