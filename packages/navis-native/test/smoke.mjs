@@ -29,6 +29,8 @@ async function run() {
     assert.ok(info.capabilities.includes('dpapi_credentials'));
     assert.ok(info.capabilities.includes('wininet_proxy'));
     assert.ok(info.capabilities.includes('cryptoapi_root_cas'));
+  } else if (process.platform === 'darwin') {
+    assert.ok(info.capabilities.includes('keychain_credentials'));
   }
 
   // 2. safe_fs: validatePathWithinRoot, writeSafeFile, readSafeFile, safeDeletePath
@@ -170,10 +172,10 @@ async function run() {
   }
 
   // 4. credentials: encryptSecret, decryptSecret
-  if (process.platform === 'win32') {
+  if (process.platform === 'win32' || process.platform === 'darwin') {
     const secrets = [
       '',
-      'navis-dpapi-smoke-secret-token-9876543210',
+      'navis-os-cred-smoke-secret-token-9876543210',
       '中文秘密-🔐-newline\nvalue',
     ];
     for (const secret of secrets) {
@@ -186,7 +188,7 @@ async function run() {
       assert.equal(native.decryptSecret(cipher), secret);
     }
     assert.throws(() => native.decryptSecret('***invalid-base64***'));
-    console.log('[smoke] DPAPI credentials checks passed');
+    console.log(`[smoke] ${process.platform === 'win32' ? 'DPAPI' : 'macOS Keychain'} credentials checks passed`);
   }
 
   // 5. system_net: getSystemProxy, getTrustedRootCas

@@ -388,6 +388,9 @@ CREATE TABLE IF NOT EXISTS schedules (
 	if err := s.ensureApprovalColumns(); err != nil {
 		return fmt.Errorf("store: migrate approvals: %w", err)
 	}
+	if err := s.migrateSSH(); err != nil {
+		return fmt.Errorf("store: migrate ssh: %w", err)
+	}
 	return nil
 }
 

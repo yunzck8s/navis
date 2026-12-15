@@ -9,6 +9,8 @@
 ## 已完成
 
 ### 2026-12
+- [x] Navis Linux SSH / SFTP 运维工作台全栈架构与 M1–M4 落地（对标 terminal.icu × Cowork 视觉统一 + Go SSH/SFTP/XTMON/Tunnel/MCP + Rust DPAPI/Keychain + 轻量本机终端）
+  - 计划详情：[2026-12-15-ssh-terminal-icu-architecture.md](plan/2026-12-15-ssh-terminal-icu-architecture.md)
 - [x] Navis K8s × Cowork 统一设计标准、安全确认/消息通知系统与完整功能升级（Phase 1–3）
   - 计划详情：[2026-12-15-k8s-cowork-unification.md](plan/2026-12-15-k8s-cowork-unification.md)
 - [x] K8s 多集群管理全栈架构与 M1–M4 落地（Go `ops-daemon` + `client-go`/Helm SDK + React 19 单渲染器工作台 + Cowork MCP/HITL Diff）

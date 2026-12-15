@@ -98,6 +98,83 @@ import type {
   SetSessionModelRequest,
   SetThinkingConfigRequest,
   SkillInfo,
+  SshActiveContext,
+  SshAuditEntry,
+  SshBookmark,
+  SshBookmarkIdRequest,
+  SshBookmarkSaveInput,
+  SshCloseLocalShellRequest,
+  SshCommandHistoryItem,
+  SshConfigSource,
+  SshDiagnosisRequest,
+  SshDiagnosisResult,
+  SshDuplicateHostRequest,
+  SshExportHostsRequest,
+  SshExportHostsResult,
+  SshGenerateKeyPairRequest,
+  SshGroup,
+  SshGroupDeleteRequest,
+  SshGroupReorderRequest,
+  SshGroupSaveInput,
+  SshHostIdRequest,
+  SshHostSaveInput,
+  SshHostStateEvent,
+  SshHostSummary,
+  SshIdentityIdRequest,
+  SshIdentitySaveInput,
+  SshIdentitySummary,
+  SshImportHostsRequest,
+  SshImportHostsResult,
+  SshIssueStreamLeaseRequest,
+  SshKeyPairResult,
+  SshKnownHost,
+  SshListAuditLogsRequest,
+  SshListBookmarksRequest,
+  SshListCommandHistoryRequest,
+  SshListProcessesRequest,
+  SshListTunnelsRequest,
+  SshLocalShellEvent,
+  SshLocalShellInfo,
+  SshOpenLocalShellRequest,
+  SshOpenLocalShellResult,
+  SshPingHostsRequest,
+  SshPingHostsResult,
+  SshProcessItem,
+  SshQuickCommand,
+  SshQuickCommandIdRequest,
+  SshQuickCommandSaveInput,
+  SshReestablishAllResult,
+  SshRemoveKnownHostRequest,
+  SshSftpChmodChownRequest,
+  SshSftpControlTransferRequest,
+  SshSftpControlTransferResult,
+  SshSftpDeleteRequest,
+  SshSftpEntry,
+  SshSftpExtractRequest,
+  SshSftpListRequest,
+  SshSftpListResult,
+  SshSftpListTransfersRequest,
+  SshSftpMkdirRequest,
+  SshSftpPrivilegeStatus,
+  SshSftpReadFileRequest,
+  SshSftpReadFileResult,
+  SshSftpRenameRequest,
+  SshSftpSetPrivilegeRequest,
+  SshSftpStartCrossTransferRequest,
+  SshSftpStartDownloadRequest,
+  SshSftpStartUploadRequest,
+  SshSftpStatRequest,
+  SshSftpWriteFileRequest,
+  SshSftpWriteFileResult,
+  SshSignalProcessRequest,
+  SshStreamLease,
+  SshTestConnectionRequest,
+  SshTestConnectionResult,
+  SshTransferJob,
+  SshTunnel,
+  SshTunnelIdRequest,
+  SshTunnelSaveInput,
+  SshWriteLocalShellRequest,
   StorageBreakdown,
   StorageInfo,
   StorageMigrationProgress,
@@ -123,6 +200,13 @@ import type {
   VmStatus,
 } from "./schemas.js";
 
+export interface DroppedFileLike {
+  readonly name: string;
+  readonly size?: number;
+  readonly type?: string;
+  readonly path?: string;
+}
+
 export interface NavisPreloadApi {
   window: {
     minimize(): Promise<void>;
@@ -133,6 +217,8 @@ export interface NavisPreloadApi {
     openPath(req: OpenPathRequest): Promise<{ ok: boolean; error?: string }>;
     selectFolder(req?: SelectFolderRequest): Promise<string | null>;
     selectFiles(req?: SelectFilesRequest): Promise<string[]>;
+    /** Resolves an absolute filesystem path for a dropped DOM `File` via Electron `webUtils.getPathForFile`. */
+    getPathForFile?: (file: DroppedFileLike) => string;
   };
   cowork: {
     listSessions(): Promise<CoworkSessionSummary[]>;
@@ -302,6 +388,160 @@ export interface NavisPreloadApi {
     onClusterStateChanged(
       listener: (event: K8sClusterStateEvent) => void,
     ): () => void;
+  };
+  ssh: {
+    /** Lists saved and `~/.ssh/config`-discovered hosts (never returns plaintext secrets). */
+    listHosts(): Promise<SshHostSummary[]>;
+    /** Creates or updates a managed SSH host; secrets are encrypted in the OS-backed vault. */
+    saveHost(req: SshHostSaveInput): Promise<SshHostSummary>;
+    /** Soft-deletes a managed SSH host by ID. */
+    deleteHost(req: SshHostIdRequest): Promise<{ ok: boolean }>;
+    /** Clones an existing SSH host configuration without exposing plaintext secrets. */
+    duplicateHost(req: SshDuplicateHostRequest): Promise<SshHostSummary>;
+    /** Probes SSH reachability and authentication for a saved host or unsaved draft. */
+    testConnection(
+      req: SshTestConnectionRequest,
+    ): Promise<SshTestConnectionResult>;
+    /** Concurrently measures TCP latency across hosts. */
+    pingHosts(req?: SshPingHostsRequest): Promise<SshPingHostsResult>;
+    /** Lists nested SSH host folder groups. */
+    listGroups(): Promise<SshGroup[]>;
+    /** Creates or updates an SSH host folder group. */
+    saveGroup(req: SshGroupSaveInput): Promise<SshGroup>;
+    /** Deletes an SSH host folder group. */
+    deleteGroup(req: SshGroupDeleteRequest): Promise<{ ok: boolean }>;
+    /** Persists drag-and-drop folder hierarchy and sort order. */
+    reorderGroups(req: SshGroupReorderRequest): Promise<SshGroup[]>;
+    /** Lists reusable SSH identities (never returns plaintext secrets). */
+    listIdentities(): Promise<SshIdentitySummary[]>;
+    /** Creates or updates a reusable SSH identity. */
+    saveIdentity(req: SshIdentitySaveInput): Promise<SshIdentitySummary>;
+    /** Deletes a reusable SSH identity. */
+    deleteIdentity(req: SshIdentityIdRequest): Promise<{ ok: boolean }>;
+    /** Generates an Ed25519 or RSA-4096 keypair, sealing the private key directly into the vault. */
+    generateKeyPair(req: SshGenerateKeyPairRequest): Promise<SshKeyPairResult>;
+    /** Lists trusted `known_hosts` host-key fingerprints. */
+    listKnownHosts(): Promise<SshKnownHost[]>;
+    /** Removes a trusted `known_hosts` entry by `host:port`. */
+    removeKnownHost(req: SshRemoveKnownHostRequest): Promise<{ ok: boolean }>;
+    /** Lists monitored `~/.ssh/config` and `Include` discovery sources. */
+    listSshConfigSources(): Promise<SshConfigSource[]>;
+    /** Forces an immediate rescan of all `~/.ssh/config` sources. */
+    rescanSshConfig(): Promise<SshHostSummary[]>;
+    /** Imports hosts from OpenSSH config text or JSON payload. */
+    importHosts(req: SshImportHostsRequest): Promise<SshImportHostsResult>;
+    /** Exports hosts as redacted OpenSSH config or JSON (never includes plaintext secrets). */
+    exportHosts(req?: SshExportHostsRequest): Promise<SshExportHostsResult>;
+    /** Issues a 15-minute single-use `/ws/ssh` stream lease (never exposes daemon master token). */
+    issueStreamLease(req?: SshIssueStreamLeaseRequest): Promise<SshStreamLease>;
+    /** Explicitly disconnects active pooled SSH sessions for a host. */
+    disconnectHost(req: SshHostIdRequest): Promise<{ ok: boolean }>;
+    /** Re-establishes active SSH connections and tunnels after OS sleep or network recovery. */
+    reestablishAll(): Promise<SshReestablishAllResult>;
+    /** Lists directory entries over SFTP. */
+    sftpList(req: SshSftpListRequest): Promise<SshSftpListResult>;
+    /** Retrieves SFTP metadata for a single remote path. */
+    sftpStat(req: SshSftpStatRequest): Promise<SshSftpEntry>;
+    /** Creates a remote directory over SFTP. */
+    sftpMkdir(
+      req: SshSftpMkdirRequest,
+    ): Promise<{ ok: boolean; path: string }>;
+    /** Renames or moves a remote file or directory over SFTP. */
+    sftpRename(req: SshSftpRenameRequest): Promise<{ ok: boolean }>;
+    /** Deletes one or more remote files or directories over SFTP. */
+    sftpDelete(
+      req: SshSftpDeleteRequest,
+    ): Promise<{ ok: boolean; deletedCount: number }>;
+    /** Updates POSIX permissions and/or ownership (`chmod`/`chown`) on a remote path. */
+    sftpChmodChown(req: SshSftpChmodChownRequest): Promise<{ ok: boolean }>;
+    /** Reads a remote text/config file (up to 10 MiB) for inline Monaco editing. */
+    sftpReadFile(req: SshSftpReadFileRequest): Promise<SshSftpReadFileResult>;
+    /** Atomically writes a remote file via temp staging and `posix-rename@openssh.com`. */
+    sftpWriteFile(
+      req: SshSftpWriteFileRequest,
+    ): Promise<SshSftpWriteFileResult>;
+    /** Extracts a remote archive on the target host. */
+    sftpExtract(
+      req: SshSftpExtractRequest,
+    ): Promise<{ ok: boolean; targetDir: string }>;
+    /** Enables or disables UID=0 verified `sudo sftp-server` elevation for a host. */
+    sftpSetPrivilege(
+      req: SshSftpSetPrivilegeRequest,
+    ): Promise<SshSftpPrivilegeStatus>;
+    /** Starts an SFTP file or streaming `tar` archive upload job. */
+    sftpStartUpload(req: SshSftpStartUploadRequest): Promise<SshTransferJob>;
+    /** Starts an SFTP file or streaming `tar` archive download job. */
+    sftpStartDownload(
+      req: SshSftpStartDownloadRequest,
+    ): Promise<SshTransferJob>;
+    /** Starts a direct server-to-server SFTP copy job without staging on host disk. */
+    sftpStartCrossTransfer(
+      req: SshSftpStartCrossTransferRequest,
+    ): Promise<SshTransferJob>;
+    /** Pauses, resumes, cancels, retries, or removes a transfer job. */
+    sftpControlTransfer(
+      req: SshSftpControlTransferRequest,
+    ): Promise<SshSftpControlTransferResult>;
+    /** Lists persisted and active SFTP transfer jobs. */
+    sftpListTransfers(
+      req?: SshSftpListTransfersRequest,
+    ): Promise<SshTransferJob[]>;
+    /** Lists all remote host processes for the Process Manager modal. */
+    listProcesses(req: SshListProcessesRequest): Promise<SshProcessItem[]>;
+    /** Sends a POSIX signal to a remote process (PID <= 1 is rejected). */
+    signalProcess(req: SshSignalProcessRequest): Promise<{ ok: boolean }>;
+    /** Lists configured SSH port-forwarding tunnels (`-L`/`-R`/`-D`). */
+    listTunnels(req?: SshListTunnelsRequest): Promise<SshTunnel[]>;
+    /** Creates or updates an SSH tunnel rule. */
+    saveTunnel(req: SshTunnelSaveInput): Promise<SshTunnel>;
+    /** Deletes an SSH tunnel rule. */
+    deleteTunnel(req: SshTunnelIdRequest): Promise<{ ok: boolean }>;
+    /** Starts an SSH tunnel listener. */
+    startTunnel(req: SshTunnelIdRequest): Promise<SshTunnel>;
+    /** Stops a running SSH tunnel listener. */
+    stopTunnel(req: SshTunnelIdRequest): Promise<SshTunnel>;
+    /** Lists parameterized quick commands. */
+    listQuickCommands(): Promise<SshQuickCommand[]>;
+    /** Creates or updates a parameterized quick command. */
+    saveQuickCommand(req: SshQuickCommandSaveInput): Promise<SshQuickCommand>;
+    /** Deletes a quick command. */
+    deleteQuickCommand(
+      req: SshQuickCommandIdRequest,
+    ): Promise<{ ok: boolean }>;
+    /** Lists SFTP directory bookmarks (global or host-scoped). */
+    listBookmarks(req?: SshListBookmarksRequest): Promise<SshBookmark[]>;
+    /** Creates or updates an SFTP directory bookmark. */
+    saveBookmark(req: SshBookmarkSaveInput): Promise<SshBookmark>;
+    /** Deletes an SFTP directory bookmark. */
+    deleteBookmark(req: SshBookmarkIdRequest): Promise<{ ok: boolean }>;
+    /** Queries structured OSC 633 / terminal command history. */
+    listCommandHistory(
+      req?: SshListCommandHistoryRequest,
+    ): Promise<SshCommandHistoryItem[]>;
+    /** Lists unified SSH UI and MCP audit log entries. */
+    listAuditLogs(req?: SshListAuditLogsRequest): Promise<SshAuditEntry[]>;
+    /** Syncs the active SSH host/CWD/file context to Cowork for AI awareness. */
+    syncCoworkContext(req: SshActiveContext): Promise<{ ok: boolean }>;
+    /** Opens or sends an SSH failure/selection/metric alert to Cowork AI diagnosis. */
+    sendToCoworkDiagnosis(
+      req: SshDiagnosisRequest,
+    ): Promise<SshDiagnosisResult>;
+    /** Subscribes to low-frequency host, tunnel, vault, and `~/.ssh/config` state events. */
+    onHostStateChanged(
+      listener: (event: SshHostStateEvent) => void,
+    ): () => void;
+    /** Lists allowlisted host local shells (`pwsh`, `powershell`, `cmd`, `wsl`, `zsh`, `bash`, `sh`). */
+    listLocalShells(): Promise<SshLocalShellInfo[]>;
+    /** Opens an isolated local shell session inside the Utility Process PTY worker. */
+    openLocalShell(
+      req?: SshOpenLocalShellRequest,
+    ): Promise<SshOpenLocalShellResult>;
+    /** Writes Base64-encoded UTF-8 input bytes to a running local shell session. */
+    writeLocalShell(req: SshWriteLocalShellRequest): Promise<{ ok: boolean }>;
+    /** Closes a running local shell session and terminates its child process tree. */
+    closeLocalShell(req: SshCloseLocalShellRequest): Promise<{ ok: boolean }>;
+    /** Subscribes to stdout/stderr data, exit, and error events from local shell sessions. */
+    onLocalShellEvent(listener: (event: SshLocalShellEvent) => void): () => void;
   };
 }
 

@@ -33,7 +33,14 @@ pub fn native_info() -> NativeInfo {
     "cryptoapi_root_cas".to_string(),
   ];
 
-  #[cfg(not(windows))]
+  #[cfg(target_os = "macos")]
+  let capabilities = vec![
+    "safe_fs".to_string(),
+    "keychain_credentials".to_string(),
+    "env_proxy".to_string(),
+  ];
+
+  #[cfg(all(not(windows), not(target_os = "macos")))]
   let capabilities = vec!["safe_fs".to_string(), "env_proxy".to_string()];
 
   NativeInfo {
@@ -61,6 +68,10 @@ mod tests {
       assert!(info.capabilities.iter().any(|c| c == "dpapi_credentials"));
       assert!(info.capabilities.iter().any(|c| c == "wininet_proxy"));
       assert!(info.capabilities.iter().any(|c| c == "cryptoapi_root_cas"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+      assert!(info.capabilities.iter().any(|c| c == "keychain_credentials"));
     }
   }
 }

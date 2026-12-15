@@ -37,6 +37,7 @@ type Server struct {
 	mcpSrv      *mcp.Server
 	scheduler   *scheduler.Scheduler
 	k8s         *K8sDeps
+	ssh         *SSHDeps
 
 	leaseMu   sync.RWMutex
 	mcpLeases map[string]string
@@ -52,6 +53,13 @@ type Option func(*Server)
 func WithK8s(deps K8sDeps) Option {
 	return func(s *Server) {
 		s.k8s = &deps
+	}
+}
+
+// WithSSH attaches the pure-Go SSH engine to the host-only control-plane API.
+func WithSSH(deps SSHDeps) Option {
+	return func(s *Server) {
+		s.ssh = &deps
 	}
 }
 
@@ -173,6 +181,9 @@ func (s *Server) registerRoutes() {
 
 	// Host-only Kubernetes Control API & WebSocket multiplex hub (NEVER on gatewayMux).
 	s.registerK8sRoutes()
+
+	// Host-only SSH Control API & WebSocket multiplex hub (NEVER on gatewayMux).
+	s.registerSSHRoutes()
 }
 
 func (s *Server) validToken(got string) bool {

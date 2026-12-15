@@ -2,7 +2,7 @@
 name = "navis-native"
 version = "0.1.0"
 edition = "2021"
-description = "Navis Rust N-API native addon: handle-based safe_fs, Windows Job Objects, DPAPI credentials, system proxy & root CA discovery"
+description = "Navis Rust N-API native addon: handle-based safe_fs, Windows Job Objects, OS credentials (Windows DPAPI / macOS Keychain), system proxy & root CA discovery"
 license = "MIT"
 
 [lib]
@@ -25,8 +25,19 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Threading",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+aes-gcm = "0.10"
+getrandom = "0.2"
+security-framework = "3"
+zeroize = "1"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+aes-gcm = "0.10"
+getrandom = "0.2"
+zeroize = "1"
 
 [build-dependencies]
 napi-build = "2"

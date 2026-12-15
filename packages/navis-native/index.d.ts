@@ -66,7 +66,8 @@ export function isProcessAlive(pid: number): boolean;
 
 /**
  * Encrypts a UTF-8 secret using OS credential protection (Windows DPAPI with
- * `CRYPTPROTECT_UI_FORBIDDEN`) and returns a base64-encoded ciphertext blob.
+ * `CRYPTPROTECT_UI_FORBIDDEN`, or macOS Keychain-stored 256-bit wrapping key
+ * with AES-256-GCM) and returns a base64-encoded ciphertext blob.
  */
 export function encryptSecret(plaintext: string): string;
 

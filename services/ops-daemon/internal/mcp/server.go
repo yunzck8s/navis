@@ -42,6 +42,7 @@ type Server struct {
 	store       *store.Store
 	gate        *policy.ApprovalGate
 	k8s         *K8sServices
+	ssh         *SSHServices
 	sdkServer   *sdk.Server
 	httpHandler http.Handler
 
@@ -56,6 +57,13 @@ type Option func(*Server)
 func WithK8s(svc K8sServices) Option {
 	return func(s *Server) {
 		s.k8s = &svc
+	}
+}
+
+// WithSSH attaches the pure-Go SSH engine services and registers the 14 ssh_* MCP tools.
+func WithSSH(svc SSHServices) Option {
+	return func(s *Server) {
+		s.ssh = &svc
 	}
 }
 
@@ -79,6 +87,9 @@ func New(version, token, defaultWorkspace string, st *store.Store, gate *policy.
 	s.registerTools(srv)
 	if s.k8s != nil {
 		s.registerK8sTools(srv)
+	}
+	if s.ssh != nil {
+		s.registerSSHTools(srv)
 	}
 
 	s.httpHandler = sdk.NewStreamableHTTPHandler(

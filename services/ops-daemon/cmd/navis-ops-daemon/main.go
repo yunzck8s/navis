@@ -31,6 +31,15 @@ import (
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/mcp"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/policy"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/scheduler"
+	sshconfig "github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/config"
+	sshdialer "github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/dialer"
+	sshknownhosts "github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/knownhosts"
+	sshmonitor "github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/monitor"
+	sshpty "github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/pty"
+	sshsftp "github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/sftp"
+	sshstream "github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/stream"
+	sshtunnel "github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/tunnel"
+	sshvault "github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/vault"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/store"
 )
 
@@ -123,6 +132,32 @@ func main() {
 		log.Printf("start cluster manager: %v", err)
 	}
 
+	sshVault := sshvault.NewEnvelope()
+	sshKnownHosts := sshknownhosts.NewVerifier(st)
+	sshConfigMgr := sshconfig.NewManager(st, bus, sshconfig.Options{})
+	sshDialer := sshdialer.NewManager(st, sshVault, sshKnownHosts, bus, sshdialer.Options{})
+	sshPtyMgr := sshpty.NewManager(sshDialer)
+	sshPtyMgr.SetStore(st)
+	sshSftpPool := sshsftp.NewPool(sshDialer, sshsftp.PoolOptions{})
+	sshSftpSvc := sshsftp.NewService(sshSftpPool, sshDialer)
+	sshTransfers := sshsftp.NewTransferManager(sshSftpPool, sshDialer, st)
+	sshProbeRunner := sshmonitor.NewSSHProbeRunner(sshDialer)
+	sshMonitor := sshmonitor.NewScheduler(sshProbeRunner, sshmonitor.SchedulerOptions{})
+	sshProcesses := sshmonitor.NewProcessManager(sshProbeRunner)
+	sshTunnels := sshtunnel.NewManager(st, sshDialer, bus, sshtunnel.Options{})
+	sshWSHub := sshstream.NewWSHub(sshPtyMgr, sshKnownHosts, sshDialer)
+	sshKnownHosts.SetPromptEmitter(sshWSHub.BroadcastHostKeyPrompt)
+	sshDialer.SetAuth2FAEmitter(sshWSHub.BroadcastAuth2FAPrompt)
+	sshWSHub.SetMonitorHandler(sshMonitor)
+	sshWSHub.SetTransferHandler(sshTransfers)
+	sshWSHub.SetZmodemHandler(sshPtyMgr.Zmodem())
+	sshWSHub.SetTypingNotifier(sshMonitor.NotifyUserTyping)
+	sshTransfers.SetBroadcaster(sshWSHub.BroadcastFrame)
+	if err := sshConfigMgr.Start(ctx); err != nil {
+		log.Printf("start ssh config manager: %v", err)
+	}
+	go sshTunnels.StartAutoTunnels(ctx, "")
+
 	mcpSrv := mcp.New(daemonVersion, *token, *workspaceDir, st, gate, mcp.WithK8s(mcp.K8sServices{
 		Clusters: clusterMgr,
 		Watcher:  multiplexer,
@@ -133,6 +168,13 @@ func main() {
 		Applier:  applier,
 		Helm:     helmClient,
 		Metrics:  metricsProv,
+	}), mcp.WithSSH(mcp.SSHServices{
+		Store:     st,
+		Dialer:    sshDialer,
+		SFTP:      sshSftpSvc,
+		Monitor:   sshMonitor,
+		Processes: sshProcesses,
+		Runner:    sshProbeRunner,
 	}))
 	sched := scheduler.New(st, bus, 15*time.Second)
 	sched.Start(ctx)
@@ -151,6 +193,18 @@ func main() {
 		Applier:      applier,
 		Helm:         helmClient,
 		Metrics:      metricsProv,
+	}), api.WithSSH(api.SSHDeps{
+		Vault:      sshVault,
+		Config:     sshConfigMgr,
+		KnownHosts: sshKnownHosts,
+		Dialer:     sshDialer,
+		PTY:        sshPtyMgr,
+		WSHub:      sshWSHub,
+		SFTP:       sshSftpSvc,
+		Transfers:  sshTransfers,
+		Monitor:    sshMonitor,
+		Processes:  sshProcesses,
+		Tunnels:    sshTunnels,
 	}))
 
 	ctrlLn, err := net.Listen("tcp", *addr)
@@ -214,6 +268,15 @@ func main() {
 	_ = crdReg.Close()
 	_ = clusterMgr.Close()
 	_ = kubeconfigMgr.Close()
+	sshTunnels.Close()
+	sshMonitor.Close()
+	sshTransfers.Close()
+	sshSftpPool.Close()
+	sshWSHub.Close()
+	sshPtyMgr.CloseAll()
+	sshDialer.Close()
+	_ = sshConfigMgr.Close()
+	sshVault.Lock()
 }
 
 func defaultDataDir() string {

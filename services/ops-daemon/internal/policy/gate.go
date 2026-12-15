@@ -39,13 +39,14 @@ var (
 	ErrAllowAlwaysDisallowed = errors.New("policy: allow_always is not permitted for destructive tools")
 )
 
-// ApprovalMeta carries optional structured context (title, diff preview, cluster ID)
-// persisted on the Approval record and emitted to the UI via EventBus.
+// ApprovalMeta carries optional structured context (title, diff preview, cluster ID,
+// and upward-only RiskOverride) persisted on the Approval record and emitted via EventBus.
 type ApprovalMeta struct {
-	Title       string
-	Summary     string
-	DiffPreview string
-	ClusterID   string
+	Title        string
+	Summary      string
+	DiffPreview  string
+	ClusterID    string
+	RiskOverride string // optional upward-only escalation (e.g. RiskMutating or RiskDestructive)
 }
 
 type decisionMsg struct {
@@ -123,7 +124,7 @@ func (g *ApprovalGate) ExecuteWithMeta(
 	fn func(context.Context) (string, error),
 ) (string, error) {
 	start := time.Now()
-	risk := g.Classify(toolName)
+	risk := escalateRisk(g.Classify(toolName), meta.RiskOverride)
 	inputBytes, _ := json.Marshal(input)
 	if len(inputBytes) == 0 {
 		inputBytes = []byte("{}")
@@ -313,6 +314,28 @@ func newID(prefix string) string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
 	return prefix + "_" + hex.EncodeToString(b[:])
+}
+
+func escalateRisk(base, override string) string {
+	rank := func(r string) int {
+		switch r {
+		case RiskReadOnly:
+			return 0
+		case RiskMutating:
+			return 1
+		case RiskDestructive:
+			return 2
+		default:
+			return 1
+		}
+	}
+	if override == "" {
+		return base
+	}
+	if rank(override) > rank(base) {
+		return override
+	}
+	return base
 }
 
 func truncate(s string, max int) string {

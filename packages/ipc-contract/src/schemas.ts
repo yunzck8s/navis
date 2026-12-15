@@ -1131,3 +1131,4 @@ export type StorageMigrationProgress = z.infer<
 >;
 
 export * from "./k8sSchemas.js";
+export * from "./sshSchemas.js";
