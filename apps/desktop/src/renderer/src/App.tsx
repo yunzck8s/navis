@@ -1,16 +1,24 @@
 import { useEffect } from "react";
-import { X } from "lucide-react";
 import { CommandPalette } from "./components/CommandPalette";
 import { CoworkWorkspace } from "./components/CoworkWorkspace";
 import { InspectorDrawer } from "./components/InspectorDrawer";
+import { K8sWorkspace } from "./components/k8s/K8sWorkspace";
 import { SchedulesView } from "./components/SchedulesView";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SkillsMcpView } from "./components/SkillsMcpView";
 import { TitleBar } from "./components/TitleBar";
+import { ToastViewport } from "./components/ui/ToastViewport";
 import { getNavisApi } from "./lib/navisClient";
-import { matchesShortcut, resolveShortcut } from "./lib/shortcuts";
+import {
+  dispatchScopedShortcut,
+  isShortcutSuppressedTarget,
+  matchesShortcut,
+  resolveShortcut,
+} from "./lib/shortcuts";
 import { useAppStore } from "./store/useAppStore";
+import { useK8sStore } from "./store/useK8sStore";
+import { useToastStore } from "./store/useToastStore";
 
 const INTERFACE_FONT_STACK: Record<string, string> = {
   system:
@@ -40,8 +48,6 @@ export function App() {
   const activeView = useAppStore((s) => s.activeView);
   const theme = useAppStore((s) => s.theme);
   const appSettings = useAppStore((s) => s.appSettings);
-  const toastMessage = useAppStore((s) => s.toastMessage);
-  const clearToast = useAppStore((s) => s.clearToast);
   const bootstrap = useAppStore((s) => s.bootstrap);
   const applyCoworkEvent = useAppStore((s) => s.applyCoworkEvent);
   const setStorageMigrationProgress = useAppStore(
@@ -50,6 +56,7 @@ export function App() {
 
   useEffect(() => {
     void bootstrap();
+    void useK8sStore.getState().bootstrapK8s();
     const api = getNavisApi();
     const unsubEvent = api.cowork.onEvent((event) => {
       applyCoworkEvent(event);
@@ -65,6 +72,7 @@ export function App() {
       unsubEvent();
       unsubStorage();
       window.removeEventListener("navis:new-session", handleTrayNewSession);
+      useToastStore.getState().clear();
     };
   }, [bootstrap, applyCoworkEvent, setStorageMigrationProgress]);
 
@@ -116,15 +124,52 @@ export function App() {
     appSettings.reducedMotion,
   ]);
 
-  // Global Claude Desktop–style keyboard shortcuts
+  // Global Claude Desktop–style + scoped K8s keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const shortcuts = useAppStore.getState().appSettings.shortcuts;
-      const target = e.target;
-      const isRecording =
-        target instanceof Element &&
-        Boolean(target.closest("[data-shortcut-recorder='true']"));
-      if (isRecording) return;
+      if (isShortcutSuppressedTarget(e.target)) {
+        // Still allow Escape to dismiss top-level app modals if open
+        if (e.key === "Escape") {
+          const s = useAppStore.getState();
+          if (s.previewModalOpen) {
+            s.setPreviewModalOpen(false);
+          } else if (s.commandPaletteOpen) {
+            s.closeCommandPalette();
+          } else if (s.settingsOpen) {
+            s.closeSettings();
+          }
+        }
+        return;
+      }
+
+      if (dispatchScopedShortcut(e) || e.defaultPrevented) {
+        return;
+      }
+
+      if (
+        useAppStore.getState().activeView === "k8s" &&
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key === "\\" || e.code === "Backslash")
+      ) {
+        e.preventDefault();
+        useK8sStore.getState().requestSplitRight();
+        return;
+      }
+
+      if (
+        useAppStore.getState().activeView === "k8s" &&
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "p"
+      ) {
+        e.preventDefault();
+        useK8sStore.getState().toggleClusterSelector();
+        return;
+      }
 
       if (
         matchesShortcut(e, resolveShortcut("commandPalette", shortcuts))
@@ -138,7 +183,10 @@ export function App() {
         useAppStore.getState().toggleSidebar();
         return;
       }
-      if (matchesShortcut(e, resolveShortcut("newSession", shortcuts))) {
+      if (
+        useAppStore.getState().activeView !== "k8s" &&
+        matchesShortcut(e, resolveShortcut("newSession", shortcuts))
+      ) {
         e.preventDefault();
         void useAppStore.getState().createSession();
         return;
@@ -153,7 +201,10 @@ export function App() {
         }
         return;
       }
-      if (matchesShortcut(e, resolveShortcut("focusComposer", shortcuts))) {
+      if (
+        useAppStore.getState().activeView === "cowork" &&
+        matchesShortcut(e, resolveShortcut("focusComposer", shortcuts))
+      ) {
         e.preventDefault();
         const composer = document.querySelector<HTMLTextAreaElement>(
           '[data-testid="cowork-composer"]',
@@ -177,12 +228,6 @@ export function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  useEffect(() => {
-    if (!toastMessage) return;
-    const timer = setTimeout(() => clearToast(), 4200);
-    return () => clearTimeout(timer);
-  }, [toastMessage, clearToast]);
-
   return (
     <div
       className="flex h-full w-full overflow-hidden"
@@ -204,6 +249,7 @@ export function App() {
               <InspectorDrawer />
             </>
           )}
+          {activeView === "k8s" && <K8sWorkspace />}
           {activeView === "skills-mcp" && <SkillsMcpView />}
           {activeView === "schedules" && <SchedulesView />}
         </div>
@@ -213,31 +259,8 @@ export function App() {
       <CommandPalette />
       <SettingsModal />
 
-      {/* Toast Notification */}
-      {toastMessage && (
-        <div
-          role="status"
-          className="cds-reveal-in fixed right-5 bottom-5 z-50 flex max-w-md items-center gap-3 rounded-xl px-4 py-2.5 text-[12.5px]"
-          style={{
-            backgroundColor: "var(--bg-popover)",
-            backdropFilter: "blur(14px)",
-            border: "1px solid var(--border-machined)",
-            color: "var(--text-primary)",
-            boxShadow: "var(--shadow-popover), var(--specular-popover)",
-          }}
-        >
-          <span className="flex-1">{toastMessage}</span>
-          <button
-            type="button"
-            onClick={clearToast}
-            className="navis-row-hover rounded-md p-0.5"
-            style={{ color: "var(--text-muted)" }}
-            aria-label="关闭提示"
-          >
-            <X className="size-3.5" />
-          </button>
-        </div>
-      )}
+      {/* Toast Notification Viewport */}
+      <ToastViewport />
     </div>
   );
 }

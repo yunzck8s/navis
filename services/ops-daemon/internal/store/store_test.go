@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,5 +178,245 @@ func TestStoreWALAndAllTables(t *testing.T) {
 	}
 	if gotSess.WorkspaceDir != relocatedSessDir {
 		t.Fatalf("WorkspaceDir = %q, want %q", gotSess.WorkspaceDir, relocatedSessDir)
+	}
+}
+
+func TestK8sSourcesAndClustersCRUD(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "k8s.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// 1. K8sSource CRUD
+	scannedAt := time.Now().UTC().Truncate(time.Millisecond)
+	src := K8sSource{
+		ID:            "src-default",
+		Kind:          "default",
+		Path:          "/home/user/.kube/config",
+		Label:         "Default kubeconfig",
+		Enabled:       true,
+		ClusterCount:  2,
+		LastScannedAt: &scannedAt,
+	}
+	if err := st.UpsertK8sSource(ctx, src); err != nil {
+		t.Fatalf("UpsertK8sSource: %v", err)
+	}
+	sources, err := st.ListK8sSources(ctx)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("ListK8sSources: err=%v len=%d", err, len(sources))
+	}
+	if sources[0].Path != src.Path || sources[0].ClusterCount != 2 || sources[0].LastScannedAt == nil {
+		t.Fatalf("unexpected source: %+v", sources[0])
+	}
+
+	src.ClusterCount = 3
+	src.LastError = "transient read warning"
+	if err := st.UpsertK8sSource(ctx, src); err != nil {
+		t.Fatalf("UpsertK8sSource update: %v", err)
+	}
+	sources, _ = st.ListK8sSources(ctx)
+	if sources[0].ClusterCount != 3 || sources[0].LastError != "transient read warning" {
+		t.Fatalf("source not updated: %+v", sources[0])
+	}
+
+	// 2. K8sCluster CRUD & partial preferences
+	c1 := K8sCluster{
+		ID:          "cls-beta",
+		SourceID:    "src-default",
+		SourcePath:  "/home/user/.kube/config",
+		ContextName: "beta-ctx",
+		Name:        "beta",
+		ServerURL:   "https://beta.example.com:6443",
+	}
+	c2 := K8sCluster{
+		ID:          "cls-alpha",
+		SourceID:    "src-default",
+		SourcePath:  "/home/user/.kube/config",
+		ContextName: "alpha-ctx",
+		Name:        "alpha",
+		ServerURL:   "https://alpha.example.com:6443",
+	}
+	if err := st.UpsertK8sCluster(ctx, c1); err != nil {
+		t.Fatalf("UpsertK8sCluster c1: %v", err)
+	}
+	if err := st.UpsertK8sCluster(ctx, c2); err != nil {
+		t.Fatalf("UpsertK8sCluster c2: %v", err)
+	}
+
+	pinnedTrue := true
+	alias := "Prod Beta"
+	accent := "#38bdf8"
+	defNS := "payments"
+	accNS := []string{"payments", "kube-system"}
+	labels := map[string]string{"env": "prod", "tier": "core"}
+	nodeImg := "ghcr.io/navis/node-shell:latest"
+	metricsOv := "monitoring/prometheus-server:9090"
+	skipRules := true
+	insecure := true
+	proxy := "http://127.0.0.1:8888"
+
+	updated, err := st.UpdateK8sClusterPrefs(ctx, "cls-beta", K8sClusterPrefsUpdate{
+		Alias:                &alias,
+		Pinned:               &pinnedTrue,
+		KeepAlive:            &pinnedTrue,
+		ColorAccent:          &accent,
+		DefaultNamespace:     &defNS,
+		AccessibleNamespaces: &accNS,
+		CustomLabels:         &labels,
+		NodeShellImage:       &nodeImg,
+		MetricsOverride:      &metricsOv,
+		SkipRulesReview:      &skipRules,
+		InsecureSkipVerify:   &insecure,
+		ProxyURL:             &proxy,
+	})
+	if err != nil {
+		t.Fatalf("UpdateK8sClusterPrefs: %v", err)
+	}
+	if updated.Alias != alias || !updated.Pinned || !updated.KeepAlive || updated.ProxyURL != proxy {
+		t.Fatalf("unexpected updated prefs: %+v", updated)
+	}
+
+	// Pinned cluster (cls-beta) should sort before unpinned (cls-alpha)
+	clusters, err := st.ListK8sClusters(ctx)
+	if err != nil || len(clusters) != 2 {
+		t.Fatalf("ListK8sClusters: err=%v len=%d", err, len(clusters))
+	}
+	if clusters[0].ID != "cls-beta" || clusters[1].ID != "cls-alpha" {
+		t.Fatalf("unexpected cluster sort order: %+v", clusters)
+	}
+
+	// Partial pref update should not clear other prefs
+	newAlias := "Prod Beta v2"
+	if _, err := st.UpdateK8sClusterPrefs(ctx, "cls-beta", K8sClusterPrefsUpdate{Alias: &newAlias}); err != nil {
+		t.Fatalf("partial UpdateK8sClusterPrefs: %v", err)
+	}
+	got, err := st.GetK8sCluster(ctx, "cls-beta")
+	if err != nil {
+		t.Fatalf("GetK8sCluster: %v", err)
+	}
+	if got.Alias != newAlias || !got.Pinned || got.ColorAccent != accent || len(got.AccessibleNamespaces) != 2 || got.CustomLabels["env"] != "prod" {
+		t.Fatalf("partial update lost existing prefs: %+v", got)
+	}
+
+	// Re-syncing discovery metadata via UpsertK8sCluster preserves user prefs
+	c1.ServerURL = "https://beta-new.example.com:6443"
+	if err := st.UpsertK8sCluster(ctx, c1); err != nil {
+		t.Fatalf("UpsertK8sCluster resync: %v", err)
+	}
+	got, _ = st.GetK8sCluster(ctx, "cls-beta")
+	if got.ServerURL != "https://beta-new.example.com:6443" || got.Alias != newAlias || !got.Pinned {
+		t.Fatalf("resync clobbered prefs or failed to update serverUrl: %+v", got)
+	}
+
+	// Soft-delete hides cluster from Get/List, and re-upsert restores it with prefs intact
+	if err := st.SoftDeleteK8sCluster(ctx, "cls-beta"); err != nil {
+		t.Fatalf("SoftDeleteK8sCluster: %v", err)
+	}
+	if _, err := st.GetK8sCluster(ctx, "cls-beta"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after soft delete, got %v", err)
+	}
+	clusters, _ = st.ListK8sClusters(ctx)
+	if len(clusters) != 1 || clusters[0].ID != "cls-alpha" {
+		t.Fatalf("expected only cls-alpha after soft delete, got %+v", clusters)
+	}
+	if err := st.SoftDeleteK8sCluster(ctx, "cls-beta"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on double soft delete, got %v", err)
+	}
+	if err := st.UpsertK8sCluster(ctx, c1); err != nil {
+		t.Fatalf("UpsertK8sCluster restore: %v", err)
+	}
+	restored, err := st.GetK8sCluster(ctx, "cls-beta")
+	if err != nil || restored.Alias != newAlias || !restored.Pinned {
+		t.Fatalf("restored cluster lost prefs: err=%v got=%+v", err, restored)
+	}
+
+	// DeleteK8sSource
+	if err := st.DeleteK8sSource(ctx, "src-default"); err != nil {
+		t.Fatalf("DeleteK8sSource: %v", err)
+	}
+	if err := st.DeleteK8sSource(ctx, "src-default"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on DeleteK8sSource, got %v", err)
+	}
+}
+
+func TestApprovalsMigrationFromLegacySchema(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Create a legacy approvals table without title, diff_preview, or cluster_id.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	legacyDDL := `
+CREATE TABLE approvals (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL,
+	tool_name TEXT NOT NULL,
+	risk_level TEXT NOT NULL,
+	summary TEXT NOT NULL,
+	input_json TEXT NOT NULL DEFAULT '{}',
+	status TEXT NOT NULL DEFAULT 'pending',
+	decision_note TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	decided_at TEXT
+);
+INSERT INTO approvals (id, session_id, tool_name, risk_level, summary, input_json, status, created_at)
+VALUES ('apr-legacy', 'sess-legacy', 'legacy_tool', 'mutating', 'Legacy summary', '{}', 'pending', '2026-01-01T00:00:00Z');
+`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		rawDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	rawDB.Close()
+
+	// Opening via store.Open must idempotently add missing columns.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy db: %v", err)
+	}
+	defer st.Close()
+
+	// Re-running migrate() must remain idempotent.
+	if err := st.migrate(); err != nil {
+		t.Fatalf("second migrate: %v", err)
+	}
+
+	legacyApr, err := st.GetApproval(ctx, "apr-legacy")
+	if err != nil {
+		t.Fatalf("GetApproval legacy: %v", err)
+	}
+	if legacyApr.Summary != "Legacy summary" || legacyApr.Title != "" || legacyApr.DiffPreview != "" || legacyApr.ClusterID != "" {
+		t.Fatalf("unexpected legacy approval: %+v", legacyApr)
+	}
+
+	// Creating and reading a new approval with Title, DiffPreview, ClusterID.
+	if err := st.CreateApproval(ctx, Approval{
+		ID:          "apr-k8s",
+		SessionID:   "sess-1",
+		ToolName:    "k8s_apply_yaml_diff",
+		RiskLevel:   "mutating",
+		Title:       "Apply Deployment web",
+		Summary:     "Update replicas 2 -> 4",
+		DiffPreview: "--- a\n+++ b\n-replicas: 2\n+replicas: 4",
+		ClusterID:   "cls-prod",
+		InputJSON:   json.RawMessage(`{"namespace":"default"}`),
+	}); err != nil {
+		t.Fatalf("CreateApproval k8s: %v", err)
+	}
+
+	got, err := st.GetApproval(ctx, "apr-k8s")
+	if err != nil {
+		t.Fatalf("GetApproval k8s: %v", err)
+	}
+	if got.Title != "Apply Deployment web" || !strings.Contains(got.DiffPreview, "+replicas: 4") || got.ClusterID != "cls-prod" {
+		t.Fatalf("unexpected k8s approval: %+v", got)
+	}
+
+	list, err := st.ListApprovals(ctx, "pending")
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListApprovals: err=%v len=%d", err, len(list))
 	}
 }

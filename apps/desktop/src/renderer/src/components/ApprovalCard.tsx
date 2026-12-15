@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import {
   Check,
   CheckCheck,
   ChevronDown,
   ChevronRight,
+  FileDiff,
   HelpCircle,
+  Hexagon,
   ShieldAlert,
   ShieldOff,
   TriangleAlert,
@@ -15,6 +17,12 @@ import type {
   PendingDialog,
 } from "@navis/ipc-contract";
 import { formatToolAction } from "../lib/modelConfig";
+
+const LazyMonacoDiffModal = lazy(() =>
+  import("./k8s/YamlEditorTab").then((m) => ({
+    default: m.MonacoDiffModal,
+  })),
+);
 
 interface ApprovalCardProps {
   approval: PendingApproval;
@@ -33,11 +41,13 @@ export function ApprovalCard({
 }: ApprovalCardProps) {
   const [denyReason, setDenyReason] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(Boolean(approval.diffPreview));
+  const [diffModalOpen, setDiffModalOpen] = useState(false);
   const isRwdUpgrade = approval.kind === "upgrade_rwd";
-  const isHigh = approval.riskLevel === "high";
+  const isDestructive = approval.riskLevel === "destructive";
+  const isHigh = approval.riskLevel === "high" || isDestructive;
 
   useEffect(() => {
-    if (!isPrimary || isRwdUpgrade) return;
+    if (!isPrimary || isRwdUpgrade || diffModalOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -51,14 +61,14 @@ export function ApprovalCard({
       if (e.key === "1" || e.key === "Enter") {
         e.preventDefault();
         onDecide(approval.id, "allow");
-      } else if (e.key === "2") {
+      } else if (e.key === "2" && !isDestructive) {
         e.preventDefault();
         onDecide(approval.id, "allow_always");
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [approval.id, denyReason, isPrimary, isRwdUpgrade, onDecide]);
+  }, [approval.id, denyReason, diffModalOpen, isDestructive, isPrimary, isRwdUpgrade, onDecide]);
 
   const kindLabel =
     approval.kind === "mcp_mutating"
@@ -110,7 +120,20 @@ export function ApprovalCard({
                   color: "var(--danger)",
                 }}
               >
-                高风险
+                {isDestructive ? "破坏性操作" : "高风险"}
+              </span>
+            )}
+            {approval.clusterId && (
+              <span
+                data-testid="approval-cluster-pill"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-medium"
+                style={{
+                  backgroundColor: "var(--accent-soft)",
+                  color: "var(--accent)",
+                }}
+              >
+                <Hexagon className="size-3" />
+                <span>{approval.clusterId}</span>
               </span>
             )}
             <span
@@ -133,27 +156,44 @@ export function ApprovalCard({
 
           {/* Collapsible Diff / Input Preview */}
           <div className="mt-2.5">
-            <button
-              type="button"
-              onClick={() => setDetailsOpen((v) => !v)}
-              className="flex items-center gap-1 text-[11.5px] font-medium transition-opacity hover:opacity-80"
-              style={{ color: "var(--text-muted)" }}
-            >
-              {detailsOpen ? (
-                <ChevronDown className="size-3.5" />
-              ) : (
-                <ChevronRight className="size-3.5" />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setDetailsOpen((v) => !v)}
+                className="flex items-center gap-1 text-[11.5px] font-medium transition-opacity hover:opacity-80"
+                style={{ color: "var(--text-muted)" }}
+              >
+                {detailsOpen ? (
+                  <ChevronDown className="size-3.5" />
+                ) : (
+                  <ChevronRight className="size-3.5" />
+                )}
+                <span>
+                  {approval.diffPreview
+                    ? detailsOpen
+                      ? "收起变更预览"
+                      : "查看变更预览"
+                    : detailsOpen
+                      ? "收起调用参数"
+                      : "查看调用参数"}
+                </span>
+              </button>
+
+              {approval.diffPreview && (
+                <button
+                  type="button"
+                  onClick={() => setDiffModalOpen(true)}
+                  className="cds-ghost-btn inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                  style={{
+                    borderColor: "var(--border-default)",
+                    color: "var(--accent)",
+                  }}
+                >
+                  <FileDiff className="size-3" />
+                  <span>View Full Diff (Monaco)</span>
+                </button>
               )}
-              <span>
-                {approval.diffPreview
-                  ? detailsOpen
-                    ? "收起变更预览"
-                    : "查看变更预览"
-                  : detailsOpen
-                    ? "收起调用参数"
-                    : "查看调用参数"}
-              </span>
-            </button>
+            </div>
 
             {detailsOpen && (
               <pre
@@ -224,29 +264,31 @@ export function ApprovalCard({
                     </kbd>
                   )}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => onDecide(approval.id, "allow_always")}
-                  className="cds-ghost-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
-                  style={{
-                    borderColor: "var(--border-machined)",
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  <CheckCheck className="size-3.5" />
-                  <span>本会话允许</span>
-                  {isPrimary && (
-                    <kbd
-                      className="rounded px-1 font-mono text-[10px]"
-                      style={{
-                        backgroundColor: "var(--bg-hover)",
-                        color: "var(--text-muted)",
-                      }}
-                    >
-                      2
-                    </kbd>
-                  )}
-                </button>
+                {!isDestructive && (
+                  <button
+                    type="button"
+                    onClick={() => onDecide(approval.id, "allow_always")}
+                    className="cds-ghost-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
+                    style={{
+                      borderColor: "var(--border-machined)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <CheckCheck className="size-3.5" />
+                    <span>本会话允许</span>
+                    {isPrimary && (
+                      <kbd
+                        className="rounded px-1 font-mono text-[10px]"
+                        style={{
+                          backgroundColor: "var(--bg-hover)",
+                          color: "var(--text-muted)",
+                        }}
+                      >
+                        2
+                      </kbd>
+                    )}
+                  </button>
+                )}
               </>
             )}
 
@@ -291,6 +333,22 @@ export function ApprovalCard({
           </div>
         </div>
       </div>
+
+      {diffModalOpen && approval.diffPreview && (
+        <Suspense fallback={null}>
+          <LazyMonacoDiffModal
+            open={diffModalOpen}
+            onClose={() => setDiffModalOpen(false)}
+            title={approval.title}
+            subtitle={
+              approval.clusterId
+                ? `集群: ${approval.clusterId} · ${approval.summary}`
+                : approval.summary
+            }
+            unifiedDiff={approval.diffPreview}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -11,6 +11,7 @@ import { CoworkTab } from "./tabs/CoworkTab";
 import { type CustomizeSubTab, CustomizeTab } from "./tabs/CustomizeTab";
 import { DesktopAppTab } from "./tabs/DesktopAppTab";
 import { DeveloperTab } from "./tabs/DeveloperTab";
+import { K8sTab } from "./tabs/K8sTab";
 import { ModelsTab } from "./tabs/ModelsTab";
 import { NotificationsTab } from "./tabs/NotificationsTab";
 import { PersonalizationTab } from "./tabs/PersonalizationTab";
@@ -439,6 +440,9 @@ export function SettingsModal() {
                     initialSubTab={customizeSubTab}
                     highlightedAnchor={highlightedAnchor}
                   />
+                )}
+                {settingsTab === "k8s" && (
+                  <K8sTab highlightedAnchor={highlightedAnchor} />
                 )}
                 {settingsTab === "desktop" && (
                   <DesktopAppTab

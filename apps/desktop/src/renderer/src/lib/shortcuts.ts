@@ -5,6 +5,94 @@ export type AppShortcutActionId =
   | "openSettings"
   | "focusComposer";
 
+export type KeyboardShortcutScope = "k8s-main-view" | "k8s-table" | "k8s-dock";
+
+export type ScopedShortcutHandler = (e: KeyboardEvent) => boolean | void;
+
+const VALID_SHORTCUT_SCOPES = new Set<KeyboardShortcutScope>([
+  "k8s-main-view",
+  "k8s-table",
+  "k8s-dock",
+]);
+
+const scopedHandlers = new Map<
+  KeyboardShortcutScope,
+  Set<ScopedShortcutHandler>
+>();
+
+export function isShortcutSuppressedTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if ((target as HTMLElement).isContentEditable) return true;
+  return Boolean(
+    target.closest(
+      "input, textarea, select, [contenteditable='true'], [data-shortcut-recorder='true'], .xterm, .monaco-editor",
+    ),
+  );
+}
+
+export function getActiveShortcutScopes(
+  target: EventTarget | null,
+): KeyboardShortcutScope[] {
+  const startEl =
+    target instanceof Element
+      ? target
+      : typeof document !== "undefined"
+        ? document.activeElement
+        : null;
+  if (!(startEl instanceof Element)) return [];
+
+  const scopes: KeyboardShortcutScope[] = [];
+  let cursor: Element | null = startEl;
+  while (cursor) {
+    const scopeEl: Element | null = cursor.closest("[data-keyboard-shortcut-scope]");
+    if (!scopeEl) break;
+    const raw = scopeEl.getAttribute("data-keyboard-shortcut-scope");
+    if (
+      raw &&
+      VALID_SHORTCUT_SCOPES.has(raw as KeyboardShortcutScope) &&
+      !scopes.includes(raw as KeyboardShortcutScope)
+    ) {
+      scopes.push(raw as KeyboardShortcutScope);
+    }
+    cursor = scopeEl.parentElement;
+  }
+  return scopes;
+}
+
+export function registerScopedShortcutHandler(
+  scope: KeyboardShortcutScope,
+  handler: ScopedShortcutHandler,
+): () => void {
+  let set = scopedHandlers.get(scope);
+  if (!set) {
+    set = new Set();
+    scopedHandlers.set(scope, set);
+  }
+  set.add(handler);
+  return () => {
+    set?.delete(handler);
+    if (set && set.size === 0) {
+      scopedHandlers.delete(scope);
+    }
+  };
+}
+
+export function dispatchScopedShortcut(e: KeyboardEvent): boolean {
+  if (isShortcutSuppressedTarget(e.target)) return false;
+  const scopes = getActiveShortcutScopes(e.target);
+  for (const scope of scopes) {
+    const handlers = scopedHandlers.get(scope);
+    if (!handlers) continue;
+    for (const handler of handlers) {
+      const handled = handler(e);
+      if (handled === true || e.defaultPrevented) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export interface AppShortcutActionSpec {
   id: AppShortcutActionId;
   label: string;

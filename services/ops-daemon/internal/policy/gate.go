@@ -32,11 +32,21 @@ const (
 )
 
 var (
-	ErrApprovalDenied   = errors.New("policy: tool invocation denied by user")
-	ErrApprovalTimeout  = errors.New("policy: approval request timed out")
-	ErrApprovalNotFound = errors.New("policy: pending approval not found")
-	ErrInvalidDecision  = errors.New("policy: decision must be allow, allow_always, or deny")
+	ErrApprovalDenied        = errors.New("policy: tool invocation denied by user")
+	ErrApprovalTimeout       = errors.New("policy: approval request timed out")
+	ErrApprovalNotFound      = errors.New("policy: pending approval not found")
+	ErrInvalidDecision       = errors.New("policy: decision must be allow, allow_always, or deny")
+	ErrAllowAlwaysDisallowed = errors.New("policy: allow_always is not permitted for destructive tools")
 )
+
+// ApprovalMeta carries optional structured context (title, diff preview, cluster ID)
+// persisted on the Approval record and emitted to the UI via EventBus.
+type ApprovalMeta struct {
+	Title       string
+	Summary     string
+	DiffPreview string
+	ClusterID   string
+}
 
 type decisionMsg struct {
 	Decision string
@@ -98,6 +108,20 @@ func (g *ApprovalGate) Execute(
 	input any,
 	fn func(context.Context) (string, error),
 ) (string, error) {
+	return g.ExecuteWithMeta(ctx, sessionID, toolName, ApprovalMeta{Summary: summary}, input, fn)
+}
+
+// ExecuteWithMeta checks policy with explicit ApprovalMeta (title, summary,
+// diffPreview, clusterId), persists those fields on store.Approval, publishes
+// them in approval.requested, runs fn when permitted, and writes audit_logs.
+func (g *ApprovalGate) ExecuteWithMeta(
+	ctx context.Context,
+	sessionID string,
+	toolName string,
+	meta ApprovalMeta,
+	input any,
+	fn func(context.Context) (string, error),
+) (string, error) {
 	start := time.Now()
 	risk := g.Classify(toolName)
 	inputBytes, _ := json.Marshal(input)
@@ -105,7 +129,7 @@ func (g *ApprovalGate) Execute(
 		inputBytes = []byte("{}")
 	}
 
-	decision, err := g.authorize(ctx, sessionID, toolName, risk, summary, inputBytes)
+	decision, err := g.authorize(ctx, sessionID, toolName, risk, meta, inputBytes)
 	if err != nil {
 		g.writeAudit(sessionID, toolName, risk, decision, string(inputBytes), "", time.Since(start), err)
 		return "", err
@@ -118,7 +142,8 @@ func (g *ApprovalGate) Execute(
 
 func (g *ApprovalGate) authorize(
 	ctx context.Context,
-	sessionID, toolName, risk, summary string,
+	sessionID, toolName, risk string,
+	meta ApprovalMeta,
 	inputBytes []byte,
 ) (string, error) {
 	if risk == RiskReadOnly {
@@ -137,14 +162,17 @@ func (g *ApprovalGate) authorize(
 
 	approvalID := newID("apr")
 	rec := store.Approval{
-		ID:        approvalID,
-		SessionID: sessionID,
-		ToolName:  toolName,
-		RiskLevel: risk,
-		Summary:   summary,
-		InputJSON: json.RawMessage(inputBytes),
-		Status:    "pending",
-		CreatedAt: time.Now().UTC(),
+		ID:          approvalID,
+		SessionID:   sessionID,
+		ToolName:    toolName,
+		RiskLevel:   risk,
+		Title:       meta.Title,
+		Summary:     meta.Summary,
+		InputJSON:   json.RawMessage(inputBytes),
+		DiffPreview: meta.DiffPreview,
+		ClusterID:   meta.ClusterID,
+		Status:      "pending",
+		CreatedAt:   time.Now().UTC(),
 	}
 	if err := g.store.CreateApproval(ctx, rec); err != nil {
 		return "error", fmt.Errorf("policy: persist approval: %w", err)
@@ -218,6 +246,9 @@ func (g *ApprovalGate) Decide(ctx context.Context, approvalID, decision, note st
 	}
 	if rec.Status != "pending" {
 		return rec, fmt.Errorf("policy: approval %s already decided (%s)", approvalID, rec.Status)
+	}
+	if rec.RiskLevel == RiskDestructive && decision == DecisionAllowAlways {
+		return store.Approval{}, ErrAllowAlwaysDisallowed
 	}
 
 	if err := g.store.UpdateApprovalDecision(ctx, approvalID, decision, note); err != nil {

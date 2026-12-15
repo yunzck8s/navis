@@ -1,10 +1,11 @@
-import { contextBridge, ipcRenderer } from "electron";
 import {
-  EIPC_CHANNELS,
   type CoworkEvent,
+  EIPC_CHANNELS,
+  type K8sClusterStateEvent,
   type NavisPreloadApi,
   type StorageMigrationProgress,
 } from "@navis/ipc-contract";
+import { contextBridge, ipcRenderer } from "electron";
 
 /**
  * Security boundary: validate top-frame + trusted origin before exposing any
@@ -167,6 +168,93 @@ const navisApi: NavisPreloadApi = {
       ipcRenderer.on(EIPC_CHANNELS.storage.onProgress, handler);
       return () => {
         ipcRenderer.removeListener(EIPC_CHANNELS.storage.onProgress, handler);
+      };
+    },
+  },
+  k8s: {
+    listClusters: () => invokeTyped(EIPC_CHANNELS.k8s.listClusters),
+    connectCluster: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.connectCluster, req),
+    disconnectCluster: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.disconnectCluster, req),
+    updateClusterPrefs: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.updateClusterPrefs, req),
+    listKubeconfigSources: () =>
+      invokeTyped(EIPC_CHANNELS.k8s.listKubeconfigSources),
+    addKubeconfigSource: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.addKubeconfigSource, req),
+    importKubeconfigYaml: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.importKubeconfigYaml, req),
+    removeKubeconfigSource: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.removeKubeconfigSource, req),
+    rescanKubeconfigSources: () =>
+      invokeTyped(EIPC_CHANNELS.k8s.rescanKubeconfigSources),
+    issueStreamLease: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.issueStreamLease, req),
+    getClusterOverview: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.getClusterOverview, req),
+    getCapabilities: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.getCapabilities, req),
+    listNamespaces: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.listNamespaces, req),
+    getResource: (req) => invokeTyped(EIPC_CHANNELS.k8s.getResource, req),
+    listResources: (req) => invokeTyped(EIPC_CHANNELS.k8s.listResources, req),
+    previewApplyDiff: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.previewApplyDiff, req),
+    applyYaml: (req) => invokeTyped(EIPC_CHANNELS.k8s.applyYaml, req),
+    executeAction: (req) => invokeTyped(EIPC_CHANNELS.k8s.executeAction, req),
+    getRolloutHistory: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.getRolloutHistory, req),
+    listPortForwards: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.listPortForwards, req),
+    startPortForward: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.startPortForward, req),
+    stopPortForward: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.stopPortForward, req),
+    listHelmReleases: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.listHelmReleases, req),
+    getHelmReleaseDetail: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.getHelmReleaseDetail, req),
+    installHelmChart: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.installHelmChart, req),
+    upgradeHelmRelease: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.upgradeHelmRelease, req),
+    rollbackHelmRelease: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.rollbackHelmRelease, req),
+    uninstallHelmRelease: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.uninstallHelmRelease, req),
+    listHelmCharts: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.listHelmCharts, req),
+    previewHelmUpgradeDiff: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.previewHelmUpgradeDiff, req),
+    getHelmRevisionDetail: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.getHelmRevisionDetail, req),
+    listHelmRepos: () => invokeTyped(EIPC_CHANNELS.k8s.listHelmRepos),
+    addHelmRepo: (req) => invokeTyped(EIPC_CHANNELS.k8s.addHelmRepo, req),
+    removeHelmRepo: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.removeHelmRepo, req),
+    updateHelmRepos: () => invokeTyped(EIPC_CHANNELS.k8s.updateHelmRepos),
+    queryMetrics: (req) => invokeTyped(EIPC_CHANNELS.k8s.queryMetrics, req),
+    getMetricsSnapshot: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.getMetricsSnapshot, req),
+    listAuditLogs: (req) => invokeTyped(EIPC_CHANNELS.k8s.listAuditLogs, req),
+    syncCoworkContext: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.syncCoworkContext, req),
+    sendToCoworkDiagnosis: (req) =>
+      invokeTyped(EIPC_CHANNELS.k8s.sendToCoworkDiagnosis, req),
+    onClusterStateChanged: (listener: (event: K8sClusterStateEvent) => void) => {
+      const handler = (
+        _evt: Electron.IpcRendererEvent,
+        payload: K8sClusterStateEvent,
+      ) => {
+        listener(payload);
+      };
+      ipcRenderer.on(EIPC_CHANNELS.k8s.onClusterStateChanged, handler);
+      return () => {
+        ipcRenderer.removeListener(
+          EIPC_CHANNELS.k8s.onClusterStateChanged,
+          handler,
+        );
       };
     },
   },

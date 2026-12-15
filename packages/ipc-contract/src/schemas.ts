@@ -417,12 +417,18 @@ export const PendingApprovalSchema = z.object({
   summary: z.string(),
   input: z.unknown(),
   diffPreview: z.string().optional(),
-  riskLevel: z.enum(["low", "medium", "high"]),
+  clusterId: z.string().optional(),
+  riskLevel: z.enum(["low", "medium", "high", "destructive"]),
   mountId: z.string().optional(),
   targetPath: z.string().optional(),
   createdAt: z.string(),
 });
 export type PendingApproval = z.infer<typeof PendingApprovalSchema>;
+
+export const ApprovalRequestSchema = PendingApprovalSchema.extend({
+  title: z.string().optional(),
+});
+export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
 
 export const ApprovalDecideRequestSchema = z.object({
   approvalId: z.string().min(1),
@@ -1123,3 +1129,5 @@ export const StorageMigrationProgressSchema = z.object({
 export type StorageMigrationProgress = z.infer<
   typeof StorageMigrationProgressSchema
 >;
+
+export * from "./k8sSchemas.js";

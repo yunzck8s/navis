@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
+import { K8sNavigator } from "./k8s/K8sNavigator";
 
 export function Sidebar() {
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
@@ -69,26 +70,38 @@ export function Sidebar() {
               onClick={() => setActiveView("cowork")}
               data-testid="nav-mode-cowork"
               className="cds-ghost-btn flex size-7 items-center justify-center rounded-[9px]"
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                color: "var(--claude)",
-                boxShadow: "0 1px 2px rgba(0,0,0,0.14), var(--specular-top)",
-              }}
-              title="Cowork AI 协作（当前）"
+              style={
+                activeView !== "k8s"
+                  ? {
+                      backgroundColor: "var(--bg-elevated)",
+                      color: "var(--claude)",
+                      boxShadow:
+                        "0 1px 2px rgba(0,0,0,0.14), var(--specular-top)",
+                    }
+                  : { color: "var(--text-muted)" }
+              }
+              title={activeView !== "k8s" ? "Cowork AI 协作（当前）" : "Cowork AI 协作"}
               aria-label="Cowork AI 协作"
             >
               <Sparkles className="size-3.5" />
             </button>
             <button
               type="button"
-              onClick={() =>
-                showToast("K8s 多集群管理将在 Phase 1-Ops 接入，当前专注 Cowork AI 引擎")
-              }
+              onClick={() => setActiveView("k8s")}
               data-testid="nav-mode-k8s"
               className="cds-ghost-btn flex size-7 items-center justify-center rounded-[9px]"
-              style={{ color: "var(--text-muted)" }}
-              title="K8s 多集群管理（即将推出）"
-              aria-label="K8s 多集群管理（即将推出）"
+              style={
+                activeView === "k8s"
+                  ? {
+                      backgroundColor: "var(--bg-elevated)",
+                      color: "var(--accent)",
+                      boxShadow:
+                        "0 1px 2px rgba(0,0,0,0.14), var(--specular-top)",
+                    }
+                  : { color: "var(--text-muted)" }
+              }
+              title={activeView === "k8s" ? "K8s 多集群管理（当前）" : "K8s 多集群管理"}
+              aria-label="K8s 多集群管理"
             >
               <Hexagon className="size-3.5" />
             </button>
@@ -130,8 +143,12 @@ export function Sidebar() {
         </button>
       </div>
 
-      {/* Machined primary action + borderless secondary navigation */}
-      <nav className="space-y-0.5 px-2.5 pt-1.5 pb-3" aria-label="主导航">
+      {activeView === "k8s" ? (
+        <K8sNavigator />
+      ) : (
+        <>
+          {/* Machined primary action + borderless secondary navigation */}
+          <nav className="space-y-0.5 px-2.5 pt-1.5 pb-3" aria-label="主导航">
         <button
           type="button"
           onClick={() => void createSession()}
@@ -323,6 +340,8 @@ export function Sidebar() {
           )}
         </div>
       </div>
+        </>
+      )}
 
       {/* Footer: Settings (with Hover-Ahead Prewarm) + Theme toggle + understated roadmap hint */}
       <div
@@ -372,7 +391,7 @@ export function Sidebar() {
           className="px-2.5 pt-0.5 text-[11px]"
           style={{ color: "var(--text-muted)", opacity: 0.72 }}
         >
-          K8s · SSH（即将推出）
+          SSH（即将推出）
         </div>
       </div>
     </aside>

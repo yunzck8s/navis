@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "dockview-react/dist/styles/dockview.css";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -93,6 +94,18 @@
   --effort-high-grad: linear-gradient(90deg, #4338CA, #6366F1);
   --effort-max: #7C3AED;
   --effort-max-grad: linear-gradient(90deg, #6D28D9, #7C3AED, #A855F7);
+
+  /* K8s Semantic Category Tokens (Light) */
+  --k8s-cat-overview: #3B66F5;
+  --k8s-cat-nodes: #0891B2;
+  --k8s-cat-workloads: #2563EB;
+  --k8s-cat-config: #D97706;
+  --k8s-cat-network: #0D9488;
+  --k8s-cat-storage: #7C3AED;
+  --k8s-cat-events: #E11D48;
+  --k8s-cat-namespaces: #4F46E5;
+  --k8s-cat-helm: #16A34A;
+  --k8s-cat-crds: #9333EA;
 }
 
 .dark {
@@ -168,6 +181,18 @@
   --effort-high-grad: linear-gradient(90deg, #4F46E5, #818CF8);
   --effort-max: #A855F7;
   --effort-max-grad: linear-gradient(90deg, #6D28D9, #9333EA, #A855F7);
+
+  /* K8s Semantic Category Tokens (Dark) */
+  --k8s-cat-overview: #5B8DEF;
+  --k8s-cat-nodes: #22D3EE;
+  --k8s-cat-workloads: #60A5FA;
+  --k8s-cat-config: #FBBF24;
+  --k8s-cat-network: #2DD4BF;
+  --k8s-cat-storage: #A78BFA;
+  --k8s-cat-events: #FB7185;
+  --k8s-cat-namespaces: #818CF8;
+  --k8s-cat-helm: #34D399;
+  --k8s-cat-crds: #C084FC;
 }
 
 @layer base {
@@ -359,9 +384,34 @@
   100% { opacity: 1; transform: scale(1); }
 }
 
+@keyframes cds-dialog-fade-out {
+  0% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes cds-dialog-panel-out {
+  0% { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(0.98); }
+}
+
 @keyframes cds-popover-in {
   0% { opacity: 0; transform: translateY(3px) scale(0.985); }
   100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes cds-popover-out {
+  0% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(3px) scale(0.985); }
+}
+
+@keyframes cds-toast-in {
+  0% { opacity: 0; transform: translateY(8px) scale(0.97); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes cds-toast-out {
+  0% { opacity: 1; transform: translateX(0) scale(1); }
+  100% { opacity: 0; transform: translateX(14px) scale(0.97); }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -392,6 +442,7 @@
   transition:
     background-color var(--cds-dur-fast) var(--cds-ease-snap),
     opacity var(--cds-dur-fast) var(--cds-ease-snap),
+    box-shadow var(--cds-dur-fast) var(--cds-ease-snap),
     transform var(--cds-dur-fast) var(--cds-ease-snap);
 }
 .navis-accent-btn:hover:not(:disabled) {
@@ -399,6 +450,10 @@
 }
 .navis-accent-btn:active:not(:disabled) {
   transform: scale(0.985);
+}
+.navis-accent-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--bg-canvas), 0 0 0 3.5px var(--accent);
 }
 .navis-accent-btn:disabled {
   opacity: 0.42;
@@ -412,16 +467,128 @@
     background-color var(--cds-dur-fast) var(--cds-ease-snap),
     color var(--cds-dur-fast) var(--cds-ease-snap),
     opacity var(--cds-dur-fast) var(--cds-ease-snap),
-    box-shadow var(--cds-dur-fast) var(--cds-ease-snap);
+    box-shadow var(--cds-dur-fast) var(--cds-ease-snap),
+    transform var(--cds-dur-fast) var(--cds-ease-snap);
 }
 .cds-ghost-btn:hover:not(:disabled) {
   background-color: var(--bg-hover);
   color: var(--text-primary);
 }
+.cds-ghost-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.cds-ghost-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--bg-canvas), 0 0 0 3.5px var(--accent);
+}
+.cds-ghost-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
 .cds-ghost-btn[data-active="true"] {
   background-color: var(--accent-soft);
   color: var(--accent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.cds-btn-secondary {
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--specular-top);
+  transition:
+    background-color var(--cds-dur-fast) var(--cds-ease-snap),
+    border-color var(--cds-dur-fast) var(--cds-ease-snap),
+    opacity var(--cds-dur-fast) var(--cds-ease-snap),
+    box-shadow var(--cds-dur-fast) var(--cds-ease-snap),
+    transform var(--cds-dur-fast) var(--cds-ease-snap);
+}
+.cds-btn-secondary:hover:not(:disabled) {
+  background-color: var(--bg-elevated-hover);
+}
+.cds-btn-secondary:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.cds-btn-secondary:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--bg-canvas), 0 0 0 3.5px var(--accent);
+}
+.cds-btn-secondary:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.cds-btn-danger {
+  background-color: var(--danger);
+  color: #ffffff;
+  transition:
+    background-color var(--cds-dur-fast) var(--cds-ease-snap),
+    opacity var(--cds-dur-fast) var(--cds-ease-snap),
+    box-shadow var(--cds-dur-fast) var(--cds-ease-snap),
+    transform var(--cds-dur-fast) var(--cds-ease-snap);
+}
+.cds-btn-danger:hover:not(:disabled) {
+  opacity: 0.9;
+}
+.cds-btn-danger:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.cds-btn-danger:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--bg-canvas), 0 0 0 3.5px var(--accent);
+}
+.cds-btn-danger:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.cds-btn-danger-ghost {
+  background-color: transparent;
+  color: var(--danger);
+  transition:
+    background-color var(--cds-dur-fast) var(--cds-ease-snap),
+    opacity var(--cds-dur-fast) var(--cds-ease-snap),
+    box-shadow var(--cds-dur-fast) var(--cds-ease-snap),
+    transform var(--cds-dur-fast) var(--cds-ease-snap);
+}
+.cds-btn-danger-ghost:hover:not(:disabled) {
+  background-color: var(--danger-soft);
+}
+.cds-btn-danger-ghost:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.cds-btn-danger-ghost:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--bg-canvas), 0 0 0 3.5px var(--accent);
+}
+.cds-btn-danger-ghost:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.cds-btn-ai {
+  background-color: var(--claude-soft);
+  color: var(--claude);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--claude) 24%, transparent);
+  transition:
+    background-color var(--cds-dur-fast) var(--cds-ease-snap),
+    opacity var(--cds-dur-fast) var(--cds-ease-snap),
+    box-shadow var(--cds-dur-fast) var(--cds-ease-snap),
+    transform var(--cds-dur-fast) var(--cds-ease-snap);
+}
+.cds-btn-ai:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--claude) 18%, transparent);
+}
+.cds-btn-ai:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.cds-btn-ai:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--bg-canvas), 0 0 0 3.5px var(--accent);
+}
+.cds-btn-ai:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .cds-icon-press {
@@ -481,6 +648,26 @@
   border: 1px solid var(--border-machined);
   box-shadow: var(--shadow-modal), var(--specular-popover);
   animation: cds-dialog-panel-in var(--cds-dur-base) var(--cds-ease-out) both;
+}
+
+.cds-dialog-fade-out {
+  animation: cds-dialog-fade-out 100ms var(--cds-ease-out) both;
+}
+
+.cds-dialog-panel-out {
+  animation: cds-dialog-panel-out 100ms var(--cds-ease-out) both;
+}
+
+.cds-popover-out {
+  animation: cds-popover-out 90ms var(--cds-ease-snap) both;
+}
+
+.cds-toast-in {
+  animation: cds-toast-in var(--cds-dur-base) var(--cds-ease-out) both;
+}
+
+.cds-toast-out {
+  animation: cds-toast-out 140ms var(--cds-ease-snap) both;
 }
 
 .cds-accordion {
@@ -735,6 +922,28 @@ aside:hover .df-sidebar-hover-reveal,
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--text-muted);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* K8s Rail Scroll (hide scrollbars cleanly, zero overhanging corner box) */
+.k8s-rail-scroll {
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.k8s-rail-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* Tinted active NamespaceFilter trigger */
+.k8s-ns-filter-active [data-testid="k8s-namespace-filter"] {
+  background-color: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated)) !important;
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent) !important;
+  color: var(--accent) !important;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1479,7 +1688,12 @@ aside:hover .df-sidebar-hover-reveal,
   .cds-starburst-active,
   .cds-stream-caret,
   .cds-shimmer-text,
-  .cds-morph-enter {
+  .cds-morph-enter,
+  .cds-dialog-fade-out,
+  .cds-dialog-panel-out,
+  .cds-popover-out,
+  .cds-toast-in,
+  .cds-toast-out {
     animation: none !important;
   }
   .cds-row-panel {
@@ -1503,7 +1717,49 @@ aside:hover .df-sidebar-hover-reveal,
   transition-delay: 0ms !important;
   scroll-behavior: auto !important;
 }
+html[data-reduced-motion="true"] .cds-dialog-fade-out,
+html[data-reduced-motion="true"] .cds-dialog-panel-out,
+html[data-reduced-motion="true"] .cds-popover-out,
+html[data-reduced-motion="true"] .cds-toast-in,
+html[data-reduced-motion="true"] .cds-toast-out {
+  animation: none !important;
+}
 
 .settings-group-dividers > [data-settings-row] + [data-settings-row] {
   border-top: 1px solid var(--border-hairline);
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Dockview Theme Overrides (Navis Solid Tokens — zero backdrop-filter)      */
+/* -------------------------------------------------------------------------- */
+
+.dockview-theme-dark,
+.dockview-theme-light {
+  --dv-background-color: var(--bg-canvas);
+  --dv-group-view-background-color: var(--bg-canvas);
+  --dv-tabs-and-actions-container-background-color: var(--bg-elevated);
+  --dv-tabs-and-actions-container-height: 34px;
+  --dv-activegroup-visiblepanel-tab-background-color: var(--bg-canvas);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--bg-elevated);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--bg-canvas);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--bg-elevated);
+  --dv-activegroup-visiblepanel-tab-color: var(--text-primary);
+  --dv-activegroup-hiddenpanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--text-muted);
+  --dv-tab-divider-color: var(--border-subtle);
+  --dv-separator-border: var(--border-subtle);
+  --dv-active-sash-color: var(--accent);
+  --dv-icon-hover-background-color: var(--bg-hover);
+  --dv-drag-over-background-color: var(--accent-soft);
+  --dv-drag-over-border-color: var(--accent);
+  --dv-tabs-container-scrollbar-color: var(--border-default);
+}
+
+.dv-dockview,
+.dv-dockview .dv-groupview,
+.dv-dockview .dv-tabs-and-actions-container,
+.dv-dockview .dv-content-container {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }

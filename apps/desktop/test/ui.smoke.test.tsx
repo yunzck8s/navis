@@ -1,6 +1,14 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
+  type AuthStatus,
+  type CoworkEvent,
+  type CoworkSession,
+  DEFAULT_APP_SETTINGS,
+  type ModelProfile,
+  type NavisPreloadApi,
+} from "@navis/ipc-contract";
+import {
   act,
   cleanup,
   fireEvent,
@@ -8,15 +16,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  DEFAULT_APP_SETTINGS,
-  type AuthStatus,
-  type CoworkEvent,
-  type CoworkSession,
-  type ModelProfile,
-  type NavisPreloadApi,
-} from "@navis/ipc-contract";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { getDefaultModelProfiles } from "../src/main/authEnvBuilder";
 import { App } from "../src/renderer/src/App";
 import { turnExpansionStore } from "../src/renderer/src/components/TurnStatus";
@@ -389,6 +389,128 @@ function createMockNavisApi(opts?: {
       resetToDefault: vi.fn(async () => ({ ok: true })),
       onProgress: vi.fn(() => () => undefined),
     },
+    k8s: {
+      listClusters: vi.fn(async () => []),
+      connectCluster: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      disconnectCluster: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      updateClusterPrefs: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      listKubeconfigSources: vi.fn(async () => []),
+      addKubeconfigSource: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      importKubeconfigYaml: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      removeKubeconfigSource: vi.fn(async () => ({ ok: true })),
+      rescanKubeconfigSources: vi.fn(async () => []),
+      issueStreamLease: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      getClusterOverview: vi.fn(async (req) => ({
+        clusterId: req.clusterId,
+        k8sVersion: "",
+        nodesReady: 0,
+        nodesTotal: 0,
+        nodeRoles: {},
+        kubeletVersions: [],
+        versionSkewDetected: false,
+        podCount: 0,
+        podsRunning: 0,
+        podsPending: 0,
+        podsFailed: 0,
+        namespaceCount: 0,
+        metricsSource: "none" as const,
+        recentWarnings: [],
+        updatedAt: new Date().toISOString(),
+      })),
+      getCapabilities: vi.fn(async (req) => ({
+        clusterId: req.clusterId,
+        apiResources: [],
+        crds: [],
+        allowedActions: {},
+        rulesReviewSkipped: false,
+        discoveredAt: new Date().toISOString(),
+      })),
+      listNamespaces: vi.fn(async () => []),
+      getResource: vi.fn(async () => null),
+      listResources: vi.fn(async () => []),
+      previewApplyDiff: vi.fn(async () => ({
+        beforeYaml: "",
+        afterYaml: "",
+        conflicts: [],
+        warnings: [],
+        isNewResource: false,
+      })),
+      applyYaml: vi.fn(async () => ({
+        ok: false,
+        appliedResources: [],
+        warnings: [],
+        error: "not implemented",
+      })),
+      executeAction: vi.fn(async () => ({
+        ok: false,
+        message: "not implemented",
+      })),
+      getRolloutHistory: vi.fn(async () => ({ revisions: [] })),
+      listPortForwards: vi.fn(async () => []),
+      startPortForward: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      stopPortForward: vi.fn(async () => ({ ok: true })),
+      listHelmReleases: vi.fn(async () => []),
+      getHelmReleaseDetail: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      installHelmChart: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      upgradeHelmRelease: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      rollbackHelmRelease: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      uninstallHelmRelease: vi.fn(async () => ({ ok: true })),
+      listHelmCharts: vi.fn(async () => []),
+      previewHelmUpgradeDiff: vi.fn(async () => ({
+        beforeManifest: "",
+        afterManifest: "",
+        unifiedDiff: "",
+      })),
+      getHelmRevisionDetail: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      listHelmRepos: vi.fn(async () => []),
+      addHelmRepo: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      removeHelmRepo: vi.fn(async () => ({ ok: true })),
+      updateHelmRepos: vi.fn(async () => ({ ok: true, updated: [] })),
+      queryMetrics: vi.fn(async () => ({
+        source: "none" as const,
+        series: [],
+        sampledAt: new Date().toISOString(),
+      })),
+      getMetricsSnapshot: vi.fn(async () => ({
+        source: "none" as const,
+        sampledAt: new Date().toISOString(),
+        items: {},
+      })),
+      listAuditLogs: vi.fn(async () => []),
+      syncCoworkContext: vi.fn(async () => ({ ok: true })),
+      sendToCoworkDiagnosis: vi.fn(async () => ({
+        ok: false,
+        sessionId: "",
+        error: "not implemented",
+      })),
+      onClusterStateChanged: vi.fn(() => () => undefined),
+    },
   };
 
   return {
@@ -399,6 +521,16 @@ function createMockNavisApi(opts?: {
     saveProfileSpy,
   };
 }
+
+beforeAll(() => {
+  if (typeof globalThis.ResizeObserver === "undefined") {
+    globalThis.ResizeObserver = class MockResizeObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+  }
+});
 
 afterEach(() => {
   cleanup();
@@ -511,7 +643,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
         "今天一起处理什么？",
       );
     });
-    expect(screen.getByText("K8s · SSH（即将推出）")).toBeInTheDocument();
+    expect(screen.getByText("SSH（即将推出）")).toBeInTheDocument();
     expect(screen.queryByText(/VM Sandbox/i)).not.toBeInTheDocument();
     expect(screen.queryByTestId("nav-vm")).not.toBeInTheDocument();
 
@@ -787,7 +919,9 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(await screen.findByTestId("workspace-mode-switcher")).toBeInTheDocument();
     expect(screen.getByTestId("nav-mode-cowork")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("nav-mode-k8s"));
-    expect(await screen.findByRole("status")).toHaveTextContent("K8s 多集群管理");
+    expect(await screen.findByTestId("k8s-navigator")).toBeInTheDocument();
+    expect(screen.getByTestId("k8s-titlebar-catalog-btn")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("nav-mode-cowork"));
     fireEvent.click(screen.getByTestId("nav-mode-ssh"));
     expect(await screen.findByRole("status")).toHaveTextContent("Linux SSH / SFTP");
 

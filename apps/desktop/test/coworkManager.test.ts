@@ -753,4 +753,147 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       vmClient.dispose();
     }
   });
+
+  it("rejects allow_always on RiskDestructive approvals without stranding pendingApprovals or mcp_mutating calls", async () => {
+    const base = mkTemp();
+    const dataDir = path.join(base, "data");
+    const opsDaemon = new OpsDaemonClient(dataDir);
+    const vmClient = new VmClient({
+      pipePath: "\\\\.\\pipe\\navis-nonexistent-destructive-pipe",
+      bundleDir: path.join(base, "bundle"),
+      stateFilePath: path.join(dataDir, "vm-state.json"),
+    });
+    const skillLoader = new SkillLoader({
+      skillsDirs: [path.join(base, "no-skills")],
+    });
+
+    const decideCalls: Array<{
+      approvalId: string;
+      decision: string;
+      reason?: string;
+    }> = [];
+    let nextDecideOk = false;
+    opsDaemon.decideMcpApproval = async (approvalId, decision, reason) => {
+      decideCalls.push({ approvalId, decision, reason });
+      return nextDecideOk;
+    };
+
+    const workerBus: { listener?: (msg: CliWorkerOutboundMessage) => void } = {};
+    const workerSent: CliWorkerInboundMessage[] = [];
+
+    const mgr = new CoworkManager({
+      dataDir,
+      opsDaemon,
+      vmClient,
+      skillLoader,
+      cliWorker: {
+        postMessage: (m) => workerSent.push(m),
+        onMessage: (h) => {
+          workerBus.listener = h;
+        },
+      },
+      broadcastEvent: () => undefined,
+    });
+
+    try {
+      const session = await mgr.createSession({ title: "Destructive Test" });
+
+      // 1. External MCP destructive approval
+      mgr.registerExternalMcpApproval({
+        id: "apr-mcp-dest-1",
+        sessionId: session.id,
+        requestId: "req-mcp-1",
+        kind: "mcp_mutating",
+        toolName: "k8s_delete_resource",
+        title: "Delete Pod",
+        summary: "Delete Pod default/nginx",
+        input: { kind: "Pod", name: "nginx" },
+        riskLevel: "destructive",
+        createdAt: new Date().toISOString(),
+      });
+
+      expect(mgr.listPendingApprovals().approvals).toHaveLength(1);
+      expect(mgr.getSession(session.id)?.status).toBe("waiting_approval");
+
+      // Rejects allow_always immediately without deleting or calling daemon
+      const bypassRes = await mgr.decideApproval({
+        approvalId: "apr-mcp-dest-1",
+        decision: "allow_always",
+      });
+      expect(bypassRes.ok).toBe(false);
+      expect(decideCalls).toHaveLength(0);
+      expect(mgr.listPendingApprovals().approvals).toHaveLength(1);
+
+      // Failed daemon response (e.g. HTTP 400) keeps approval pending (never strands)
+      nextDecideOk = false;
+      const failedAllowRes = await mgr.decideApproval({
+        approvalId: "apr-mcp-dest-1",
+        decision: "allow",
+      });
+      expect(failedAllowRes.ok).toBe(false);
+      expect(decideCalls).toHaveLength(1);
+      expect(mgr.listPendingApprovals().approvals).toHaveLength(1);
+
+      // Retry with successful daemon response clears pending approval
+      nextDecideOk = true;
+      const okAllowRes = await mgr.decideApproval({
+        approvalId: "apr-mcp-dest-1",
+        decision: "allow",
+      });
+      expect(okAllowRes.ok).toBe(true);
+      expect(decideCalls).toHaveLength(2);
+      expect(mgr.listPendingApprovals().approvals).toHaveLength(0);
+      expect(mgr.getSession(session.id)?.status).toBe("running");
+
+      // 2. Worker destructive approval also rejects allow_always without stranding
+      workerBus.listener?.({
+        type: "event",
+        event: {
+          type: "approval.requested",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          approval: {
+            id: "apr-cli-dest-2",
+            sessionId: session.id,
+            requestId: "req-cli-2",
+            kind: "can_use_tool",
+            toolName: "Bash",
+            title: "Approve tool: Bash",
+            summary: "Command: rm -rf /tmp/test",
+            input: { command: "rm -rf /tmp/test" },
+            riskLevel: "destructive",
+            createdAt: new Date().toISOString(),
+          },
+        },
+      });
+
+      expect(mgr.listPendingApprovals().approvals).toHaveLength(1);
+      const cliBypass = await mgr.decideApproval({
+        approvalId: "apr-cli-dest-2",
+        decision: "allow_always",
+      });
+      expect(cliBypass.ok).toBe(false);
+      expect(mgr.listPendingApprovals().approvals).toHaveLength(1);
+      expect(workerSent.some((m) => m.type === "approval_decision")).toBe(false);
+
+      const cliAllow = await mgr.decideApproval({
+        approvalId: "apr-cli-dest-2",
+        decision: "allow",
+      });
+      expect(cliAllow.ok).toBe(true);
+      expect(mgr.listPendingApprovals().approvals).toHaveLength(0);
+      expect(workerSent).toContainEqual({
+        type: "approval_decision",
+        sessionId: session.id,
+        approvalId: "apr-cli-dest-2",
+        decision: "allow",
+        reason: undefined,
+        updatedInput: undefined,
+      });
+    } finally {
+      mgr.dispose();
+      opsDaemon.stop();
+      vmClient.dispose();
+    }
+  });
 });

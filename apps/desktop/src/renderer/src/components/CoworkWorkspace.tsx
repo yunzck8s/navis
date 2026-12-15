@@ -1,11 +1,4 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type DragEvent,
-} from "react";
+import type { TimelineEntry } from "@navis/ipc-contract";
 import {
   AlertCircle,
   ArrowDown,
@@ -26,7 +19,14 @@ import {
   ThumbsUp,
   Upload,
 } from "lucide-react";
-import type { TimelineEntry } from "@navis/ipc-contract";
+import {
+  type DragEvent,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { getTimeGreeting } from "../lib/modelConfig";
 import { classifyTurnNarration } from "../lib/narrationClassifier";
 import { cn } from "../lib/utils";

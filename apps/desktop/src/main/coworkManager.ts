@@ -17,6 +17,7 @@ import {
   ExecutionMode,
   ExportOutputRequest,
   FolderMount,
+  K8sActiveContext,
   ListPendingApprovalsResponse,
   McpServerConfig,
   OutputArtifact,
@@ -43,6 +44,7 @@ import {
 } from "./authEnvBuilder.js";
 import { getNativeBridge } from "./nativeBridge.js";
 import type { OpsDaemonClient } from "./opsDaemonClient.js";
+import { formatK8sActiveContextPrompt } from "./k8sBridge.js";
 import {
   buildVmMountPath,
   isBlockedSystemPath,
@@ -106,6 +108,7 @@ export interface CoworkManagerDeps {
     title?: string;
     defaultPath?: string;
   }) => Promise<string | null>;
+  getActiveK8sContext?: () => K8sActiveContext | null;
   broadcastEvent: (event: CoworkEvent) => void;
 }
 
@@ -238,6 +241,11 @@ export class CoworkManager {
 
   private readonly sessions = new Map<string, CoworkSession>();
   private readonly runningCliSessions = new Set<string>();
+  private readonly sessionLeaseTokens = new Map<string, Set<string>>();
+  private readonly sessionMcpEndpoints = new Map<
+    string,
+    { url: string; token: string }
+  >();
   private readonly vmSessions = new Map<
     string,
     {
@@ -333,6 +341,7 @@ export class CoworkManager {
           });
       } else if (msg.type === "session_exited") {
         this.runningCliSessions.delete(msg.sessionId);
+        this.revokeSessionLeases(msg.sessionId);
         const session = this.sessions.get(msg.sessionId);
         if (session && session.status === "running") {
           session.status = msg.code && msg.code !== 0 ? "error" : "idle";
@@ -604,6 +613,7 @@ export class CoworkManager {
   async deleteSession(sessionId: string): Promise<{ ok: boolean }> {
     this.deps.cliWorker?.postMessage({ type: "stop_session", sessionId });
     this.runningCliSessions.delete(sessionId);
+    this.revokeSessionLeases(sessionId);
     await this.stopVmSession(sessionId);
     const watcher = this.outputWatchers.get(sessionId);
     if (watcher) {
@@ -761,121 +771,127 @@ export class CoworkManager {
       // Spawn or reuse live bidirectional protocol driver inside VM via `vmproto`
       let vmDriver = this.vmSessions.get(session.id);
       if (!vmDriver) {
-        const lease = await this.deps.opsDaemon.createProxyLease(
-          session.id,
-          profile.id,
-          "vm",
-        );
-        const builtEnv = buildSessionHarnessEnv({
-          profile,
-          executionMode: "vm",
-          proxyBaseUrl: lease?.proxyBaseUrl,
-          ephemeralLeaseToken: lease?.leaseToken,
-          mcpBearerToken: lease?.mcpToken,
-          agentModelConfig: this.deps.opsDaemon.getAgentModelConfig(),
-        });
+        try {
+          const { lease, mcpEndpoint } = await this.acquireSessionLeases(
+            session.id,
+            profile.id,
+            "vm",
+          );
 
-        const isCodex = session.harness === "codex";
-        const mcpEndpoint =
-          isCodex && lease?.mcpUrl
-            ? { url: lease.mcpUrl, token: lease.mcpToken ?? "" }
-            : null;
-        const claudeMcp = isCodex ? null : this.buildClaudeMcpLaunchConfig();
-        const systemPrompt = this.buildCoworkSystemPrompt(session, "vm");
-        const skillsPrompt = this.deps.skillLoader.buildActiveSkillsPrompt();
+          const builtEnv = buildSessionHarnessEnv({
+            profile,
+            executionMode: "vm",
+            proxyBaseUrl: lease?.proxyBaseUrl,
+            ephemeralLeaseToken: lease?.leaseToken,
+            mcpBearerToken: mcpEndpoint?.token,
+            agentModelConfig: this.deps.opsDaemon.getAgentModelConfig(),
+          });
 
-        const cliArgs = isCodex
-          ? buildCodexAppServerArgs({
-              mcpUrl: mcpEndpoint?.url,
-              mcpBearerEnvVar: mcpEndpoint ? "NAVIS_MCP_TOKEN" : undefined,
-            })
-          : buildClaudeCliArgs({
-              model: session.model,
-              permissionMode: session.permissionMode,
-              resumeSessionId: session.cliSessionId,
-              thinkingEnabled,
-              thinkingEffort,
-              appendSystemPrompt: [systemPrompt, skillsPrompt]
-                .filter(Boolean)
-                .join("\n\n"),
-            });
+          const isCodex = session.harness === "codex";
+          const claudeMcp = isCodex
+            ? null
+            : this.buildClaudeMcpLaunchConfig(mcpEndpoint, session.id);
+          const systemPrompt = this.buildCoworkSystemPrompt(session, "vm");
+          const skillsPrompt = this.deps.skillLoader.buildActiveSkillsPrompt();
 
-        const hideGlobs = this.deps.settingsStore?.get().hideGlobs;
-        for (const mount of session.mounts) {
-          if (mount.mode !== "off") {
-            await this.deps.vmClient
-              .mountPath(session.id, mount, hideGlobs)
-              .catch(() => undefined);
+          const cliArgs = isCodex
+            ? buildCodexAppServerArgs({
+                mcpUrl: mcpEndpoint?.url,
+                mcpBearerEnvVar: mcpEndpoint ? "NAVIS_MCP_TOKEN" : undefined,
+              })
+            : buildClaudeCliArgs({
+                model: session.model,
+                permissionMode: session.permissionMode,
+                resumeSessionId: session.cliSessionId,
+                thinkingEnabled,
+                thinkingEffort,
+                appendSystemPrompt: [systemPrompt, skillsPrompt]
+                  .filter(Boolean)
+                  .join("\n\n"),
+              });
+
+          const hideGlobs = this.deps.settingsStore?.get().hideGlobs;
+          for (const mount of session.mounts) {
+            if (mount.mode !== "off") {
+              await this.deps.vmClient
+                .mountPath(session.id, mount, hideGlobs)
+                .catch(() => undefined);
+            }
           }
-        }
 
-        const proc = await this.deps.vmClient.spawnInVm({
-          sessionId: session.id,
-          command: isCodex ? "codex" : "claude",
-          args: cliArgs,
-          cwd: `/sessions/${session.id}`,
-          env: builtEnv.env,
-        });
-
-        const writeLine = (line: string) => {
-          void this.deps.vmClient
-            .writeStdinToVm(proc.processId, `${line}\n`)
-            .catch(() => undefined);
-        };
-
-        if (isCodex) {
-          const codex = new CodexAppServerProtocol(session.id, {
-            writeLine,
-            emitEvent: (ev) => this.handleIncomingEvent(ev),
-          });
-          vmDriver = {
+          const proc = await this.deps.vmClient.spawnInVm({
             sessionId: session.id,
-            processId: proc.processId,
-            harness: "codex",
-            codex,
-            stdoutBuffer: "",
-            stderr: "",
-            initReady: Promise.resolve(),
-          };
-          // Register driver BEFORE sending initialize so fast responses are never missed
-          this.vmSessions.set(session.id, vmDriver);
-          vmDriver.initReady = codex
-            .initialize({
-              model: session.model,
-              permissionMode: session.permissionMode,
-              cwd: `/sessions/${session.id}`,
-            })
-            .then(() => undefined);
-        } else {
-          const claude = new ClaudeControlProtocol(session.id, {
-            writeLine,
-            emitEvent: (ev) => this.handleIncomingEvent(ev),
-            initialPermissionMode: session.permissionMode,
-            autoAllowTools: INTERNAL_AUTO_ALLOW_MCP_TOOLS,
-            handleMcpMessage: (serverName, message) =>
-              this.handleSessionMcpMessage(session.id, serverName, message),
+            command: isCodex ? "codex" : "claude",
+            args: cliArgs,
+            cwd: `/sessions/${session.id}`,
+            env: builtEnv.env,
           });
-          vmDriver = {
-            sessionId: session.id,
-            processId: proc.processId,
-            harness: "claude",
-            claude,
-            stdoutBuffer: "",
-            stderr: "",
-            initReady: Promise.resolve(),
+
+          const writeLine = (line: string) => {
+            void this.deps.vmClient
+              .writeStdinToVm(proc.processId, `${line}\n`)
+              .catch(() => undefined);
           };
-          // Register driver BEFORE sending initialize so fast responses are never missed
-          this.vmSessions.set(session.id, vmDriver);
-          vmDriver.initReady = claude
-            .sendInitialize({
-              sdkMcpServers: claudeMcp?.sdkMcpServers,
-              sdkMcpServerManifests: claudeMcp?.sdkMcpServerManifests,
-              mcpServers: claudeMcp?.fallbackMcpServers,
-              appendSystemPrompt: systemPrompt,
-              skillsPrompt,
-              permissionMode: session.permissionMode,
-            })
-            .then(() => undefined);
+
+          if (isCodex) {
+            const codex = new CodexAppServerProtocol(session.id, {
+              writeLine,
+              emitEvent: (ev) => this.handleIncomingEvent(ev),
+            });
+            vmDriver = {
+              sessionId: session.id,
+              processId: proc.processId,
+              harness: "codex",
+              codex,
+              stdoutBuffer: "",
+              stderr: "",
+              initReady: Promise.resolve(),
+            };
+            // Register driver BEFORE sending initialize so fast responses are never missed
+            this.vmSessions.set(session.id, vmDriver);
+            vmDriver.initReady = codex
+              .initialize({
+                model: session.model,
+                permissionMode: session.permissionMode,
+                cwd: `/sessions/${session.id}`,
+              })
+              .then(() => undefined);
+          } else {
+            const claude = new ClaudeControlProtocol(session.id, {
+              writeLine,
+              emitEvent: (ev) => this.handleIncomingEvent(ev),
+              initialPermissionMode: session.permissionMode,
+              autoAllowTools: INTERNAL_AUTO_ALLOW_MCP_TOOLS,
+              handleMcpMessage: (serverName, message) =>
+                this.handleSessionMcpMessage(session.id, serverName, message),
+            });
+            vmDriver = {
+              sessionId: session.id,
+              processId: proc.processId,
+              harness: "claude",
+              claude,
+              stdoutBuffer: "",
+              stderr: "",
+              initReady: Promise.resolve(),
+            };
+            // Register driver BEFORE sending initialize so fast responses are never missed
+            this.vmSessions.set(session.id, vmDriver);
+            vmDriver.initReady = claude
+              .sendInitialize({
+                sdkMcpServers: claudeMcp?.sdkMcpServers,
+                sdkMcpServerManifests: claudeMcp?.sdkMcpServerManifests,
+                mcpServers: claudeMcp?.fallbackMcpServers,
+                appendSystemPrompt: systemPrompt,
+                skillsPrompt,
+                permissionMode: session.permissionMode,
+              })
+              .then(() => undefined);
+          }
+        } catch (err) {
+          if (!this.vmSessions.has(session.id)) {
+            this.revokeSessionLeases(session.id);
+          }
+          throw err;
         }
       }
 
@@ -910,31 +926,28 @@ export class CoworkManager {
     }
 
     if (!this.runningCliSessions.has(session.id)) {
-      const lease = await this.deps.opsDaemon.createProxyLease(
+      const { lease, mcpEndpoint } = await this.acquireSessionLeases(
         session.id,
         profile.id,
         "local",
       );
       const isCodex = session.harness === "codex";
-      const mcpEndpoint = isCodex
-        ? this.deps.opsDaemon.getBuiltInMcpEndpoint()
-        : null;
 
       const builtEnv = buildSessionHarnessEnv({
         profile,
         executionMode: "local",
         proxyBaseUrl: lease?.proxyBaseUrl,
         ephemeralLeaseToken: lease?.leaseToken,
-        mcpBearerToken: isCodex
-          ? (lease?.mcpToken ?? mcpEndpoint?.token)
-          : undefined,
+        mcpBearerToken: mcpEndpoint?.token,
         customGatewayVirtualKey: this.deps.opsDaemon.getCustomGatewayVirtualKey(
           profile.id,
         ),
         agentModelConfig: this.deps.opsDaemon.getAgentModelConfig(),
       });
 
-      const claudeMcp = isCodex ? null : this.buildClaudeMcpLaunchConfig();
+      const claudeMcp = isCodex
+        ? null
+        : this.buildClaudeMcpLaunchConfig(mcpEndpoint, session.id);
 
       const settings = this.deps.settingsStore?.get();
       this.runningCliSessions.add(session.id);
@@ -949,7 +962,7 @@ export class CoworkManager {
         env: builtEnv.env,
         unsetKeys: builtEnv.unsetKeys,
         mcpServers: isCodex
-          ? this.buildSessionMcpConfig(mcpEndpoint)
+          ? this.buildSessionMcpConfig(mcpEndpoint, session.id)
           : claudeMcp?.fallbackMcpServers,
         sdkMcpServers: claudeMcp?.sdkMcpServers,
         sdkMcpServerManifests: claudeMcp?.sdkMcpServerManifests,
@@ -1022,6 +1035,7 @@ export class CoworkManager {
           sessionId: session.id,
         });
         this.runningCliSessions.delete(session.id);
+        this.revokeSessionLeases(session.id);
       } else if (session.model) {
         this.deps.cliWorker?.postMessage({
           type: "set_model",
@@ -1409,10 +1423,16 @@ export class CoworkManager {
     if (!approval) {
       return { ok: false };
     }
-    this.pendingApprovals.delete(req.approvalId);
+    if (
+      approval.riskLevel === "destructive" &&
+      req.decision === "allow_always"
+    ) {
+      return { ok: false };
+    }
 
     const hostResolver = this.pendingHostApprovals.get(approval.id);
     if (hostResolver) {
+      this.pendingApprovals.delete(req.approvalId);
       this.pendingHostApprovals.delete(approval.id);
       hostResolver({ decision: req.decision, reason: req.reason });
     } else {
@@ -1426,12 +1446,17 @@ export class CoworkManager {
       }
 
       if (approval.kind === "mcp_mutating") {
-        await this.deps.opsDaemon.decideMcpApproval(
+        const decided = await this.deps.opsDaemon.decideMcpApproval(
           approval.id,
           req.decision,
           req.reason,
         );
+        if (!decided) {
+          return { ok: false };
+        }
+        this.pendingApprovals.delete(req.approvalId);
       } else {
+        this.pendingApprovals.delete(req.approvalId);
         const vmDriver = this.vmSessions.get(approval.sessionId);
         if (vmDriver?.claude) {
           vmDriver.claude.respondToToolApproval(approval.id, req.decision, {
@@ -1552,7 +1577,7 @@ export class CoworkManager {
       url: srv.url,
       env: req.env,
     });
-    this.syncExternalMcpServersToLiveClaudeSessions();
+    void this.syncExternalMcpServersToLiveClaudeSessions();
     return { ...srv };
   }
 
@@ -1561,7 +1586,7 @@ export class CoworkManager {
     this.mcpServers.delete(serverId);
     this.mcpSecrets.delete(serverId);
     this.saveMcpServers();
-    this.syncExternalMcpServersToLiveClaudeSessions();
+    void this.syncExternalMcpServersToLiveClaudeSessions();
     return { ok: true };
   }
 
@@ -1590,7 +1615,7 @@ export class CoworkManager {
       this.deps.mcpWorker?.postMessage({ type: "stop_server", serverId: srv.id });
     }
     this.saveMcpServers();
-    this.syncExternalMcpServersToLiveClaudeSessions();
+    void this.syncExternalMcpServersToLiveClaudeSessions();
     return { ...srv };
   }
 
@@ -1613,7 +1638,7 @@ export class CoworkManager {
       env: this.mcpSecrets.get(srv.id),
     });
     this.saveMcpServers();
-    this.syncExternalMcpServersToLiveClaudeSessions();
+    void this.syncExternalMcpServersToLiveClaudeSessions();
     return { ...srv };
   }
 
@@ -1769,6 +1794,7 @@ export class CoworkManager {
       drv.claude?.failAllPending(`沙箱进程已退出（退出码 ${exitCode}）`);
       drv.codex?.failAllPending(`沙箱进程已退出（退出码 ${exitCode}）`);
       this.vmSessions.delete(drv.sessionId);
+      this.revokeSessionLeases(drv.sessionId);
 
       const session = this.sessions.get(drv.sessionId);
       if (session) {
@@ -1841,6 +1867,7 @@ export class CoworkManager {
 
   private async stopVmSession(sessionId: string): Promise<void> {
     const drv = this.vmSessions.get(sessionId);
+    this.revokeSessionLeases(sessionId);
     if (!drv) return;
     this.vmSessions.delete(sessionId);
     drv.claude?.failAllPending("沙箱会话已停止");
@@ -1868,6 +1895,7 @@ export class CoworkManager {
     this.outputWatchers.clear();
     for (const sessionId of this.runningCliSessions) {
       this.deps.cliWorker?.postMessage({ type: "stop_session", sessionId });
+      this.revokeSessionLeases(sessionId);
     }
     this.runningCliSessions.clear();
     for (const sessionId of Array.from(this.vmSessions.keys())) {
@@ -2253,10 +2281,20 @@ export class CoworkManager {
       }
     }
 
+    const k8sSummary = formatK8sActiveContextPrompt(
+      this.deps.getActiveK8sContext?.(),
+    );
+    if (k8sSummary) {
+      lines.push("", k8sSummary);
+    }
+
     return lines.join("\n");
   }
 
-  private buildClaudeMcpLaunchConfig(): {
+  private buildClaudeMcpLaunchConfig(
+    builtInMcp?: { url: string; token: string } | null,
+    sessionId?: string,
+  ): {
     sdkMcpServers: string[];
     sdkMcpServerManifests: Record<string, unknown>;
     fallbackMcpServers?: Record<string, unknown>;
@@ -2264,6 +2302,17 @@ export class CoworkManager {
     const sdkMcpServers = this.internalMcp.listServerNames();
     const sdkMcpServerManifests = this.internalMcp.captureManifests();
     const fallback: Record<string, unknown> = {};
+
+    if (builtInMcp?.url) {
+      fallback.navis = {
+        type: "http",
+        url: builtInMcp.url,
+        headers: {
+          Authorization: `Bearer ${builtInMcp.token}`,
+          ...(sessionId ? { "X-Navis-Session-Id": sessionId } : {}),
+        },
+      };
+    }
 
     for (const srv of this.mcpServers.values()) {
       if (!srv.enabled) continue;
@@ -2288,19 +2337,81 @@ export class CoworkManager {
     };
   }
 
+  private trackSessionLease(sessionId: string, token?: string | null): void {
+    if (!token) return;
+    let tokens = this.sessionLeaseTokens.get(sessionId);
+    if (!tokens) {
+      tokens = new Set();
+      this.sessionLeaseTokens.set(sessionId, tokens);
+    }
+    tokens.add(token);
+  }
+
+  private revokeSessionLeases(sessionId: string): void {
+    this.sessionMcpEndpoints.delete(sessionId);
+    const tokens = this.sessionLeaseTokens.get(sessionId);
+    if (!tokens) return;
+    this.sessionLeaseTokens.delete(sessionId);
+    for (const tok of tokens) {
+      void this.deps.opsDaemon.revokeLease(tok).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Acquires an ephemeral proxy lease (and MCP endpoint) for a session, falling
+   * back to an MCP-only lease when proxy leases do not apply (e.g. Track 1
+   * subscription profiles). Never leaks the master daemon token to VM sessions.
+   */
+  private async acquireSessionLeases(
+    sessionId: string,
+    profileId: string,
+    executionMode: ExecutionMode,
+  ): Promise<{
+    lease: Awaited<ReturnType<OpsDaemonClient["createProxyLease"]>>;
+    mcpEndpoint: { url: string; token: string } | null;
+  }> {
+    const lease = await this.deps.opsDaemon.createProxyLease(
+      sessionId,
+      profileId,
+      executionMode,
+    );
+    if (lease) {
+      this.trackSessionLease(sessionId, lease.leaseToken);
+    }
+    let mcpEndpoint: { url: string; token: string } | null = lease?.mcpUrl
+      ? { url: lease.mcpUrl, token: lease.mcpToken ?? lease.leaseToken }
+      : null;
+    if (!mcpEndpoint) {
+      const mcpLease = await this.deps.opsDaemon.createMcpLease(
+        sessionId,
+        executionMode,
+      );
+      if (mcpLease) {
+        this.trackSessionLease(sessionId, mcpLease.token);
+        mcpEndpoint = mcpLease;
+      } else if (executionMode !== "vm") {
+        mcpEndpoint = this.deps.opsDaemon.getBuiltInMcpEndpoint(executionMode);
+      }
+    }
+    if (mcpEndpoint) {
+      this.sessionMcpEndpoints.set(sessionId, mcpEndpoint);
+    }
+    return { lease, mcpEndpoint };
+  }
+
   private syncExternalMcpServersToLiveClaudeSessions(): void {
-    const servers: Record<string, unknown> = {};
+    const baseServers: Record<string, unknown> = {};
     for (const name of this.internalMcp.listServerNames()) {
-      servers[name] = { type: "sdk", name };
+      baseServers[name] = { type: "sdk", name };
     }
     for (const srv of this.mcpServers.values()) {
       if (!srv.enabled) continue;
       if (this.deps.mcpWorker) {
-        servers[srv.name] = { type: "sdk", name: srv.name };
+        baseServers[srv.name] = { type: "sdk", name: srv.name };
       } else if (srv.transport === "http" && srv.url) {
-        servers[srv.name] = { type: "http", url: srv.url };
+        baseServers[srv.name] = { type: "http", url: srv.url };
       } else if (srv.transport === "stdio" && srv.command) {
-        servers[srv.name] = {
+        baseServers[srv.name] = {
           type: "stdio",
           command: srv.command,
           args: srv.args ?? [],
@@ -2309,20 +2420,91 @@ export class CoworkManager {
       }
     }
 
+    const buildServersWithEndpoint = (
+      sessionId: string,
+      builtInMcp: { url: string; token: string } | null,
+    ): Record<string, unknown> => {
+      if (!builtInMcp?.url) {
+        return baseServers;
+      }
+      return {
+        ...baseServers,
+        navis: {
+          type: "http",
+          url: builtInMcp.url,
+          headers: {
+            Authorization: `Bearer ${builtInMcp.token}`,
+            "X-Navis-Session-Id": sessionId,
+          },
+        },
+      };
+    };
+
+    const resolveOrLeaseMcp = async (
+      sessionId: string,
+      executionMode: ExecutionMode,
+    ): Promise<{ url: string; token: string } | null> => {
+      const leased = await this.deps.opsDaemon.createMcpLease(
+        sessionId,
+        executionMode,
+      );
+      if (leased) {
+        this.trackSessionLease(sessionId, leased.token);
+        this.sessionMcpEndpoints.set(sessionId, leased);
+        return leased;
+      }
+      if (executionMode !== "vm") {
+        return this.deps.opsDaemon.getBuiltInMcpEndpoint(executionMode);
+      }
+      return null;
+    };
+
     for (const [sessionId, drv] of this.vmSessions.entries()) {
       if (drv.claude && drv.claude.isInitialized) {
-        void drv.claude.sendMcpSetServers(servers).catch(() => undefined);
+        const cached = this.sessionMcpEndpoints.get(sessionId) ?? null;
+        if (cached || !this.deps.opsDaemon.isConnected) {
+          void drv.claude
+            .sendMcpSetServers(buildServersWithEndpoint(sessionId, cached))
+            .catch(() => undefined);
+        } else {
+          void resolveOrLeaseMcp(sessionId, "vm").then((endpoint) => {
+            if (!this.vmSessions.has(sessionId)) {
+              this.revokeSessionLeases(sessionId);
+              return;
+            }
+            const current = this.vmSessions.get(sessionId);
+            if (current?.claude && current.claude.isInitialized) {
+              void current.claude
+                .sendMcpSetServers(buildServersWithEndpoint(sessionId, endpoint))
+                .catch(() => undefined);
+            }
+          });
+        }
       }
-      void sessionId;
     }
     for (const sessionId of this.runningCliSessions) {
       const session = this.sessions.get(sessionId);
       if (session?.harness === "claude") {
-        this.deps.cliWorker?.postMessage({
-          type: "mcp_set_servers",
-          sessionId,
-          servers,
-        });
+        const cached = this.sessionMcpEndpoints.get(sessionId) ?? null;
+        if (cached || !this.deps.opsDaemon.isConnected) {
+          this.deps.cliWorker?.postMessage({
+            type: "mcp_set_servers",
+            sessionId,
+            servers: buildServersWithEndpoint(sessionId, cached),
+          });
+        } else {
+          void resolveOrLeaseMcp(sessionId, "local").then((endpoint) => {
+            if (!this.runningCliSessions.has(sessionId)) {
+              this.revokeSessionLeases(sessionId);
+              return;
+            }
+            this.deps.cliWorker?.postMessage({
+              type: "mcp_set_servers",
+              sessionId,
+              servers: buildServersWithEndpoint(sessionId, endpoint),
+            });
+          });
+        }
       }
     }
   }
@@ -2427,13 +2609,17 @@ export class CoworkManager {
 
   private buildSessionMcpConfig(
     builtIn: { url: string; token: string } | null,
+    sessionId?: string,
   ): Record<string, unknown> {
     const map: Record<string, unknown> = {};
     if (builtIn) {
       map.navis = {
         type: "http",
         url: builtIn.url,
-        headers: { Authorization: `Bearer ${builtIn.token}` },
+        headers: {
+          Authorization: `Bearer ${builtIn.token}`,
+          ...(sessionId ? { "X-Navis-Session-Id": sessionId } : {}),
+        },
       };
     }
     for (const srv of this.mcpServers.values()) {

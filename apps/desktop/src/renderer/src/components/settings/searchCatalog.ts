@@ -5,6 +5,7 @@ import {
   Bot,
   Code2,
   FolderCog,
+  Hexagon,
   KeyRound,
   Monitor,
   Palette,
@@ -41,6 +42,7 @@ export const SETTINGS_NAV: SettingsNavItem[] = [
 
   { id: "cowork", label: "Cowork", icon: FolderCog, group: 2 },
   { id: "customize", label: "自定义", icon: Blocks, group: 2 },
+  { id: "k8s", label: "Kubernetes", icon: Hexagon, group: 2 },
 
   { id: "desktop", label: "桌面应用", icon: Monitor, group: 3 },
   { id: "developer", label: "开发者", icon: Code2, group: 3 },
@@ -159,6 +161,24 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchItem[] = [
     subTab: "skills",
     title: "Cowork 协作技能包",
     keywords: "skills 技能",
+  },
+  {
+    id: "k8s-kubeconfig-sources",
+    tab: "k8s",
+    title: "Kubeconfig 同步源管理与重扫",
+    keywords: "k8s kubernetes kubeconfig sync sources 集群 配置 同步",
+  },
+  {
+    id: "k8s-node-shell",
+    tab: "k8s",
+    title: "默认 Node Shell 镜像",
+    keywords: "k8s kubernetes node shell image alpine busybox netshoot 镜像",
+  },
+  {
+    id: "k8s-terminal-defaults",
+    tab: "k8s",
+    title: "Kubernetes 终端默认设置（Shell / 字号 / 回滚行数）",
+    keywords: "k8s kubernetes terminal shell fontSize scrollback 终端 字号",
   },
   {
     id: "desktop-startup-tray",

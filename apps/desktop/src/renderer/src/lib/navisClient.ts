@@ -226,6 +226,130 @@ const noopFallback: NavisPreloadApi = {
     resetToDefault: async () => ({ ok: false, error: "当前为预览模式" }),
     onProgress: () => () => undefined,
   },
+  k8s: {
+    listClusters: async () => [],
+    connectCluster: async () => {
+      throw new Error("当前为预览模式");
+    },
+    disconnectCluster: async () => {
+      throw new Error("当前为预览模式");
+    },
+    updateClusterPrefs: async () => {
+      throw new Error("当前为预览模式");
+    },
+    listKubeconfigSources: async () => [],
+    addKubeconfigSource: async () => {
+      throw new Error("当前为预览模式");
+    },
+    importKubeconfigYaml: async () => {
+      throw new Error("当前为预览模式");
+    },
+    removeKubeconfigSource: async () => ({ ok: true }),
+    rescanKubeconfigSources: async () => [],
+    issueStreamLease: async () => {
+      throw new Error("当前为预览模式");
+    },
+    getClusterOverview: async (req) => ({
+      clusterId: req.clusterId,
+      k8sVersion: "",
+      nodesReady: 0,
+      nodesTotal: 0,
+      nodeRoles: {},
+      kubeletVersions: [],
+      versionSkewDetected: false,
+      podCount: 0,
+      podsRunning: 0,
+      podsPending: 0,
+      podsFailed: 0,
+      namespaceCount: 0,
+      metricsSource: "none",
+      recentWarnings: [],
+      updatedAt: new Date().toISOString(),
+    }),
+    getCapabilities: async (req) => ({
+      clusterId: req.clusterId,
+      apiResources: [],
+      crds: [],
+      allowedActions: {},
+      rulesReviewSkipped: false,
+      discoveredAt: new Date().toISOString(),
+    }),
+    listNamespaces: async () => [],
+    getResource: async () => null,
+    listResources: async () => [],
+    previewApplyDiff: async () => ({
+      beforeYaml: "",
+      afterYaml: "",
+      conflicts: [],
+      warnings: ["当前为预览模式"],
+      isNewResource: false,
+    }),
+    applyYaml: async () => ({
+      ok: false,
+      appliedResources: [],
+      warnings: [],
+      error: "当前为预览模式",
+    }),
+    executeAction: async () => ({
+      ok: false,
+      message: "当前为预览模式",
+    }),
+    getRolloutHistory: async () => ({
+      revisions: [],
+    }),
+    listPortForwards: async () => [],
+    startPortForward: async () => {
+      throw new Error("当前为预览模式");
+    },
+    stopPortForward: async () => ({ ok: true }),
+    listHelmReleases: async () => [],
+    getHelmReleaseDetail: async () => {
+      throw new Error("当前为预览模式");
+    },
+    installHelmChart: async () => {
+      throw new Error("当前为预览模式");
+    },
+    upgradeHelmRelease: async () => {
+      throw new Error("当前为预览模式");
+    },
+    rollbackHelmRelease: async () => {
+      throw new Error("当前为预览模式");
+    },
+    uninstallHelmRelease: async () => ({ ok: true }),
+    listHelmCharts: async () => [],
+    previewHelmUpgradeDiff: async () => ({
+      beforeManifest: "",
+      afterManifest: "",
+      unifiedDiff: "",
+    }),
+    getHelmRevisionDetail: async () => {
+      throw new Error("当前为预览模式");
+    },
+    listHelmRepos: async () => [],
+    addHelmRepo: async () => {
+      throw new Error("当前为预览模式");
+    },
+    removeHelmRepo: async () => ({ ok: true }),
+    updateHelmRepos: async () => ({ ok: true, updated: [] }),
+    queryMetrics: async () => ({
+      source: "none",
+      series: [],
+      sampledAt: new Date().toISOString(),
+    }),
+    getMetricsSnapshot: async () => ({
+      source: "none",
+      sampledAt: new Date().toISOString(),
+      items: {},
+    }),
+    listAuditLogs: async () => [],
+    syncCoworkContext: async () => ({ ok: true }),
+    sendToCoworkDiagnosis: async () => ({
+      ok: false,
+      sessionId: "",
+      error: "当前为预览模式",
+    }),
+    onClusterStateChanged: () => () => undefined,
+  },
 };
 
 export function getNavisApi(): NavisPreloadApi {
@@ -244,5 +368,6 @@ export function getNavisApi(): NavisPreloadApi {
     schedules: { ...noopFallback.schedules, ...(bridge.schedules ?? {}) },
     settings: { ...noopFallback.settings, ...(bridge.settings ?? {}) },
     storage: { ...noopFallback.storage, ...(bridge.storage ?? {}) },
+    k8s: { ...noopFallback.k8s, ...(bridge.k8s ?? {}) },
   };
 }

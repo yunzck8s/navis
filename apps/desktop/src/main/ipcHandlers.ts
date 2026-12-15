@@ -3,28 +3,51 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  app,
-  dialog,
-  ipcMain,
-  shell,
-  type BrowserWindow,
-  type IpcMainInvokeEvent,
-} from "electron";
-import {
   AddFolderMountRequestSchema,
   AddMcpServerRequestSchema,
   AgentModelConfigSchema,
   AnswerDialogRequestSchema,
-  AppSettingsPatchSchema,
   ApprovalDecideRequestSchema,
+  AppSettingsPatchSchema,
   CreateScheduleRequestSchema,
   CreateSessionRequestSchema,
   DeleteModelProfileRequestSchema,
   EIPC_CHANNELS,
   ExportOutputRequestSchema,
   FetchProfileModelsRequestSchema,
+  K8sActionRequestSchema,
+  K8sActiveContextSchema,
+  K8sAddHelmRepoRequestSchema,
+  K8sAddKubeconfigSourceRequestSchema,
+  K8sApplyYamlRequestSchema,
+  K8sCapabilitiesRequestSchema,
+  K8sClusterIdRequestSchema,
+  K8sClusterPrefsUpdateSchema,
+  K8sDiagnosisRequestSchema,
+  K8sGetResourceRequestSchema,
+  K8sHelmInstallRequestSchema,
+  K8sHelmReleaseRefRequestSchema,
+  K8sHelmRevisionDetailRequestSchema,
+  K8sHelmRollbackRequestSchema,
+  K8sHelmUpgradeRequestSchema,
+  K8sImportKubeconfigYamlRequestSchema,
+  K8sIssueStreamLeaseRequestSchema,
+  K8sListAuditLogsRequestSchema,
+  K8sListHelmChartsRequestSchema,
+  K8sListHelmReleasesRequestSchema,
+  K8sListPortForwardsRequestSchema,
+  K8sListResourcesRequestSchema,
+  K8sMetricsQuerySchema,
+  K8sMetricsSnapshotRequestSchema,
+  K8sRemoveHelmRepoRequestSchema,
+  K8sRemoveKubeconfigSourceRequestSchema,
+  K8sRolloutHistoryRequestSchema,
+  K8sSsaDiffRequestSchema,
+  K8sStartPortForwardRequestSchema,
+  K8sStopPortForwardRequestSchema,
   OpenConfigFileRequestSchema,
   OpenPathRequestSchema,
+  type PlatformInfo,
   PruneInactiveSessionsRequestSchema,
   ReadOutputPreviewRequestSchema,
   ReloadMcpServerRequestSchema,
@@ -51,11 +74,19 @@ import {
   UploadFilesRequestSchema,
   VmConfigureRequestSchema,
   VmRefreshProxyRequestSchema,
-  type PlatformInfo,
 } from "@navis/ipc-contract";
+import {
+  app,
+  type BrowserWindow,
+  dialog,
+  type IpcMainInvokeEvent,
+  ipcMain,
+  shell,
+} from "electron";
 import { detectCliAuthStatus } from "./authEnvBuilder.js";
 import type { CoworkManager } from "./coworkManager.js";
 import type { DesktopIntegrationManager } from "./desktopIntegration.js";
+import type { K8sBridge } from "./k8sBridge.js";
 import { getNativeBridge } from "./nativeBridge.js";
 import type { OpsDaemonClient } from "./opsDaemonClient.js";
 import type { SettingsStore } from "./settingsStore.js";
@@ -67,6 +98,7 @@ export interface IpcHandlerDeps {
   getMainWindow: () => BrowserWindow | null;
   cowork: CoworkManager;
   opsDaemon: OpsDaemonClient;
+  k8sBridge: K8sBridge;
   vmClient: VmClient;
   skillLoader: SkillLoader;
   settingsStore: SettingsStore;
@@ -107,6 +139,7 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     getMainWindow,
     cowork,
     opsDaemon,
+    k8sBridge,
     vmClient,
     skillLoader,
     settingsStore,
@@ -805,5 +838,204 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   registerHandler(EIPC_CHANNELS.storage.resetToDefault, (_evt, raw) => {
     const req = StorageResetRequestSchema.optional().parse(raw);
     return storageManager.resetToDefault(req);
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /*  navis.k8s                                                               */
+  /* ------------------------------------------------------------------------ */
+
+  registerHandler(EIPC_CHANNELS.k8s.listClusters, () =>
+    opsDaemon.listK8sClusters(),
+  );
+
+  registerHandler(EIPC_CHANNELS.k8s.connectCluster, (_evt, raw) => {
+    const req = K8sClusterIdRequestSchema.parse(raw);
+    return opsDaemon.connectK8sCluster(req.clusterId);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.disconnectCluster, (_evt, raw) => {
+    const req = K8sClusterIdRequestSchema.parse(raw);
+    return opsDaemon.disconnectK8sCluster(req.clusterId);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.updateClusterPrefs, (_evt, raw) => {
+    const req = K8sClusterPrefsUpdateSchema.parse(raw);
+    return opsDaemon.updateK8sClusterPrefs(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.listKubeconfigSources, () =>
+    opsDaemon.listK8sSources(),
+  );
+
+  registerHandler(EIPC_CHANNELS.k8s.addKubeconfigSource, (_evt, raw) => {
+    const req = K8sAddKubeconfigSourceRequestSchema.parse(raw);
+    return opsDaemon.addK8sSource(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.importKubeconfigYaml, (_evt, raw) => {
+    const req = K8sImportKubeconfigYamlRequestSchema.parse(raw);
+    return opsDaemon.importK8sKubeconfigYaml(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.removeKubeconfigSource, (_evt, raw) => {
+    const req = K8sRemoveKubeconfigSourceRequestSchema.parse(raw);
+    return opsDaemon.removeK8sSource(req.sourceId);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.rescanKubeconfigSources, () =>
+    opsDaemon.rescanK8sSources(),
+  );
+
+  registerHandler(EIPC_CHANNELS.k8s.issueStreamLease, (_evt, raw) => {
+    const req = K8sIssueStreamLeaseRequestSchema.optional().parse(raw);
+    return opsDaemon.issueK8sStreamLease(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.getClusterOverview, (_evt, raw) => {
+    const req = K8sClusterIdRequestSchema.parse(raw);
+    return opsDaemon.getK8sClusterOverview(req.clusterId);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.getCapabilities, (_evt, raw) => {
+    const req = K8sCapabilitiesRequestSchema.parse(raw);
+    return opsDaemon.getK8sCapabilities(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.listNamespaces, (_evt, raw) => {
+    const req = K8sClusterIdRequestSchema.parse(raw);
+    return opsDaemon.listK8sNamespaces(req.clusterId);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.getResource, (_evt, raw) => {
+    const req = K8sGetResourceRequestSchema.parse(raw);
+    return opsDaemon.getK8sResource(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.listResources, (_evt, raw) => {
+    const req = K8sListResourcesRequestSchema.parse(raw);
+    return opsDaemon.listK8sResources(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.previewApplyDiff, (_evt, raw) => {
+    const req = K8sSsaDiffRequestSchema.parse(raw);
+    return opsDaemon.previewK8sApplyDiff(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.applyYaml, (_evt, raw) => {
+    const req = K8sApplyYamlRequestSchema.parse(raw);
+    return opsDaemon.applyK8sYaml(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.executeAction, (_evt, raw) => {
+    const req = K8sActionRequestSchema.parse(raw);
+    return opsDaemon.executeK8sAction(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.getRolloutHistory, (_evt, raw) => {
+    const req = K8sRolloutHistoryRequestSchema.parse(raw);
+    return opsDaemon.getK8sRolloutHistory(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.listPortForwards, (_evt, raw) => {
+    const req = K8sListPortForwardsRequestSchema.optional().parse(raw);
+    return opsDaemon.listK8sPortForwards(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.startPortForward, (_evt, raw) => {
+    const req = K8sStartPortForwardRequestSchema.parse(raw);
+    return opsDaemon.startK8sPortForward(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.stopPortForward, (_evt, raw) => {
+    const req = K8sStopPortForwardRequestSchema.parse(raw);
+    return opsDaemon.stopK8sPortForward(req.forwardId);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.listHelmReleases, (_evt, raw) => {
+    const req = K8sListHelmReleasesRequestSchema.parse(raw);
+    return opsDaemon.listK8sHelmReleases(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.getHelmReleaseDetail, (_evt, raw) => {
+    const req = K8sHelmReleaseRefRequestSchema.parse(raw);
+    return opsDaemon.getK8sHelmReleaseDetail(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.installHelmChart, (_evt, raw) => {
+    const req = K8sHelmInstallRequestSchema.parse(raw);
+    return opsDaemon.installK8sHelmChart(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.upgradeHelmRelease, (_evt, raw) => {
+    const req = K8sHelmUpgradeRequestSchema.parse(raw);
+    return opsDaemon.upgradeK8sHelmRelease(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.rollbackHelmRelease, (_evt, raw) => {
+    const req = K8sHelmRollbackRequestSchema.parse(raw);
+    return opsDaemon.rollbackK8sHelmRelease(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.uninstallHelmRelease, (_evt, raw) => {
+    const req = K8sHelmReleaseRefRequestSchema.parse(raw);
+    return opsDaemon.uninstallK8sHelmRelease(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.listHelmCharts, (_evt, raw) => {
+    const req = K8sListHelmChartsRequestSchema.optional().parse(raw);
+    return opsDaemon.listK8sHelmCharts(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.previewHelmUpgradeDiff, (_evt, raw) => {
+    const req = K8sHelmUpgradeRequestSchema.parse(raw);
+    return opsDaemon.previewK8sHelmUpgradeDiff(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.getHelmRevisionDetail, (_evt, raw) => {
+    const req = K8sHelmRevisionDetailRequestSchema.parse(raw);
+    return opsDaemon.getK8sHelmRevisionDetail(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.listHelmRepos, () => {
+    return opsDaemon.listK8sHelmRepos();
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.addHelmRepo, (_evt, raw) => {
+    const req = K8sAddHelmRepoRequestSchema.parse(raw);
+    return opsDaemon.addK8sHelmRepo(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.removeHelmRepo, (_evt, raw) => {
+    const req = K8sRemoveHelmRepoRequestSchema.parse(raw);
+    return opsDaemon.removeK8sHelmRepo(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.updateHelmRepos, () => {
+    return opsDaemon.updateK8sHelmRepos();
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.queryMetrics, (_evt, raw) => {
+    const req = K8sMetricsQuerySchema.parse(raw);
+    return opsDaemon.queryK8sMetrics(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.getMetricsSnapshot, (_evt, raw) => {
+    const req = K8sMetricsSnapshotRequestSchema.parse(raw);
+    return opsDaemon.getK8sMetricsSnapshot(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.listAuditLogs, (_evt, raw) => {
+    const req = K8sListAuditLogsRequestSchema.optional().parse(raw);
+    return opsDaemon.listK8sAuditLogs(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.syncCoworkContext, (_evt, raw) => {
+    const req = K8sActiveContextSchema.parse(raw);
+    return k8sBridge.syncCoworkContext(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.k8s.sendToCoworkDiagnosis, (_evt, raw) => {
+    const req = K8sDiagnosisRequestSchema.parse(raw);
+    return k8sBridge.sendToCoworkDiagnosis(req);
   });
 }

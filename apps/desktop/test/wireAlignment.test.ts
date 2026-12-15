@@ -5,6 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
+import type { K8sClusterStateEvent } from "@navis/ipc-contract";
+import { K8sBridge } from "../src/main/k8sBridge.js";
+import { normalizeK8sClusterStateEvent } from "../src/main/k8sDaemonClient.js";
 import { OpsDaemonClient } from "../src/main/opsDaemonClient.js";
 import {
   encodeVmProtoFrame,
@@ -32,6 +35,8 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
     const token = "test-daemon-token-123";
     const receivedDecideBodies: Array<Record<string, unknown>> = [];
     const receivedSaveBodies: Array<Record<string, unknown>> = [];
+    const receivedMcpLeaseBodies: Array<Record<string, unknown>> = [];
+    const revokedLeaseTokens: string[] = [];
 
     const server = http.createServer((req, res) => {
       if (req.url === "/healthz") {
@@ -201,6 +206,26 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
           return;
         }
 
+        if (req.method === "POST" && req.url === "/api/mcp-leases") {
+          receivedMcpLeaseBodies.push(body);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              token: "ephemeral-256bit-mcp-lease-hex",
+              sessionId: body.sessionId,
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "DELETE" && req.url?.startsWith("/api/leases/")) {
+          const tok = decodeURIComponent(req.url.slice("/api/leases/".length));
+          revokedLeaseTokens.push(tok);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ revoked: true }));
+          return;
+        }
+
         if (req.method === "GET" && req.url === "/api/usage") {
           // Exact Go store.go wire format: totalCostUsd & requestCount
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -335,11 +360,37 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
       expect(reach404Res.message).toContain("接口连通成功");
       expect(reach404Res.message).toContain("openrouter.ai");
 
-      // 4. POST /api/leases maps `token` + `proxyPath`
+      // 4. POST /api/leases maps `token` + `proxyPath` and uses leaseToken for mcpToken
       const lease = await client.createProxyLease("sess-1", "deepseek", "local");
       expect(lease?.leaseToken).toBe("ephemeral-256bit-lease-hex");
+      expect(lease?.mcpToken).toBe(lease?.leaseToken);
+      expect(lease?.mcpToken).not.toBe("master-token");
+      expect(lease?.mcpToken).not.toBe(token);
       expect(lease?.proxyBaseUrl).toBe(`http://${addrStr}/proxy/deepseek`);
       expect(lease?.mcpUrl).toBe(`http://${addrStr}/mcp`);
+
+      const vmLease = await client.createProxyLease("sess-1", "deepseek", "vm");
+      expect(vmLease?.mcpToken).toBe(vmLease?.leaseToken);
+      expect(vmLease?.mcpToken).not.toBe(token);
+      expect(vmLease?.mcpUrl).toBe(`http://192.168.127.254:${address && typeof address === "object" ? address.port : 0}/mcp`);
+
+      // 4b. POST /api/mcp-leases issues ephemeral MCP-only lease, and VM never falls back to master token
+      expect(client.getBuiltInMcpEndpoint("vm")).toBeNull();
+      const mcpLeaseLocal = await client.createMcpLease("sess-sub", "local");
+      expect(mcpLeaseLocal?.token).toBe("ephemeral-256bit-mcp-lease-hex");
+      expect(mcpLeaseLocal?.token).not.toBe(token);
+      expect(mcpLeaseLocal?.url).toBe(`http://${addrStr}/mcp`);
+
+      const mcpLeaseVm = await client.createMcpLease("sess-sub", "vm");
+      expect(mcpLeaseVm?.token).toBe("ephemeral-256bit-mcp-lease-hex");
+      expect(mcpLeaseVm?.token).not.toBe(token);
+      expect(mcpLeaseVm?.url).toBe(`http://192.168.127.254:${address && typeof address === "object" ? address.port : 0}/mcp`);
+      expect(receivedMcpLeaseBodies).toEqual([
+        { sessionId: "sess-sub" },
+        { sessionId: "sess-sub" },
+      ]);
+      expect(await client.revokeLease("ephemeral-256bit-mcp-lease-hex")).toBe(true);
+      expect(revokedLeaseTokens).toContain("ephemeral-256bit-mcp-lease-hex");
 
       // 5. GET /api/usage maps `totalCostUsd` + `requestCount`
       const usage = await client.getUsageSummary();
@@ -503,6 +554,375 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
     } finally {
       client.dispose();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it("normalizes kubeconfig_sync to clusters.reloaded, calls getK8sPodLogs, maps destructive riskLevel, and auto-captures Pod logs + events in K8sBridge", async () => {
+    const fallbackTs = "2026-12-15T12:00:00.000Z";
+
+    // 1. Direct unit checks for normalizeK8sClusterStateEvent
+    const reloadedExplicit = normalizeK8sClusterStateEvent(
+      {
+        type: "clusters.reloaded",
+        clusters: [
+          {
+            id: "c1",
+            name: "prod",
+            sourcePath: "/home/u/.kube/config",
+            sourceType: "default",
+            contextName: "prod",
+            serverUrl: "https://10.0.0.1:6443",
+            status: "access_granted",
+            pinned: false,
+            keepAlive: false,
+            accessibleNamespaces: [],
+            customLabels: {},
+            skipRulesReview: false,
+            insecureSkipVerify: false,
+          },
+        ],
+      },
+      fallbackTs,
+    );
+    expect(reloadedExplicit?.type).toBe("clusters.reloaded");
+    if (reloadedExplicit?.type === "clusters.reloaded") {
+      expect(reloadedExplicit.clusters).toHaveLength(1);
+    }
+
+    const syncWithoutType = normalizeK8sClusterStateEvent(
+      {
+        reason: "kubeconfig_sync",
+        added: ["c-sync"],
+        updated: [],
+        deleted: ["c-old"],
+      },
+      fallbackTs,
+    );
+    expect(syncWithoutType).toEqual({
+      type: "clusters.reloaded",
+      clusters: [],
+      timestamp: fallbackTs,
+    });
+
+    const syncWithTypeNoClusters = normalizeK8sClusterStateEvent(
+      {
+        type: "clusters.reloaded",
+        reason: "kubeconfig_sync",
+        added: ["c-sync"],
+      },
+      fallbackTs,
+    );
+    expect(syncWithTypeNoClusters).toEqual({
+      type: "clusters.reloaded",
+      clusters: [],
+      timestamp: fallbackTs,
+    });
+
+    expect(normalizeK8sClusterStateEvent(null, fallbackTs)).toBeNull();
+    expect(normalizeK8sClusterStateEvent({}, fallbackTs)).toBeNull();
+
+    // 2. Wire check against mock HTTP + WS server
+    const dataDir = mkTemp("navis-k8s-wire-");
+    const token = "k8s-wire-token";
+    const podLogRequests: Array<Record<string, unknown>> = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.headers.authorization !== `Bearer ${token}`) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const bodyText = Buffer.concat(chunks).toString("utf8");
+        const body = bodyText
+          ? (JSON.parse(bodyText) as Record<string, unknown>)
+          : {};
+
+        if (req.method === "GET" && req.url === "/api/k8s/clusters") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              clusters: [
+                {
+                  id: "c-sync",
+                  name: "synced-cluster",
+                  sourcePath: "/home/u/.kube/config",
+                  sourceType: "default",
+                  contextName: "synced-cluster",
+                  serverUrl: "https://127.0.0.1:6443",
+                  status: "access_granted",
+                  pinned: false,
+                  keepAlive: false,
+                  accessibleNamespaces: [],
+                  customLabels: {},
+                  skipRulesReview: false,
+                  insecureSkipVerify: false,
+                },
+              ],
+            }),
+          );
+          return;
+        }
+
+        if (
+          req.method === "POST" &&
+          req.url === "/api/k8s/clusters/c-sync/pods/payments/api-pod/logs"
+        ) {
+          podLogRequests.push(body);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          if (body.previous) {
+            res.end(
+              JSON.stringify({
+                entries: [
+                  {
+                    tsMs: 1700000000000,
+                    container: "app",
+                    line: "panic: OOMKilled in worker",
+                  },
+                ],
+              }),
+            );
+          } else {
+            res.end(JSON.stringify({ entries: [] }));
+          }
+          return;
+        }
+
+        if (
+          req.method === "POST" &&
+          req.url === "/api/k8s/clusters/c-sync/resources/get"
+        ) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ item: null }));
+          return;
+        }
+
+        if (
+          req.method === "POST" &&
+          req.url === "/api/k8s/clusters/c-sync/resources/list"
+        ) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              items: [
+                {
+                  uid: "ev-1",
+                  name: "api-pod.17d0",
+                  namespace: "payments",
+                  kind: "Event",
+                  apiVersion: "v1",
+                  gvr: "v1/events",
+                  creationTimestamp: "2026-12-15T12:00:00Z",
+                  labels: {},
+                  annotations: {},
+                  status: "Warning",
+                  summary: {
+                    type: "Warning",
+                    reason: "BackOff",
+                    message: "Back-off restarting failed container",
+                    count: 4,
+                    involvedObject: "Pod/api-pod",
+                    involvedKind: "Pod",
+                    involvedName: "api-pod",
+                    objectName: "api-pod",
+                    lastTimestamp: "2026-12-15T12:00:00Z",
+                    lastSeen: "2026-12-15T12:00:00Z",
+                  },
+                  warnings: ["Back-off restarting failed container"],
+                },
+              ],
+            }),
+          );
+          return;
+        }
+
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    const wss = new WebSocketServer({ server, path: "/ws" });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const address = server.address();
+    const addrStr =
+      typeof address === "object" && address
+        ? `127.0.0.1:${address.port}`
+        : "127.0.0.1:0";
+
+    const k8sEvents: K8sClusterStateEvent[] = [];
+    const approvals: Array<{ id: string; riskLevel: string }> = [];
+    const client = new OpsDaemonClient(dataDir, {
+      onK8sStateEvent: (ev) => k8sEvents.push(ev),
+      onMcpApprovalRequested: (a) =>
+        approvals.push({ id: a.id, riskLevel: a.riskLevel }),
+    });
+
+    const internal = client as unknown as {
+      addr: string | null;
+      token: string;
+      connected: boolean;
+      connectWebSocket: () => void;
+    };
+    internal.addr = addrStr;
+    internal.token = token;
+    internal.connected = true;
+    internal.connectWebSocket();
+
+    try {
+      const wsConn = await new Promise<import("ws").WebSocket>((resolve) => {
+        wss.once("connection", (ws) => resolve(ws));
+      });
+
+      // WS kubeconfig_sync -> clusters.reloaded hydrated from /api/k8s/clusters
+      wsConn.send(
+        JSON.stringify({
+          type: "k8s.cluster.state",
+          payload: {
+            reason: "kubeconfig_sync",
+            added: ["c-sync"],
+            updated: [],
+            deleted: [],
+          },
+        }),
+      );
+      // WS destructive approval -> riskLevel: "destructive"
+      wsConn.send(
+        JSON.stringify({
+          type: "approval.requested",
+          sessionId: "sess-dest",
+          payload: {
+            id: "apr_dest",
+            sessionId: "sess-dest",
+            toolName: "k8s_delete_resource",
+            riskLevel: "destructive",
+            summary: "Delete Pod",
+            input: {},
+          },
+        }),
+      );
+
+      await new Promise((r) => setTimeout(r, 100));
+      expect(
+        k8sEvents.some(
+          (ev) =>
+            ev.type === "clusters.reloaded" &&
+            ev.clusters.length === 1 &&
+            ev.clusters[0].id === "c-sync",
+        ),
+      ).toBe(true);
+      expect(approvals).toContainEqual({
+        id: "apr_dest",
+        riskLevel: "destructive",
+      });
+
+      // Direct getK8sPodLogs HTTP call
+      const logsRes = await client.getK8sPodLogs(
+        "c-sync",
+        "payments",
+        "api-pod",
+        { container: "app", tailLines: 200, previous: true },
+      );
+      expect(logsRes.entries).toHaveLength(1);
+      expect(logsRes.entries[0].line).toContain("OOMKilled");
+      expect(podLogRequests[0]).toEqual({
+        container: "app",
+        tailLines: 200,
+        previous: true,
+      });
+
+      // K8sBridge.sendToCoworkDiagnosis auto-fetches Pod logs (with previous fallback) + matches Event
+      podLogRequests.length = 0;
+      const sentPrompts: string[] = [];
+      const bridge = new K8sBridge({
+        opsDaemon: client,
+        cowork: {
+          getSession: () => null,
+          createSession: async () => ({
+            id: "cw-diag-1",
+            title: "Diag",
+            harness: "claude",
+            profileId: "deepseek",
+            model: "deepseek-chat",
+            permissionMode: "auto",
+            executionMode: "local",
+            status: "idle",
+            pendingApprovals: 0,
+            mountCount: 0,
+            outputCount: 0,
+            updatedAt: fallbackTs,
+            createdAt: fallbackTs,
+            workspaceDir: dataDir,
+            uploads: [],
+            mounts: [],
+            outputs: [],
+            timeline: [],
+          }),
+          sendMessage: async (req: { sessionId: string; text: string }) => {
+            sentPrompts.push(req.text);
+            return { ok: true };
+          },
+        } as unknown as ConstructorParameters<typeof K8sBridge>[0]["cowork"],
+        getMainWindow: () => null,
+        powerMonitor: {
+          on: () => undefined,
+          removeListener: () => undefined,
+        },
+      });
+
+      const diagRes = await bridge.sendToCoworkDiagnosis({
+        clusterId: "c-sync",
+        kind: "Pod",
+        gvr: "v1/pods",
+        name: "api-pod",
+        namespace: "payments",
+        container: "app",
+      });
+      expect(diagRes).toEqual({ ok: true, sessionId: "cw-diag-1" });
+      expect(podLogRequests).toEqual([
+        { container: "app", tailLines: 200, previous: false },
+        { container: "app", tailLines: 200, previous: true },
+      ]);
+      expect(sentPrompts).toHaveLength(1);
+      expect(sentPrompts[0]).toContain("panic: OOMKilled in worker");
+      expect(sentPrompts[0]).toContain("[Warning / BackOff] Back-off restarting failed container");
+      expect(sentPrompts[0]).toContain("x4 @ 2026-12-15T12:00:00Z");
+
+      // Trusted root CA PEM export (best-effort, non-fatal when empty or throwing)
+      const caClient = new OpsDaemonClient(dataDir);
+      const caInternal = caClient as unknown as {
+        native: { getTrustedRootCas: () => string[] };
+        exportTrustedRootCaBundle: () => string | null;
+      };
+      caInternal.native = {
+        ...caInternal.native,
+        getTrustedRootCas: () => [
+          "-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n",
+        ],
+      };
+      const caPath = caInternal.exportTrustedRootCaBundle();
+      expect(caPath).toBe(path.join(dataDir, "trusted-root-cas.pem"));
+      expect(fs.readFileSync(caPath!, "utf8")).toContain("TESTCA");
+
+      caInternal.native = {
+        ...caInternal.native,
+        getTrustedRootCas: () => [],
+      };
+      expect(caInternal.exportTrustedRootCaBundle()).toBeNull();
+      caInternal.native = {
+        ...caInternal.native,
+        getTrustedRootCas: () => {
+          throw new Error("store unavailable");
+        },
+      };
+      expect(caInternal.exportTrustedRootCaBundle()).toBeNull();
+    } finally {
+      client.stop();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

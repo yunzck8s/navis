@@ -9,6 +9,10 @@
 ## 已完成
 
 ### 2026-12
+- [x] Navis K8s × Cowork 统一设计标准、安全确认/消息通知系统与完整功能升级（Phase 1–3）
+  - 计划详情：[2026-12-15-k8s-cowork-unification.md](plan/2026-12-15-k8s-cowork-unification.md)
+- [x] K8s 多集群管理全栈架构与 M1–M4 落地（Go `ops-daemon` + `client-go`/Helm SDK + React 19 单渲染器工作台 + Cowork MCP/HITL Diff）
+  - 计划详情：[2026-12-15-k8s-multi-cluster-architecture.md](plan/2026-12-15-k8s-multi-cluster-architecture.md)
 - [x] 1:1 复刻 Claude Desktop 设置菜单与统一跨盘存储迁移
   - 计划详情：[2026-12-15-settings-claude-parity-and-storage-relocation.md](plan/2026-12-15-settings-claude-parity-and-storage-relocation.md)
 - [x] Navis 工程环境加固与复盘改进落地（CI、Biome/Husky、Go 保鲜守卫、Dev 日志、离线逆向索引与 Agent 文档）

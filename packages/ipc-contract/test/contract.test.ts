@@ -3,9 +3,45 @@ import {
   AppSettingsPatchSchema,
   AppSettingsSchema,
   ApprovalDecideRequestSchema,
+  ApprovalRequestSchema,
   CoworkEventSchema,
   DEFAULT_APP_SETTINGS,
   EIPC_CHANNELS,
+  K8sActionRequestSchema,
+  K8sActiveContextSchema,
+  K8sApplyYamlRequestSchema,
+  K8sCapabilitiesSchema,
+  K8sClusterOverviewSchema,
+  K8sClusterPrefsUpdateSchema,
+  K8sClusterStateEventSchema,
+  K8sClusterStatusSchema,
+  K8sClusterSummarySchema,
+  K8sCompactItemSchema,
+  K8sCrdDescriptorSchema,
+  K8sDiagnosisRequestSchema,
+  K8sGvrSchema,
+  K8sHelmChartSchema,
+  K8sHelmInstallRequestSchema,
+  K8sHelmReleaseDetailSchema,
+  K8sHelmReleaseSchema,
+  K8sHelmRevisionSchema,
+  K8sHelmRollbackRequestSchema,
+  K8sHelmUpgradeRequestSchema,
+  K8sImportKubeconfigYamlRequestSchema,
+  K8sImportKubeconfigYamlResultSchema,
+  K8sKubeconfigSourceSchema,
+  K8sMetricsPointSchema,
+  K8sMetricsQuerySchema,
+  K8sMetricsSeriesSchema,
+  K8sPortForwardSchema,
+  K8sPrinterColumnSchema,
+  K8sSsaDiffRequestSchema,
+  K8sSsaDiffResultSchema,
+  K8sStartPortForwardRequestSchema,
+  K8sStreamLeaseSchema,
+  K8sWsClientFrameSchema,
+  K8sWsServerFrameSchema,
+  PendingApprovalSchema,
   PermissionModeSchema,
   SetExecutionModeRequestSchema,
   SetThinkingConfigRequestSchema,
@@ -217,5 +253,403 @@ describe("@navis/ipc-contract", () => {
     expect(EIPC_CHANNELS.storage.onProgress).toBe(
       "$eipc_event$_navis.storage_$_onProgress",
     );
+  });
+
+  it("exposes all navis.k8s EIPC message and event channels", () => {
+    const messageMethods = [
+      "listClusters",
+      "connectCluster",
+      "disconnectCluster",
+      "updateClusterPrefs",
+      "listKubeconfigSources",
+      "addKubeconfigSource",
+      "removeKubeconfigSource",
+      "rescanKubeconfigSources",
+      "issueStreamLease",
+      "getClusterOverview",
+      "getCapabilities",
+      "listNamespaces",
+      "getResource",
+      "listResources",
+      "previewApplyDiff",
+      "applyYaml",
+      "executeAction",
+      "listPortForwards",
+      "startPortForward",
+      "stopPortForward",
+      "listHelmReleases",
+      "getHelmReleaseDetail",
+      "installHelmChart",
+      "upgradeHelmRelease",
+      "rollbackHelmRelease",
+      "uninstallHelmRelease",
+      "listHelmCharts",
+      "queryMetrics",
+      "syncCoworkContext",
+      "sendToCoworkDiagnosis",
+    ] as const;
+
+    for (const method of messageMethods) {
+      expect(EIPC_CHANNELS.k8s[method]).toBe(
+        `$eipc_message$_navis.k8s_$_${method}`,
+      );
+    }
+
+    expect(EIPC_CHANNELS.k8s.onClusterStateChanged).toBe(
+      "$eipc_event$_navis.k8s_$_onClusterStateChanged",
+    );
+  });
+
+  it("validates approval optional fields (title, diffPreview, clusterId) and K8s domain schemas", () => {
+    const baseApproval = {
+      id: "apr-1",
+      sessionId: "sess-1",
+      requestId: "req-1",
+      kind: "mcp_mutating" as const,
+      toolName: "k8s_apply_yaml_diff",
+      title: "Apply Deployment diff",
+      summary: "Update replicas to 3",
+      input: { clusterId: "cls-1" },
+      diffPreview: "--- a\n+++ b\n- replicas: 1\n+ replicas: 3",
+      clusterId: "cls-1",
+      riskLevel: "medium" as const,
+      createdAt: "2026-12-15T00:00:00.000Z",
+    };
+    expect(PendingApprovalSchema.parse(baseApproval).clusterId).toBe("cls-1");
+    expect(
+      ApprovalRequestSchema.parse({
+        ...baseApproval,
+        title: undefined,
+        diffPreview: undefined,
+        clusterId: undefined,
+      }).id,
+    ).toBe("apr-1");
+
+    expect(K8sClusterStatusSchema.parse("access_granted")).toBe("access_granted");
+    expect(K8sClusterStatusSchema.safeParse("unknown").success).toBe(false);
+
+    const cluster = K8sClusterSummarySchema.parse({
+      id: "cls-1",
+      name: "prod-us-east",
+      sourcePath: "C:\\Users\\rocket\\.kube\\config",
+      contextName: "prod-ctx",
+      serverUrl: "https://127.0.0.1:6443",
+      status: "access_granted",
+      k8sVersion: "v1.31.2",
+      nodeCount: 3,
+      pinned: true,
+      colorAccent: "#5B8DEF",
+    });
+    expect(cluster.pinned).toBe(true);
+    expect(cluster.sourceType).toBe("default");
+
+    expect(
+      K8sClusterPrefsUpdateSchema.parse({
+        clusterId: "cls-1",
+        alias: "Production",
+        pinned: true,
+        defaultNamespace: "default",
+      }).alias,
+    ).toBe("Production");
+
+    expect(
+      K8sKubeconfigSourceSchema.parse({
+        id: "src-1",
+        kind: "default",
+        path: "C:\\Users\\rocket\\.kube\\config",
+        clusterCount: 2,
+      }).enabled,
+    ).toBe(true);
+
+    expect(
+      K8sStreamLeaseSchema.parse({
+        wsUrl: "ws://127.0.0.1:41234/ws/k8s",
+        streamToken: "tok-123",
+        expiresAt: "2026-12-15T01:00:00.000Z",
+        clusterId: "cls-1",
+      }).wsUrl,
+    ).toContain("ws://127.0.0.1");
+
+    const gvr = K8sGvrSchema.parse({
+      group: "apps",
+      version: "v1",
+      resource: "deployments",
+      kind: "Deployment",
+    });
+    expect(gvr.namespaced).toBe(true);
+
+    const col = K8sPrinterColumnSchema.parse({
+      name: "Ready",
+      type: "string",
+      jsonPath: ".status.readyReplicas",
+    });
+    const crd = K8sCrdDescriptorSchema.parse({
+      name: "certificates.cert-manager.io",
+      group: "cert-manager.io",
+      version: "v1",
+      plural: "certificates",
+      kind: "Certificate",
+      scope: "Namespaced",
+      printerColumns: [col],
+    });
+    expect(
+      K8sCapabilitiesSchema.parse({
+        clusterId: "cls-1",
+        crds: [crd],
+        allowedActions: { "v1/pods": ["get", "list", "watch"] },
+        discoveredAt: "2026-12-15T00:00:00.000Z",
+      }).crds,
+    ).toHaveLength(1);
+
+    const compactPod = K8sCompactItemSchema.parse({
+      uid: "uid-pod-1",
+      name: "api-0",
+      namespace: "default",
+      kind: "Pod",
+      apiVersion: "v1",
+      gvr: "v1/pods",
+      creationTimestamp: "2026-12-15T00:00:00.000Z",
+      labels: { app: "api" },
+      annotations: {},
+      status: "Running",
+      summary: { ready: "1/1", restarts: 0 },
+      warnings: [],
+      raw: { metadata: { name: "api-0" } },
+    });
+    expect(compactPod.uid).toBe("uid-pod-1");
+
+    expect(
+      K8sClusterOverviewSchema.parse({
+        clusterId: "cls-1",
+        k8sVersion: "v1.31.2",
+        nodesReady: 3,
+        nodesTotal: 3,
+        metricsSource: "metrics-server",
+        recentWarnings: [compactPod],
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      }).nodesReady,
+    ).toBe(3);
+
+    expect(
+      K8sSsaDiffRequestSchema.parse({
+        clusterId: "cls-1",
+        yaml: "apiVersion: v1\nkind: ConfigMap",
+      }).fieldManager,
+    ).toBe("navis");
+    expect(
+      K8sSsaDiffResultSchema.parse({
+        beforeYaml: "data:\n  a: '1'",
+        afterYaml: "data:\n  a: '2'",
+      }).isNewResource,
+    ).toBe(false);
+    expect(
+      K8sApplyYamlRequestSchema.parse({
+        clusterId: "cls-1",
+        yaml: "apiVersion: v1\nkind: ConfigMap",
+      }).force,
+    ).toBe(false);
+
+    for (const action of [
+      "scale",
+      "restart",
+      "cordon",
+      "uncordon",
+      "drain",
+      "delete",
+      "force_delete",
+      "force_finalize",
+    ] as const) {
+      expect(
+        K8sActionRequestSchema.safeParse({
+          clusterId: "cls-1",
+          action,
+          gvr: "apps/v1/deployments",
+          name: "api",
+          namespace: "default",
+          replicas: action === "scale" ? 3 : undefined,
+        }).success,
+      ).toBe(true);
+    }
+
+    const startPf = K8sStartPortForwardRequestSchema.parse({
+      clusterId: "cls-1",
+      namespace: "default",
+      targetType: "pod",
+      targetName: "api-0",
+      remotePort: 8080,
+    });
+    expect(startPf.localPort).toBe(0);
+    expect(
+      K8sPortForwardSchema.parse({
+        id: "pf-1",
+        ...startPf,
+        localPort: 18080,
+        status: "active",
+        createdAt: "2026-12-15T00:00:00.000Z",
+      }).localHost,
+    ).toBe("127.0.0.1");
+
+    const rev = K8sHelmRevisionSchema.parse({
+      revision: 1,
+      status: "superseded",
+      chart: "nginx-18.1.0",
+      chartVersion: "18.1.0",
+      updated: "2026-12-14T00:00:00.000Z",
+    });
+    const rel = K8sHelmReleaseSchema.parse({
+      name: "web",
+      namespace: "default",
+      clusterId: "cls-1",
+      revision: 2,
+      status: "deployed",
+      chart: "nginx-18.2.0",
+      chartVersion: "18.2.0",
+      updated: "2026-12-15T00:00:00.000Z",
+    });
+    expect(
+      K8sHelmReleaseDetailSchema.parse({
+        ...rel,
+        history: [rev],
+      }).history,
+    ).toHaveLength(1);
+    expect(
+      K8sHelmChartSchema.parse({
+        name: "nginx",
+        repo: "bitnami",
+        version: "18.2.0",
+      }).versions,
+    ).toEqual([]);
+    expect(
+      K8sHelmInstallRequestSchema.parse({
+        clusterId: "cls-1",
+        releaseName: "web",
+        namespace: "default",
+        chart: "bitnami/nginx",
+      }).createNamespace,
+    ).toBe(true);
+    expect(
+      K8sHelmUpgradeRequestSchema.parse({
+        clusterId: "cls-1",
+        releaseName: "web",
+        namespace: "default",
+        chart: "bitnami/nginx",
+      }).reuseValues,
+    ).toBe(false);
+    expect(
+      K8sHelmRollbackRequestSchema.safeParse({
+        clusterId: "cls-1",
+        releaseName: "web",
+        namespace: "default",
+        revision: 0,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      K8sMetricsQuerySchema.parse({
+        clusterId: "cls-1",
+        scope: "pod",
+        namespace: "default",
+        targetName: "api-0",
+      }).metric,
+    ).toBe("both");
+    const pt = K8sMetricsPointSchema.parse({ tsMs: 1734220800000, value: 0.25 });
+    expect(
+      K8sMetricsSeriesSchema.parse({
+        name: "cpu_cores",
+        unit: "cores",
+        source: "metrics-server",
+        points: [pt],
+      }).points,
+    ).toHaveLength(1);
+
+    expect(
+      K8sActiveContextSchema.parse({
+        clusterId: "cls-1",
+        clusterName: "prod-us-east",
+        activeNamespaces: ["default"],
+        selectedResource: { kind: "Pod", name: "api-0", namespace: "default" },
+      }).activeNamespaces,
+    ).toEqual(["default"]);
+    expect(
+      K8sDiagnosisRequestSchema.parse({
+        clusterId: "cls-1",
+        kind: "Pod",
+        name: "api-0",
+        namespace: "default",
+      }).kind,
+    ).toBe("Pod");
+
+    for (const ev of [
+      { type: "cluster.status", cluster, timestamp: "2026-12-15T00:00:00.000Z" },
+      { type: "clusters.reloaded", clusters: [cluster], timestamp: "2026-12-15T00:00:00.000Z" },
+      {
+        type: "sources.updated",
+        sources: [{ id: "src-1", kind: "default", path: "~/.kube/config" }],
+        timestamp: "2026-12-15T00:00:00.000Z",
+      },
+      { type: "portforward.updated", portForwards: [], timestamp: "2026-12-15T00:00:00.000Z" },
+    ]) {
+      expect(K8sClusterStateEventSchema.safeParse(ev).success).toBe(true);
+    }
+
+    const wsClientFrames = [
+      { op: "sub.watch", reqId: "w-1", clusterId: "cls-1", gvr: "v1/pods", namespaces: ["default"] },
+      { op: "unsub.watch", reqId: "w-1" },
+      { op: "sub.logs", reqId: "l-1", clusterId: "cls-1", namespace: "default", pod: "api-0", containers: ["app"], follow: true, tailLines: 200 },
+      { op: "unsub.logs", reqId: "l-1" },
+      { op: "pty.open", reqId: "p-1", kind: "pod_exec", clusterId: "cls-1", namespace: "default", pod: "api-0", container: "app", cols: 120, rows: 32 },
+      { op: "pty.in", reqId: "p-1", dataBase64: "bHMK" },
+      { op: "pty.resize", reqId: "p-1", cols: 140, rows: 40 },
+      { op: "pty.close", reqId: "p-1" },
+    ];
+    for (const frame of wsClientFrames) {
+      expect(K8sWsClientFrameSchema.safeParse(frame).success).toBe(true);
+    }
+
+    const wsServerFrames = [
+      { op: "watch.snapshot", reqId: "w-1", resourceVersion: "100", items: [compactPod] },
+      { op: "watch.delta", reqId: "w-1", seq: 1, added: [], modified: [compactPod], deletedUids: [] },
+      { op: "watch.relist_required", reqId: "w-1", reason: "410 Gone" },
+      { op: "watch.error", reqId: "w-1", code: "FORBIDDEN", message: "Forbidden" },
+      { op: "log.chunk", reqId: "l-1", entries: [{ tsMs: 1734220800000, container: "app", line: "started" }] },
+      { op: "pty.out", reqId: "p-1", dataBase64: "aGVsbG8=" },
+      { op: "pty.exit", reqId: "p-1", exitCode: 0, reason: "eof" },
+      { op: "backpressure", reqId: "w-1", droppedCount: 12 },
+    ];
+    for (const frame of wsServerFrames) {
+      expect(K8sWsServerFrameSchema.safeParse(frame).success).toBe(true);
+    }
+
+    expect(EIPC_CHANNELS.k8s.importKubeconfigYaml).toBe(
+      "$eipc_message$_navis.k8s_$_importKubeconfigYaml",
+    );
+    expect(
+      K8sImportKubeconfigYamlRequestSchema.safeParse({
+        name: "staging",
+        yaml: "apiVersion: v1\nkind: Config\n",
+      }).success,
+    ).toBe(true);
+    expect(
+      K8sImportKubeconfigYamlRequestSchema.safeParse({
+        name: "",
+        yaml: "apiVersion: v1\nkind: Config\n",
+      }).success,
+    ).toBe(false);
+    expect(
+      K8sImportKubeconfigYamlRequestSchema.safeParse({
+        name: "staging",
+        yaml: "",
+      }).success,
+    ).toBe(false);
+    expect(
+      K8sImportKubeconfigYamlResultSchema.safeParse({
+        source: {
+          id: "src-imported",
+          kind: "file",
+          path: "C:\\Users\\rocket\\AppData\\Roaming\\Navis\\ops-daemon\\kubeconfigs\\staging.yaml",
+        },
+        clusters: [cluster],
+      }).success,
+    ).toBe(true);
   });
 });

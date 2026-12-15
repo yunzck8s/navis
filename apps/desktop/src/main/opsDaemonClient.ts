@@ -1,10 +1,9 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import WebSocket from "ws";
 import type {
   AgentModelConfig,
   ApprovalDecision,
@@ -13,6 +12,56 @@ import type {
   FetchProfileModelsRequest,
   FetchProfileModelsResult,
   HarnessKind,
+  K8sActionRequest,
+  K8sActionResult,
+  K8sAddHelmRepoRequest,
+  K8sAddKubeconfigSourceRequest,
+  K8sApplyYamlRequest,
+  K8sApplyYamlResult,
+  K8sAuditEntry,
+  K8sCapabilities,
+  K8sCapabilitiesRequest,
+  K8sClusterOverview,
+  K8sClusterPrefsUpdate,
+  K8sClusterStateEvent,
+  K8sClusterSummary,
+  K8sCompactItem,
+  K8sGetResourceRequest,
+  K8sHelmChart,
+  K8sHelmDiffResult,
+  K8sHelmInstallRequest,
+  K8sHelmRelease,
+  K8sHelmReleaseDetail,
+  K8sHelmReleaseRefRequest,
+  K8sHelmRepo,
+  K8sHelmRevisionDetail,
+  K8sHelmRevisionDetailRequest,
+  K8sHelmRollbackRequest,
+  K8sHelmUpgradeRequest,
+  K8sImportKubeconfigYamlRequest,
+  K8sImportKubeconfigYamlResult,
+  K8sIssueStreamLeaseRequest,
+  K8sKubeconfigSource,
+  K8sListAuditLogsRequest,
+  K8sListHelmChartsRequest,
+  K8sListHelmReleasesRequest,
+  K8sListPortForwardsRequest,
+  K8sListResourcesRequest,
+  K8sMetricsQuery,
+  K8sMetricsQueryResult,
+  K8sMetricsSnapshotRequest,
+  K8sMetricsSnapshotResult,
+  K8sPodLogsRequest,
+  K8sPodLogsResponse,
+  K8sPortForward,
+  K8sRemoveHelmRepoRequest,
+  K8sRolloutHistoryRequest,
+  K8sRolloutHistoryResponse,
+  K8sSsaDiffRequest,
+  K8sSsaDiffResult,
+  K8sStartPortForwardRequest,
+  K8sStreamLease,
+  K8sUpdateHelmReposResult,
   ModelCapabilitySpec,
   ModelProbeStep,
   ModelProfile,
@@ -24,11 +73,17 @@ import type {
   UsageLedgerEntry,
   UsageSummary,
 } from "@navis/ipc-contract";
+import WebSocket from "ws";
 import {
   detectCliAuthStatus,
   getDefaultModelProfiles,
 } from "./authEnvBuilder.js";
 import { discoverCodexSubscriptionModels } from "./codexModelDiscovery.js";
+import {
+  K8sDaemonClient,
+  normalizeK8sClusterStateEvent,
+  normalizeK8sPortForwardStateEvent,
+} from "./k8sDaemonClient.js";
 import {
   buildModelsUrlCandidates,
   enrichModelSpec,
@@ -43,6 +98,7 @@ const opsDaemonClientDir = path.dirname(fileURLToPath(import.meta.url));
 export interface OpsDaemonCallbacks {
   onMcpApprovalRequested?: (approval: PendingApproval) => void;
   onScheduleFired?: (scheduleId: string) => void;
+  onK8sStateEvent?: (event: K8sClusterStateEvent) => void;
   onLog?: (source: string, line: string) => void;
 }
 
@@ -237,6 +293,7 @@ function mapRiskLevel(raw: unknown): PendingApproval["riskLevel"] {
   const s = String(raw ?? "").toLowerCase();
   if (s === "low" || s === "read_only") return "low";
   if (s === "medium") return "medium";
+  if (s === "destructive") return "destructive";
   return "high";
 }
 
@@ -322,6 +379,14 @@ export class OpsDaemonClient {
   private mcpUrl: string | null = null;
   private token: string = randomBytes(24).toString("hex");
   private connected = false;
+  private readonly k8sStateListeners = new Set<
+    (event: K8sClusterStateEvent) => void
+  >();
+  private readonly k8sClient = new K8sDaemonClient({
+    isConnected: () => Boolean(this.connected && this.addr),
+    requestJson: (method, endpoint, body, timeoutMs) =>
+      this.requestJson(method, endpoint, body, timeoutMs),
+  });
 
   private localProfiles = new Map<string, StoredProfileRecord>();
   private localUsage = new Map<string, UsageLedgerEntry>();
@@ -385,13 +450,39 @@ export class OpsDaemonClient {
     return this.token;
   }
 
-  getBuiltInMcpEndpoint(): { url: string; token: string } | null {
+  getBuiltInMcpEndpoint(
+    executionMode: ExecutionMode = "local",
+  ): { url: string; token: string } | null {
     if (!this.connected || !this.addr) {
+      return null;
+    }
+    // Never expose the master control-plane token to the Micro-VM.
+    // VM callers must obtain an ephemeral lease via createProxyLease or createMcpLease.
+    if (executionMode === "vm") {
       return null;
     }
     return {
       url: this.mcpUrl || `http://${this.addr}/mcp`,
       token: this.token,
+    };
+  }
+
+  private buildMcpEndpointUrl(executionMode: ExecutionMode): string {
+    const targetAddr =
+      executionMode === "vm" && this.gatewayAddr
+        ? this.gatewayAddr
+        : this.addr!;
+    const port = targetAddr.split(":").pop() || "8080";
+    const host = executionMode === "vm" ? "192.168.127.254" : "127.0.0.1";
+    return executionMode === "vm"
+      ? `http://${host}:${port}/mcp`
+      : this.mcpUrl || `http://${host}:${port}/mcp`;
+  }
+
+  onK8sStateEvent(listener: (event: K8sClusterStateEvent) => void): () => void {
+    this.k8sStateListeners.add(listener);
+    return () => {
+      this.k8sStateListeners.delete(listener);
     };
   }
 
@@ -421,6 +512,7 @@ export class OpsDaemonClient {
     const sessionsDir = path.join(this.dataDir, "sessions");
     fs.mkdirSync(daemonDataDir, { recursive: true });
     fs.mkdirSync(sessionsDir, { recursive: true });
+    const caBundlePath = this.exportTrustedRootCaBundle();
 
     try {
       const child = spawn(
@@ -430,6 +522,7 @@ export class OpsDaemonClient {
           `--data-dir=${daemonDataDir}`,
           `--workspace-dir=${sessionsDir}`,
           `--token=${this.token}`,
+          ...(caBundlePath ? [`--ca-bundle-pem=${caBundlePath}`] : []),
         ],
         {
           stdio: ["ignore", "pipe", "pipe"],
@@ -1251,11 +1344,36 @@ export class OpsDaemonClient {
       return {
         leaseToken,
         proxyBaseUrl: res.proxyUrl || `http://${host}:${port}${proxyPath}`,
-        mcpUrl:
-          executionMode === "vm"
-            ? `http://${host}:${port}/mcp`
-            : this.mcpUrl || `http://${host}:${port}/mcp`,
-        mcpToken: this.token,
+        mcpUrl: this.buildMcpEndpointUrl(executionMode),
+        mcpToken: leaseToken,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Issues an ephemeral 256-bit MCP-only lease from `ops-daemon` so subscription
+   * profiles (where proxy leases do not apply) can mount `/mcp` without ever
+   * receiving the master daemon token.
+   */
+  async createMcpLease(
+    sessionId: string,
+    executionMode: ExecutionMode = "local",
+  ): Promise<{ url: string; token: string } | null> {
+    if (!this.connected || !this.addr) {
+      return null;
+    }
+    try {
+      const res = await this.requestJson<{
+        token?: string;
+        sessionId?: string;
+      }>("POST", "/api/mcp-leases", { sessionId });
+      const token = typeof res?.token === "string" ? res.token.trim() : "";
+      if (!token) return null;
+      return {
+        url: this.buildMcpEndpointUrl(executionMode),
+        token,
       };
     } catch {
       return null;
@@ -1475,6 +1593,221 @@ export class OpsDaemonClient {
     };
   }
 
+  /* ------------------------------------------------------------------------ */
+  /*  Kubernetes Multi-Cluster Control & Metadata (delegated)                 */
+  /* ------------------------------------------------------------------------ */
+
+  async listK8sClusters(): Promise<K8sClusterSummary[]> {
+    return await this.k8sClient.listClusters();
+  }
+
+  async connectK8sCluster(clusterId: string): Promise<K8sClusterSummary> {
+    return await this.k8sClient.connectCluster(clusterId);
+  }
+
+  async disconnectK8sCluster(clusterId: string): Promise<K8sClusterSummary> {
+    return await this.k8sClient.disconnectCluster(clusterId);
+  }
+
+  async updateK8sClusterPrefs(
+    req: K8sClusterPrefsUpdate,
+  ): Promise<K8sClusterSummary> {
+    return await this.k8sClient.updateClusterPrefs(req);
+  }
+
+  async listK8sSources(): Promise<K8sKubeconfigSource[]> {
+    return await this.k8sClient.listSources();
+  }
+
+  async addK8sSource(
+    req: K8sAddKubeconfigSourceRequest,
+  ): Promise<K8sKubeconfigSource> {
+    return await this.k8sClient.addSource(req);
+  }
+
+  async importK8sKubeconfigYaml(
+    req: K8sImportKubeconfigYamlRequest,
+  ): Promise<K8sImportKubeconfigYamlResult> {
+    return await this.k8sClient.importKubeconfigYaml(req);
+  }
+
+  async removeK8sSource(sourceId: string): Promise<{ ok: boolean }> {
+    return await this.k8sClient.removeSource(sourceId);
+  }
+
+  async rescanK8sSources(): Promise<K8sClusterSummary[]> {
+    return await this.k8sClient.rescanSources();
+  }
+
+  async issueK8sStreamLease(
+    req?: K8sIssueStreamLeaseRequest,
+  ): Promise<K8sStreamLease> {
+    return await this.k8sClient.issueStreamLease(req);
+  }
+
+  async reestablishK8s(): Promise<{ ok: boolean }> {
+    return await this.k8sClient.reestablish();
+  }
+
+  async getK8sClusterOverview(clusterId: string): Promise<K8sClusterOverview> {
+    return await this.k8sClient.getClusterOverview(clusterId);
+  }
+
+  async getK8sCapabilities(
+    req: K8sCapabilitiesRequest,
+  ): Promise<K8sCapabilities> {
+    return await this.k8sClient.getCapabilities(req);
+  }
+
+  async listK8sNamespaces(clusterId: string): Promise<string[]> {
+    return await this.k8sClient.listNamespaces(clusterId);
+  }
+
+  async listK8sResources(
+    req: K8sListResourcesRequest,
+  ): Promise<K8sCompactItem[]> {
+    return await this.k8sClient.listResources(req);
+  }
+
+  async getK8sResource(
+    req: K8sGetResourceRequest,
+  ): Promise<K8sCompactItem | null> {
+    return await this.k8sClient.getResource(req);
+  }
+
+  async getK8sPodLogs(
+    clusterId: string,
+    namespace: string,
+    pod: string,
+    opts?: K8sPodLogsRequest,
+  ): Promise<K8sPodLogsResponse> {
+    return await this.k8sClient.getPodLogs(clusterId, namespace, pod, opts);
+  }
+
+  async previewK8sApplyDiff(
+    req: K8sSsaDiffRequest,
+  ): Promise<K8sSsaDiffResult> {
+    return await this.k8sClient.previewApplyDiff(req);
+  }
+
+  async applyK8sYaml(req: K8sApplyYamlRequest): Promise<K8sApplyYamlResult> {
+    return await this.k8sClient.applyYaml(req);
+  }
+
+  async executeK8sAction(req: K8sActionRequest): Promise<K8sActionResult> {
+    return await this.k8sClient.executeAction(req);
+  }
+
+  async getK8sRolloutHistory(
+    req: K8sRolloutHistoryRequest,
+  ): Promise<K8sRolloutHistoryResponse> {
+    return await this.k8sClient.getRolloutHistory(req);
+  }
+
+  async listK8sPortForwards(
+    req?: K8sListPortForwardsRequest,
+  ): Promise<K8sPortForward[]> {
+    return await this.k8sClient.listPortForwards(req);
+  }
+
+  async startK8sPortForward(
+    req: K8sStartPortForwardRequest,
+  ): Promise<K8sPortForward> {
+    return await this.k8sClient.startPortForward(req);
+  }
+
+  async stopK8sPortForward(forwardId: string): Promise<{ ok: boolean }> {
+    return await this.k8sClient.stopPortForward(forwardId);
+  }
+
+  async listK8sHelmReleases(
+    req: K8sListHelmReleasesRequest,
+  ): Promise<K8sHelmRelease[]> {
+    return await this.k8sClient.listHelmReleases(req);
+  }
+
+  async getK8sHelmReleaseDetail(
+    req: K8sHelmReleaseRefRequest,
+  ): Promise<K8sHelmReleaseDetail> {
+    return await this.k8sClient.getHelmReleaseDetail(req);
+  }
+
+  async installK8sHelmChart(
+    req: K8sHelmInstallRequest,
+  ): Promise<K8sHelmRelease> {
+    return await this.k8sClient.installHelmChart(req);
+  }
+
+  async upgradeK8sHelmRelease(
+    req: K8sHelmUpgradeRequest,
+  ): Promise<K8sHelmRelease> {
+    return await this.k8sClient.upgradeHelmRelease(req);
+  }
+
+  async rollbackK8sHelmRelease(
+    req: K8sHelmRollbackRequest,
+  ): Promise<K8sHelmRelease> {
+    return await this.k8sClient.rollbackHelmRelease(req);
+  }
+
+  async uninstallK8sHelmRelease(
+    req: K8sHelmReleaseRefRequest,
+  ): Promise<{ ok: boolean }> {
+    return await this.k8sClient.uninstallHelmRelease(req);
+  }
+
+  async listK8sHelmCharts(
+    req?: K8sListHelmChartsRequest,
+  ): Promise<K8sHelmChart[]> {
+    return await this.k8sClient.listHelmCharts(req);
+  }
+
+  async previewK8sHelmUpgradeDiff(
+    req: K8sHelmUpgradeRequest,
+  ): Promise<K8sHelmDiffResult> {
+    return await this.k8sClient.previewHelmUpgradeDiff(req);
+  }
+
+  async getK8sHelmRevisionDetail(
+    req: K8sHelmRevisionDetailRequest,
+  ): Promise<K8sHelmRevisionDetail> {
+    return await this.k8sClient.getHelmRevisionDetail(req);
+  }
+
+  async listK8sHelmRepos(): Promise<K8sHelmRepo[]> {
+    return await this.k8sClient.listHelmRepos();
+  }
+
+  async addK8sHelmRepo(req: K8sAddHelmRepoRequest): Promise<K8sHelmRepo> {
+    return await this.k8sClient.addHelmRepo(req);
+  }
+
+  async removeK8sHelmRepo(
+    req: K8sRemoveHelmRepoRequest,
+  ): Promise<{ ok: boolean }> {
+    return await this.k8sClient.removeHelmRepo(req);
+  }
+
+  async updateK8sHelmRepos(): Promise<K8sUpdateHelmReposResult> {
+    return await this.k8sClient.updateHelmRepos();
+  }
+
+  async queryK8sMetrics(req: K8sMetricsQuery): Promise<K8sMetricsQueryResult> {
+    return await this.k8sClient.queryMetrics(req);
+  }
+
+  async getK8sMetricsSnapshot(
+    req: K8sMetricsSnapshotRequest,
+  ): Promise<K8sMetricsSnapshotResult> {
+    return await this.k8sClient.getMetricsSnapshot(req);
+  }
+
+  async listK8sAuditLogs(
+    req?: K8sListAuditLogsRequest,
+  ): Promise<K8sAuditEntry[]> {
+    return await this.k8sClient.listAuditLogs(req);
+  }
+
   private normalizeRemoteProfile(raw: RawRemoteProfile): ModelProfile {
     const id = String(raw.id);
     const meta = raw.metadata ?? {};
@@ -1579,6 +1912,26 @@ export class OpsDaemonClient {
     };
   }
 
+  private exportTrustedRootCaBundle(): string | null {
+    try {
+      const cas = this.native.getTrustedRootCas();
+      if (!Array.isArray(cas) || cas.length === 0) {
+        return null;
+      }
+      const pemBlocks = cas
+        .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+        .filter((entry) => entry.length > 0);
+      if (pemBlocks.length === 0) {
+        return null;
+      }
+      const caBundlePath = path.join(this.dataDir, "trusted-root-cas.pem");
+      fs.writeFileSync(caBundlePath, `${pemBlocks.join("\n")}\n`, "utf8");
+      return caBundlePath;
+    } catch {
+      return null;
+    }
+  }
+
   private discoverDaemonBinary(): string | null {
     const binName =
       process.platform === "win32" ? "navis-ops-daemon.exe" : "navis-ops-daemon";
@@ -1615,31 +1968,52 @@ export class OpsDaemonClient {
             type?: string;
             event?: string;
             sessionId?: string;
+            timestamp?: number | string;
             approval?: PendingApproval;
-            payload?: Record<string, unknown>;
+            payload?: Record<string, unknown> | unknown[];
           };
           const eventType = parsed.type || parsed.event;
+          const eventTimestamp =
+            typeof parsed.timestamp === "number"
+              ? new Date(parsed.timestamp).toISOString()
+              : typeof parsed.timestamp === "string" && parsed.timestamp
+                ? parsed.timestamp
+                : new Date().toISOString();
+
           if (eventType === "approval.requested") {
-            const raw = (parsed.approval || parsed.payload) as
-              | Record<string, unknown>
-              | undefined;
+            const raw = (parsed.approval ||
+              (parsed.payload && !Array.isArray(parsed.payload)
+                ? parsed.payload
+                : undefined)) as Record<string, unknown> | undefined;
             if (raw && this.callbacks.onMcpApprovalRequested) {
+              const toolName = String(raw.toolName ?? raw.tool ?? "mcp_tool");
+              const rawTitle =
+                typeof raw.title === "string" ? raw.title.trim() : "";
+              const rawDiff =
+                typeof raw.diffPreview === "string"
+                  ? raw.diffPreview
+                  : typeof raw.diff_preview === "string"
+                    ? raw.diff_preview
+                    : undefined;
+              const rawClusterId =
+                typeof raw.clusterId === "string"
+                  ? raw.clusterId
+                  : typeof raw.cluster_id === "string"
+                    ? raw.cluster_id
+                    : undefined;
+
               this.callbacks.onMcpApprovalRequested({
                 id: String(raw.id ?? randomUUID()),
                 sessionId: String(raw.sessionId ?? parsed.sessionId ?? ""),
                 requestId: String(raw.requestId ?? raw.id ?? ""),
                 kind: "mcp_mutating",
-                toolName: String(raw.toolName ?? raw.tool ?? "mcp_tool"),
-                title: String(
-                  raw.title ??
-                    `审批变更类 MCP 工具（${String(raw.toolName ?? raw.tool ?? "mcp_tool")}）`,
-                ),
+                toolName,
+                title:
+                  rawTitle || `审批变更类 MCP 工具（${toolName}）`,
                 summary: String(raw.summary ?? raw.description ?? ""),
                 input: raw.input ?? {},
-                diffPreview:
-                  typeof raw.diffPreview === "string"
-                    ? raw.diffPreview
-                    : undefined,
+                diffPreview: rawDiff,
+                clusterId: rawClusterId || undefined,
                 riskLevel: mapRiskLevel(raw.riskLevel),
                 createdAt:
                   typeof raw.createdAt === "string"
@@ -1648,9 +2022,50 @@ export class OpsDaemonClient {
               });
             }
           } else if (eventType === "schedule.fired") {
-            const scheduleId = String(parsed.payload?.scheduleId ?? "");
+            const payloadObj =
+              parsed.payload && !Array.isArray(parsed.payload)
+                ? parsed.payload
+                : undefined;
+            const scheduleId = String(payloadObj?.scheduleId ?? "");
             if (scheduleId && this.callbacks.onScheduleFired) {
               this.callbacks.onScheduleFired(scheduleId);
+            }
+          } else if (eventType === "k8s.cluster.state") {
+            const ev = normalizeK8sClusterStateEvent(
+              parsed.payload,
+              eventTimestamp,
+            );
+            if (ev) {
+              const payloadObj =
+                parsed.payload &&
+                typeof parsed.payload === "object" &&
+                !Array.isArray(parsed.payload)
+                  ? (parsed.payload as Record<string, unknown>)
+                  : null;
+              if (
+                ev.type === "clusters.reloaded" &&
+                !Array.isArray(payloadObj?.clusters) &&
+                this.connected &&
+                this.addr
+              ) {
+                void this.listK8sClusters()
+                  .then((clusters) => {
+                    this.emitK8sStateEvent({ ...ev, clusters });
+                  })
+                  .catch(() => {
+                    this.emitK8sStateEvent(ev);
+                  });
+              } else {
+                this.emitK8sStateEvent(ev);
+              }
+            }
+          } else if (eventType === "k8s.portforward.state") {
+            const ev = normalizeK8sPortForwardStateEvent(
+              parsed.payload,
+              eventTimestamp,
+            );
+            if (ev) {
+              this.emitK8sStateEvent(ev);
             }
           }
         } catch {
@@ -1670,10 +2085,22 @@ export class OpsDaemonClient {
     }
   }
 
+  private emitK8sStateEvent(event: K8sClusterStateEvent): void {
+    this.callbacks.onK8sStateEvent?.(event);
+    for (const listener of this.k8sStateListeners) {
+      try {
+        listener(event);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
   private async requestJson<T = unknown>(
     method: string,
     endpoint: string,
     body?: unknown,
+    timeoutMs = 8000,
   ): Promise<T> {
     if (!this.addr) {
       throw new Error("ops-daemon is not connected");
@@ -1685,12 +2112,71 @@ export class OpsDaemonClient {
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) {
-      throw new Error(`ops-daemon ${method} ${endpoint} failed: HTTP ${res.status}`);
-    }
     const text = await res.text();
+    if (!res.ok) {
+      let detail = "";
+      let k8sErrorPayload: string | null = null;
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as {
+            error?: unknown;
+            code?: unknown;
+            httpStatus?: unknown;
+            k8sReason?: unknown;
+            details?: unknown;
+            retryable?: unknown;
+          };
+          if (typeof parsed?.error === "string" && parsed.error) {
+            detail = parsed.error;
+          }
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            (typeof parsed.code === "string" ||
+              typeof parsed.httpStatus === "number" ||
+              typeof parsed.k8sReason === "string" ||
+              Array.isArray(parsed.details) ||
+              typeof parsed.retryable === "boolean")
+          ) {
+            const payload = {
+              code:
+                typeof parsed.code === "string" && parsed.code
+                  ? parsed.code
+                  : "INTERNAL",
+              httpStatus:
+                typeof parsed.httpStatus === "number"
+                  ? parsed.httpStatus
+                  : res.status,
+              ...(typeof parsed.k8sReason === "string" && parsed.k8sReason
+                ? { k8sReason: parsed.k8sReason }
+                : {}),
+              message: detail || `HTTP ${res.status}`,
+              ...(Array.isArray(parsed.details) && parsed.details.length > 0
+                ? {
+                    details: parsed.details.filter(
+                      (item): item is string => typeof item === "string",
+                    ),
+                  }
+                : {}),
+              retryable:
+                typeof parsed.retryable === "boolean"
+                  ? parsed.retryable
+                  : res.status >= 500 ||
+                    res.status === 429 ||
+                    res.status === 409,
+            };
+            k8sErrorPayload = `NAVIS_K8S_ERR:${JSON.stringify(payload)}`;
+          }
+        } catch {
+          detail = text.slice(0, 200);
+        }
+      }
+      throw new Error(
+        `ops-daemon ${method} ${endpoint} failed: HTTP ${res.status}${detail ? ` - ${detail}` : ""}${k8sErrorPayload ? ` ${k8sErrorPayload}` : ""}`,
+      );
+    }
     return (text ? JSON.parse(text) : {}) as T;
   }
 

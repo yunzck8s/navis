@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -27,16 +28,38 @@ import (
 // Server exposes both the full host control-plane handler and a restricted
 // VM virtual-gateway handler (exposing ONLY /proxy/* and /mcp).
 type Server struct {
-	token     string
-	store     *store.Store
-	bus       *eventbus.Bus
-	gateway   *gateway.Gateway
-	gate      *policy.ApprovalGate
-	mcpSrv    *mcp.Server
-	scheduler *scheduler.Scheduler
+	token       string
+	controlAddr string
+	store       *store.Store
+	bus         *eventbus.Bus
+	gateway     *gateway.Gateway
+	gate        *policy.ApprovalGate
+	mcpSrv      *mcp.Server
+	scheduler   *scheduler.Scheduler
+	k8s         *K8sDeps
+
+	leaseMu   sync.RWMutex
+	mcpLeases map[string]string
 
 	controlMux *http.ServeMux
 	gatewayMux *http.ServeMux
+}
+
+// Option configures optional capabilities on the API Server.
+type Option func(*Server)
+
+// WithK8s attaches the Kubernetes multi-cluster engine to the control-plane API.
+func WithK8s(deps K8sDeps) Option {
+	return func(s *Server) {
+		s.k8s = &deps
+	}
+}
+
+// WithControlAddr records the control-plane listen address for wsUrl fallback.
+func WithControlAddr(addr string) Option {
+	return func(s *Server) {
+		s.controlAddr = strings.TrimSpace(addr)
+	}
 }
 
 // New constructs the HTTP + WebSocket API Server.
@@ -48,6 +71,7 @@ func New(
 	gate *policy.ApprovalGate,
 	mcpSrv *mcp.Server,
 	sched *scheduler.Scheduler,
+	opts ...Option,
 ) *Server {
 	s := &Server{
 		token:      token,
@@ -57,11 +81,36 @@ func New(
 		gate:       gate,
 		mcpSrv:     mcpSrv,
 		scheduler:  sched,
+		mcpLeases:  make(map[string]string),
 		controlMux: http.NewServeMux(),
 		gatewayMux: http.NewServeMux(),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if s.mcpSrv != nil {
+		s.mcpSrv.SetTokenValidator(s.validMCPLeaseToken)
+	}
 	s.registerRoutes()
 	return s
+}
+
+// SetControlAddr updates the fallback control-plane listen address (used by stream-leases
+// when an incoming HTTP request omits the Host header).
+func (s *Server) SetControlAddr(addr string) {
+	s.controlAddr = strings.TrimSpace(addr)
+}
+
+func (s *Server) validMCPLeaseToken(tok string) (string, bool) {
+	if tok == "" {
+		return "", false
+	}
+	s.leaseMu.RLock()
+	sessID, ok := s.mcpLeases[tok]
+	s.leaseMu.RUnlock()
+	return sessID, ok
 }
 
 // ControlHandler serves the full host-only loopback API (/healthz, /ws, /api/*, /mcp, /proxy/*).
@@ -98,6 +147,8 @@ func (s *Server) registerRoutes() {
 
 	s.controlMux.Handle("POST /api/leases", s.requireAuth(s.handleIssueLease))
 	s.controlMux.Handle("DELETE /api/leases/{token}", s.requireAuth(s.handleRevokeLease))
+	s.controlMux.Handle("POST /api/mcp-leases", s.requireAuth(s.handleIssueMCPLease))
+	s.controlMux.Handle("DELETE /api/mcp-leases/{token}", s.requireAuth(s.handleRevokeLease))
 
 	s.controlMux.Handle("GET /api/usage", s.requireAuth(s.handleUsage))
 
@@ -119,6 +170,9 @@ func (s *Server) registerRoutes() {
 	s.controlMux.Handle("PUT /api/schedules/{id}", s.requireAuth(s.handleUpsertSchedule))
 	s.controlMux.Handle("DELETE /api/schedules/{id}", s.requireAuth(s.handleDeleteSchedule))
 	s.controlMux.Handle("POST /api/schedules/{id}/run", s.requireAuth(s.handleRunSchedule))
+
+	// Host-only Kubernetes Control API & WebSocket multiplex hub (NEVER on gatewayMux).
+	s.registerK8sRoutes()
 }
 
 func (s *Server) validToken(got string) bool {
@@ -344,12 +398,44 @@ func (s *Server) handleIssueLease(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, err)
 		return
 	}
+	s.leaseMu.Lock()
+	s.mcpLeases[lease.Token] = lease.SessionID
+	s.leaseMu.Unlock()
 	writeJSON(w, http.StatusOK, lease)
 }
 
+func (s *Server) handleIssueMCPLease(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	tok := hex.EncodeToString(buf[:])
+	sessID := strings.TrimSpace(req.SessionID)
+	s.leaseMu.Lock()
+	s.mcpLeases[tok] = sessID
+	s.leaseMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]string{
+		"token":     tok,
+		"sessionId": sessID,
+	})
+}
+
 func (s *Server) handleRevokeLease(w http.ResponseWriter, r *http.Request) {
-	revoked := s.gateway.RevokeLease(r.PathValue("token"))
-	writeJSON(w, http.StatusOK, map[string]bool{"revoked": revoked})
+	tok := r.PathValue("token")
+	revoked := s.gateway.RevokeLease(tok)
+	s.leaseMu.Lock()
+	_, mcpExisted := s.mcpLeases[tok]
+	delete(s.mcpLeases, tok)
+	s.leaseMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]bool{"revoked": revoked || mcpExisted})
 }
 
 func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {

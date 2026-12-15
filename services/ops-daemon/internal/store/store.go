@@ -97,8 +97,11 @@ type Approval struct {
 	SessionID    string          `json:"sessionId"`
 	ToolName     string          `json:"toolName"`
 	RiskLevel    string          `json:"riskLevel"` // read_only | mutating | destructive
+	Title        string          `json:"title,omitempty"`
 	Summary      string          `json:"summary"`
 	InputJSON    json.RawMessage `json:"input,omitempty"`
+	DiffPreview  string          `json:"diffPreview,omitempty"`
+	ClusterID    string          `json:"clusterId,omitempty"`
 	Status       string          `json:"status"` // pending | allow | allow_always | deny | timeout
 	DecisionNote string          `json:"decisionNote,omitempty"`
 	CreatedAt    time.Time       `json:"createdAt"`
@@ -280,14 +283,56 @@ CREATE TABLE IF NOT EXISTS approvals (
 	session_id TEXT NOT NULL,
 	tool_name TEXT NOT NULL,
 	risk_level TEXT NOT NULL,
+	title TEXT NOT NULL DEFAULT '',
 	summary TEXT NOT NULL,
 	input_json TEXT NOT NULL DEFAULT '{}',
+	diff_preview TEXT NOT NULL DEFAULT '',
+	cluster_id TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'pending',
 	decision_note TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	decided_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at);
+
+CREATE TABLE IF NOT EXISTS k8s_sources (
+	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	path TEXT NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_scanned_at TEXT,
+	last_error TEXT NOT NULL DEFAULT '',
+	cluster_count INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_k8s_sources_path ON k8s_sources(path);
+
+CREATE TABLE IF NOT EXISTS k8s_clusters (
+	id TEXT PRIMARY KEY,
+	source_id TEXT NOT NULL DEFAULT '',
+	source_path TEXT NOT NULL DEFAULT '',
+	context_name TEXT NOT NULL DEFAULT '',
+	name TEXT NOT NULL,
+	alias TEXT NOT NULL DEFAULT '',
+	server_url TEXT NOT NULL DEFAULT '',
+	pinned INTEGER NOT NULL DEFAULT 0,
+	keep_alive INTEGER NOT NULL DEFAULT 0,
+	color_accent TEXT NOT NULL DEFAULT '',
+	default_namespace TEXT NOT NULL DEFAULT '',
+	accessible_namespaces TEXT NOT NULL DEFAULT '[]',
+	custom_labels TEXT NOT NULL DEFAULT '{}',
+	node_shell_image TEXT NOT NULL DEFAULT '',
+	metrics_override TEXT NOT NULL DEFAULT '',
+	skip_rules_review INTEGER NOT NULL DEFAULT 0,
+	insecure_skip_verify INTEGER NOT NULL DEFAULT 0,
+	proxy_url TEXT NOT NULL DEFAULT '',
+	deleted_at TEXT,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_k8s_clusters_source ON k8s_clusters(source_id, deleted_at);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -339,6 +384,55 @@ CREATE TABLE IF NOT EXISTS schedules (
 	_, err := s.db.Exec(schema)
 	if err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
+	}
+	if err := s.ensureApprovalColumns(); err != nil {
+		return fmt.Errorf("store: migrate approvals: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ensureApprovalColumns() error {
+	rows, err := s.db.Query("PRAGMA table_info(approvals);")
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	additions := []struct {
+		col string
+		ddl string
+	}{
+		{"title", "ALTER TABLE approvals ADD COLUMN title TEXT NOT NULL DEFAULT '';"},
+		{"diff_preview", "ALTER TABLE approvals ADD COLUMN diff_preview TEXT NOT NULL DEFAULT '';"},
+		{"cluster_id", "ALTER TABLE approvals ADD COLUMN cluster_id TEXT NOT NULL DEFAULT '';"},
+	}
+	for _, add := range additions {
+		if existing[add.col] {
+			continue
+		}
+		if _, err := s.db.Exec(add.ddl); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -663,9 +757,12 @@ func (s *Store) CreateApproval(ctx context.Context, a Approval) error {
 		inp = string(a.InputJSON)
 	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO approvals (id, session_id, tool_name, risk_level, summary, input_json, status, decision_note, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ID, a.SessionID, a.ToolName, a.RiskLevel, a.Summary, inp, a.Status, a.DecisionNote, formatTime(a.CreatedAt),
+INSERT INTO approvals (
+	id, session_id, tool_name, risk_level, title, summary, input_json,
+	diff_preview, cluster_id, status, decision_note, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.SessionID, a.ToolName, a.RiskLevel, a.Title, a.Summary, inp,
+		a.DiffPreview, a.ClusterID, a.Status, a.DecisionNote, formatTime(a.CreatedAt),
 	)
 	return err
 }
@@ -688,7 +785,8 @@ UPDATE approvals SET status = ?, decision_note = ?, decided_at = ? WHERE id = ?`
 
 func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT id, session_id, tool_name, risk_level, summary, input_json, status, decision_note, created_at, decided_at
+SELECT id, session_id, tool_name, risk_level, title, summary, input_json,
+       diff_preview, cluster_id, status, decision_note, created_at, decided_at
 FROM approvals WHERE id = ?`, id)
 	return scanApproval(row)
 }
@@ -698,11 +796,13 @@ func (s *Store) ListApprovals(ctx context.Context, statusFilter string) ([]Appro
 	var err error
 	if statusFilter != "" {
 		rows, err = s.db.QueryContext(ctx, `
-SELECT id, session_id, tool_name, risk_level, summary, input_json, status, decision_note, created_at, decided_at
+SELECT id, session_id, tool_name, risk_level, title, summary, input_json,
+       diff_preview, cluster_id, status, decision_note, created_at, decided_at
 FROM approvals WHERE status = ? ORDER BY created_at DESC`, statusFilter)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
-SELECT id, session_id, tool_name, risk_level, summary, input_json, status, decision_note, created_at, decided_at
+SELECT id, session_id, tool_name, risk_level, title, summary, input_json,
+       diff_preview, cluster_id, status, decision_note, created_at, decided_at
 FROM approvals ORDER BY created_at DESC LIMIT 200`)
 	}
 	if err != nil {
@@ -724,7 +824,10 @@ func scanApproval(sc scanner) (Approval, error) {
 	var a Approval
 	var inp, created string
 	var decided sql.NullString
-	err := sc.Scan(&a.ID, &a.SessionID, &a.ToolName, &a.RiskLevel, &a.Summary, &inp, &a.Status, &a.DecisionNote, &created, &decided)
+	err := sc.Scan(
+		&a.ID, &a.SessionID, &a.ToolName, &a.RiskLevel, &a.Title, &a.Summary, &inp,
+		&a.DiffPreview, &a.ClusterID, &a.Status, &a.DecisionNote, &created, &decided,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Approval{}, ErrNotFound
 	}

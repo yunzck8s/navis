@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -36,32 +37,63 @@ func SessionIDFromContext(ctx context.Context) string {
 
 // Server wraps the MCP SDK server with Bearer auth and policy enforcement.
 type Server struct {
-	token        string
-	defaultWS    string
-	store        *store.Store
-	gate         *policy.ApprovalGate
-	sdkServer    *sdk.Server
-	httpHandler  http.Handler
+	token       string
+	defaultWS   string
+	store       *store.Store
+	gate        *policy.ApprovalGate
+	k8s         *K8sServices
+	sdkServer   *sdk.Server
+	httpHandler http.Handler
+
+	mu             sync.RWMutex
+	tokenValidator func(token string) (string, bool)
 }
 
-// New creates the built-in Navis MCP server and registers built-in Cowork workspace tools.
-func New(version, token, defaultWorkspace string, st *store.Store, gate *policy.ApprovalGate) *Server {
+// Option configures optional capabilities on the MCP Server.
+type Option func(*Server)
+
+// WithK8s attaches the Kubernetes multi-cluster services and registers the K8s MCP tool suite.
+func WithK8s(svc K8sServices) Option {
+	return func(s *Server) {
+		s.k8s = &svc
+	}
+}
+
+// New creates the built-in Navis MCP server and registers built-in Cowork workspace tools
+// (plus Kubernetes tools when WithK8s is provided).
+func New(version, token, defaultWorkspace string, st *store.Store, gate *policy.ApprovalGate, opts ...Option) *Server {
 	s := &Server{
 		token:     token,
 		defaultWS: defaultWorkspace,
 		store:     st,
 		gate:      gate,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 
 	srv := sdk.NewServer(&sdk.Implementation{Name: ServerName, Version: version}, nil)
 	s.sdkServer = srv
 	s.registerTools(srv)
+	if s.k8s != nil {
+		s.registerK8sTools(srv)
+	}
 
 	s.httpHandler = sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return srv },
 		&sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: true},
 	)
 	return s
+}
+
+// SetTokenValidator configures a secondary Bearer token validator (e.g., Gateway Lease Tokens)
+// returning the associated session ID and validity.
+func (s *Server) SetTokenValidator(fn func(token string) (string, bool)) {
+	s.mu.Lock()
+	s.tokenValidator = fn
+	s.mu.Unlock()
 }
 
 // SDKServer returns the underlying MCP SDK server (used by tests and future extensions).
@@ -71,11 +103,27 @@ func (s *Server) SDKServer() *sdk.Server { return s.sdkServer }
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if s.token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+		authorized := s.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
+		leaseSessID := ""
+		if !authorized && got != "" {
+			s.mu.RLock()
+			fn := s.tokenValidator
+			s.mu.RUnlock()
+			if fn != nil {
+				if sid, ok := fn(got); ok {
+					authorized = true
+					leaseSessID = sid
+				}
+			}
+		}
+		if !authorized {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		sessID := strings.TrimSpace(r.Header.Get(SessionIDHeader))
+		if sessID == "" {
+			sessID = leaseSessID
+		}
 		ctx := context.WithValue(r.Context(), ctxKeySessionID{}, sessID)
 		s.httpHandler.ServeHTTP(w, r.WithContext(ctx))
 	})

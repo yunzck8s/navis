@@ -1,23 +1,22 @@
-import { create } from "zustand";
 import {
-  DEFAULT_APP_SETTINGS,
-  normalizePermissionMode,
   type AddMcpServerRequest,
   AgentModelConfig,
+  ApprovalDecision,
   AppSettings,
   AppSettingsPatch,
-  ApprovalDecision,
   AuthStatus,
   CoworkEvent,
   CoworkSession,
   CoworkSessionSummary,
   CreateScheduleRequest,
   CreateSessionRequest,
+  DEFAULT_APP_SETTINGS,
   FetchProfileModelsRequest,
   FetchProfileModelsResult,
   McpServerConfig,
   ModelProfile,
   MountMode,
+  normalizePermissionMode,
   OutputPreview,
   PendingApproval,
   PendingDialog,
@@ -40,10 +39,12 @@ import {
   UsageSummary,
   VmStatus,
 } from "@navis/ipc-contract";
+import { create } from "zustand";
 import { getConfiguredProfiles, getProfileDisplayName } from "../lib/modelConfig";
 import { getNavisApi } from "../lib/navisClient";
+import { type ToastTone, useToastStore } from "./useToastStore";
 
-export type NavView = "cowork" | "skills-mcp" | "schedules";
+export type NavView = "cowork" | "k8s" | "skills-mcp" | "schedules";
 export type SettingsTab =
   | "models"
   | "usage"
@@ -55,6 +56,7 @@ export type SettingsTab =
   | "privacy"
   | "cowork"
   | "customize"
+  | "k8s"
   | "desktop"
   | "developer";
 export type InspectorTab = "workspace" | "outputs";
@@ -527,6 +529,14 @@ function foldTimeline(
   }
 }
 
+let lastBridgedToastId: string | null = null;
+
+function inferToastTone(msg: string): ToastTone {
+  if (/失败|错误|error|failed/i.test(msg)) return "error";
+  if (/成功|已保存|已复制|已完成/.test(msg)) return "success";
+  return "info";
+}
+
 async function safeIpcCall<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
   try {
     return await fn();
@@ -800,8 +810,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         .catch(() => undefined);
     }
   },
-  clearToast: () => set({ toastMessage: null }),
-  showToast: (msg) => set({ toastMessage: msg }),
+  clearToast: () => {
+    if (lastBridgedToastId) {
+      useToastStore.getState().dismiss(lastBridgedToastId);
+      lastBridgedToastId = null;
+    }
+    set({ toastMessage: null });
+  },
+  showToast: (msg) => {
+    lastBridgedToastId = useToastStore.getState().push({
+      tone: inferToastTone(msg),
+      title: msg,
+    });
+    set({ toastMessage: msg });
+  },
   closePreview: () => set({ previewArtifact: null, previewModalOpen: false }),
   setPreviewModalOpen: (open) => set({ previewModalOpen: open }),
 

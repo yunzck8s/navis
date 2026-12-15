@@ -19,6 +19,7 @@ import { CoworkManager, type WorkerPortLike } from "./coworkManager.js";
 import { DesktopIntegrationManager } from "./desktopIntegration.js";
 import { createDevLogger } from "./devLogger.js";
 import { registerAllEipcHandlers } from "./ipcHandlers.js";
+import { K8sBridge } from "./k8sBridge.js";
 import { OpsDaemonClient } from "./opsDaemonClient.js";
 import { SettingsStore } from "./settingsStore.js";
 import { SkillLoader } from "./skillLoader.js";
@@ -57,6 +58,7 @@ protocol.registerSchemesAsPrivileged([
 let mainWindow: BrowserWindow | null = null;
 let coworkManager: CoworkManager | null = null;
 let opsDaemon: OpsDaemonClient | null = null;
+let k8sBridge: K8sBridge | null = null;
 let vmClient: VmClient | null = null;
 let settingsStore: SettingsStore | null = null;
 let desktopIntegration: DesktopIntegrationManager | null = null;
@@ -346,6 +348,7 @@ if (!gotSingleInstanceLock) {
         }
         return result.filePaths[0];
       },
+      getActiveK8sContext: () => k8sBridge?.getActiveK8sContext() ?? null,
       broadcastEvent: (ev) => {
         broadcastEvent(ev);
         if (
@@ -389,6 +392,13 @@ if (!gotSingleInstanceLock) {
       onProgress: broadcastStorageProgress,
     });
 
+    k8sBridge = new K8sBridge({
+      opsDaemon,
+      cowork: coworkManager,
+      getMainWindow: () => mainWindow,
+    });
+    k8sBridge.start();
+
     registerSafeNavisFileProtocol(coworkManager);
 
     const material = getWindowMaterial();
@@ -396,6 +406,7 @@ if (!gotSingleInstanceLock) {
       getMainWindow: () => mainWindow,
       cowork: coworkManager,
       opsDaemon,
+      k8sBridge,
       vmClient,
       skillLoader,
       settingsStore,
@@ -466,6 +477,7 @@ if (!gotSingleInstanceLock) {
   app.on("before-quit", () => {
     desktopIntegration?.markQuitting();
     desktopIntegration?.dispose();
+    k8sBridge?.dispose();
     coworkManager?.dispose();
     opsDaemon?.stop();
     vmClient?.dispose();
