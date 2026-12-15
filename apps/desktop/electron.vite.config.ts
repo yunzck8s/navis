@@ -37,6 +37,10 @@ export default defineConfig({
             __dirname,
             "src/workers/stallSamplerWorker.ts",
           ),
+          "workers/ptyHostWorker": resolve(
+            __dirname,
+            "src/workers/ptyHostWorker.ts",
+          ),
         },
         output: {
           entryFileNames: "[name].js",

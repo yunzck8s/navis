@@ -1,0 +1,238 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "name": "systemctl",
+      "description": "Manage systemd services and units",
+      "subcommands": [
+        { "name": "status", "description": "Show runtime status of a unit" },
+        { "name": "restart", "description": "Stop and start a unit" },
+        { "name": "reload", "description": "Reload unit configuration gracefully" },
+        { "name": "start", "description": "Start a unit" },
+        { "name": "stop", "description": "Stop a unit" },
+        { "name": "cat", "description": "Print unit file definition" },
+        { "name": "list-units", "description": "List loaded units" },
+        { "name": "daemon-reload", "description": "Reload systemd manager configuration" },
+        { "name": "is-active", "description": "Check whether a unit is active" }
+      ],
+      "flags": ["--failed", "--no-pager", "-l", "--type=service", "--user"]
+    },
+    {
+      "name": "journalctl",
+      "description": "Query systemd journal logs",
+      "subcommands": [],
+      "flags": ["-u", "-f", "-n 200", "-k", "-p err..emerg", "-p warning..emerg", "--since '1 hour ago'", "--no-pager", "--disk-usage"]
+    },
+    {
+      "name": "docker",
+      "description": "Docker container & image CLI",
+      "subcommands": [
+        { "name": "ps", "description": "List running containers" },
+        { "name": "logs", "description": "Fetch container logs" },
+        { "name": "exec", "description": "Execute command in running container" },
+        { "name": "inspect", "description": "Return low-level JSON info" },
+        { "name": "stats", "description": "Display live container resource usage" },
+        { "name": "compose", "description": "Manage multi-container apps" },
+        { "name": "images", "description": "List local images" },
+        { "name": "network", "description": "Manage Docker networks" },
+        { "name": "system", "description": "Manage Docker system & disk usage" }
+      ],
+      "flags": ["-a", "-f", "--tail 100", "--no-stream", "-it"]
+    },
+    {
+      "name": "kubectl",
+      "description": "Kubernetes cluster CLI",
+      "subcommands": [
+        { "name": "get", "description": "Display cluster resources" },
+        { "name": "describe", "description": "Show detailed resource status and events" },
+        { "name": "logs", "description": "Print pod container logs" },
+        { "name": "exec", "description": "Execute command in a container" },
+        { "name": "top", "description": "Display CPU/memory usage for nodes or pods" },
+        { "name": "rollout", "description": "Inspect or manage deployment rollouts" },
+        { "name": "apply", "description": "Apply manifest configuration" },
+        { "name": "events", "description": "List cluster events" }
+      ],
+      "flags": ["-n", "-A", "-o wide", "-o yaml", "--tail=100", "-f", "--previous"]
+    },
+    {
+      "name": "git",
+      "description": "Distributed version control",
+      "subcommands": [
+        { "name": "status", "description": "Show working tree status" },
+        { "name": "log", "description": "Show commit history" },
+        { "name": "diff", "description": "Show changes between commits or tree" },
+        { "name": "branch", "description": "List or manage branches" },
+        { "name": "checkout", "description": "Switch branches or restore files" },
+        { "name": "pull", "description": "Fetch and integrate remote updates" },
+        { "name": "fetch", "description": "Download objects and refs from remote" },
+        { "name": "stash", "description": "Temporarily shelve uncommitted changes" }
+      ],
+      "flags": ["--oneline", "-n 20", "--stat", "-a", "--staged"]
+    },
+    {
+      "name": "nginx",
+      "description": "Nginx HTTP & reverse proxy server",
+      "subcommands": [],
+      "flags": ["-t", "-T", "-s reload", "-v", "-V"]
+    },
+    {
+      "name": "ss",
+      "description": "Inspect listening & active sockets",
+      "subcommands": [],
+      "flags": ["-tulpn", "-s", "-antp", "-lntp", "state established"]
+    },
+    {
+      "name": "df",
+      "description": "Report filesystem disk space & inode usage",
+      "subcommands": [],
+      "flags": ["-hT", "-i", "-h", "-P"]
+    },
+    {
+      "name": "du",
+      "description": "Estimate directory & file disk usage",
+      "subcommands": [],
+      "flags": ["-sh *", "-h --max-depth=1", "-x"]
+    },
+    {
+      "name": "free",
+      "description": "Display system memory and swap usage",
+      "subcommands": [],
+      "flags": ["-h", "-m", "-s 2"]
+    },
+    {
+      "name": "ps",
+      "description": "Report snapshot of current processes",
+      "subcommands": [],
+      "flags": ["aux --sort=-%cpu", "aux --sort=-%mem", "-ef", "-eo pid,ppid,user,%cpu,%mem,stat,cmd"]
+    },
+    {
+      "name": "lsof",
+      "description": "List open files and sockets",
+      "subcommands": [],
+      "flags": ["+L1", "-i :", "-nP", "-p"]
+    },
+    {
+      "name": "tail",
+      "description": "Output the last part of files",
+      "subcommands": [],
+      "flags": ["-f", "-n 100", "-F"]
+    },
+    {
+      "name": "grep",
+      "description": "Search text patterns in files or streams",
+      "subcommands": [],
+      "flags": ["-rn", "-iE", "-C 3", "--color=auto"]
+    },
+    {
+      "name": "find",
+      "description": "Search for files in directory hierarchy",
+      "subcommands": [],
+      "flags": ["-maxdepth 3", "-type f", "-name", "-size +100M", "-mtime -1"]
+    },
+    {
+      "name": "tar",
+      "description": "Archive and extract tarballs",
+      "subcommands": [],
+      "flags": ["-czvf", "-xzvf", "-tzf", "-C"]
+    },
+    {
+      "name": "rsync",
+      "description": "Fast incremental file sync",
+      "subcommands": [],
+      "flags": ["-avzP", "--dry-run", "--exclude="]
+    },
+    {
+      "name": "curl",
+      "description": "Transfer data and probe HTTP endpoints",
+      "subcommands": [],
+      "flags": ["-fsSL", "-I", "-v", "-H", "-X GET", "-X POST", "--max-time 10"]
+    },
+    {
+      "name": "openssl",
+      "description": "Inspect TLS certificates and cryptographic tools",
+      "subcommands": [
+        { "name": "x509", "description": "Inspect X.509 certificate dates and subject" },
+        { "name": "s_client", "description": "Test remote TLS handshake and chain" }
+      ],
+      "flags": ["-noout -dates", "-connect", "-servername"]
+    },
+    {
+      "name": "ip",
+      "description": "Show / manipulate network interfaces and routing",
+      "subcommands": [
+        { "name": "addr", "description": "Show IP addresses" },
+        { "name": "route", "description": "Show routing table" },
+        { "name": "link", "description": "Show network devices" }
+      ],
+      "flags": ["-br", "-s", "-4"]
+    },
+    {
+      "name": "vmstat",
+      "description": "Report virtual memory, CPU & I/O wait statistics",
+      "subcommands": [],
+      "flags": ["1 5", "-SM", "-d"]
+    },
+    {
+      "name": "iostat",
+      "description": "Report CPU and block device I/O utilization",
+      "subcommands": [],
+      "flags": ["-xz 1 3", "-m"]
+    },
+    {
+      "name": "tmux",
+      "description": "Terminal multiplexer",
+      "subcommands": [
+        { "name": "ls", "description": "List active tmux sessions" },
+        { "name": "attach", "description": "Attach to an existing session" },
+        { "name": "new", "description": "Create a new tmux session" }
+      ],
+      "flags": ["-t", "-s"]
+    },
+    {
+      "name": "dig",
+      "description": "DNS lookup utility",
+      "subcommands": [],
+      "flags": ["+short", "+trace", "A", "AAAA", "TXT", "SRV"]
+    },
+    {
+      "name": "crontab",
+      "description": "Inspect or edit user cron tables",
+      "subcommands": [],
+      "flags": ["-l", "-u"]
+    },
+    {
+      "name": "uptime",
+      "description": "Show system uptime and 1/5/15m load averages",
+      "subcommands": [],
+      "flags": ["-p", "-s"]
+    },
+    {
+      "name": "dmesg",
+      "description": "Inspect kernel ring buffer messages",
+      "subcommands": [],
+      "flags": ["-T", "-l err,crit,alert,emerg", "--tail"]
+    },
+    {
+      "name": "chmod",
+      "description": "Change file permission bits",
+      "subcommands": [],
+      "flags": ["0644", "0755", "0600", "-R"]
+    },
+    {
+      "name": "chown",
+      "description": "Change file owner and group",
+      "subcommands": [],
+      "flags": ["-R"]
+    },
+    {
+      "name": "supervisorctl",
+      "description": "Control Supervisor managed processes",
+      "subcommands": [
+        { "name": "status", "description": "Show status of managed programs" },
+        { "name": "restart", "description": "Restart a program" },
+        { "name": "tail", "description": "Inspect recent stdout/stderr" }
+      ],
+      "flags": ["-f"]
+    }
+  ]
+}

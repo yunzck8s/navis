@@ -15,6 +15,7 @@ import {
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { K8sNavigator } from "./k8s/K8sNavigator";
+import { SshNavigator } from "./ssh/SshNavigator";
 
 export function Sidebar() {
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
@@ -29,7 +30,6 @@ export function Sidebar() {
   const openCommandPalette = useAppStore((s) => s.openCommandPalette);
   const openSettings = useAppStore((s) => s.openSettings);
   const prewarmSettings = useAppStore((s) => s.prewarmSettings);
-  const showToast = useAppStore((s) => s.showToast);
   const theme = useAppStore((s) => s.theme);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const platformInfo = useAppStore((s) => s.platformInfo);
@@ -71,7 +71,7 @@ export function Sidebar() {
               data-testid="nav-mode-cowork"
               className="cds-ghost-btn flex size-7 items-center justify-center rounded-[9px]"
               style={
-                activeView !== "k8s"
+                activeView !== "k8s" && activeView !== "ssh"
                   ? {
                       backgroundColor: "var(--bg-elevated)",
                       color: "var(--claude)",
@@ -80,7 +80,11 @@ export function Sidebar() {
                     }
                   : { color: "var(--text-muted)" }
               }
-              title={activeView !== "k8s" ? "Cowork AI 协作（当前）" : "Cowork AI 协作"}
+              title={
+                activeView !== "k8s" && activeView !== "ssh"
+                  ? "Cowork AI 协作（当前）"
+                  : "Cowork AI 协作"
+              }
               aria-label="Cowork AI 协作"
             >
               <Sparkles className="size-3.5" />
@@ -107,14 +111,25 @@ export function Sidebar() {
             </button>
             <button
               type="button"
-              onClick={() =>
-                showToast("Linux SSH / SFTP 运维将在 Phase 1-Ops 接入，当前专注 Cowork AI 引擎")
-              }
+              onClick={() => setActiveView("ssh")}
               data-testid="nav-mode-ssh"
               className="cds-ghost-btn flex size-7 items-center justify-center rounded-[9px]"
-              style={{ color: "var(--text-muted)" }}
-              title="Linux SSH / SFTP 运维（即将推出）"
-              aria-label="Linux SSH / SFTP 运维（即将推出）"
+              style={
+                activeView === "ssh"
+                  ? {
+                      backgroundColor: "var(--bg-elevated)",
+                      color: "var(--accent)",
+                      boxShadow:
+                        "0 1px 2px rgba(0,0,0,0.14), var(--specular-top)",
+                    }
+                  : { color: "var(--text-muted)" }
+              }
+              title={
+                activeView === "ssh"
+                  ? "Linux SSH / SFTP 运维（当前）"
+                  : "Linux SSH / SFTP 运维"
+              }
+              aria-label="Linux SSH / SFTP 运维"
             >
               <Terminal className="size-3.5" />
             </button>
@@ -145,6 +160,8 @@ export function Sidebar() {
 
       {activeView === "k8s" ? (
         <K8sNavigator />
+      ) : activeView === "ssh" ? (
+        <SshNavigator />
       ) : (
         <>
           {/* Machined primary action + borderless secondary navigation */}
@@ -385,13 +402,6 @@ export function Sidebar() {
               <Moon className="size-4" />
             )}
           </button>
-        </div>
-
-        <div
-          className="px-2.5 pt-0.5 text-[11px]"
-          style={{ color: "var(--text-muted)", opacity: 0.72 }}
-        >
-          SSH（即将推出）
         </div>
       </div>
     </aside>

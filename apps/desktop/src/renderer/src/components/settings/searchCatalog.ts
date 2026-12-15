@@ -11,6 +11,7 @@ import {
   Palette,
   Shield,
   Sparkles,
+  Terminal,
   UserCircle2,
 } from "lucide-react";
 import type { SettingsTab } from "../../store/useAppStore";
@@ -26,7 +27,7 @@ export interface SettingsNavItem {
  * 1:1 Claude Desktop 4-group sidebar structure (adapted to Navis local-first stack):
  * Group 0: 模型与订阅 / 用量 / Agent 调度
  * Group 1: 外观 / 个性化 / 功能能力 / 通知 / 隐私与数据
- * Group 2: Cowork / 自定义
+ * Group 2: Cowork / 自定义 / Kubernetes / SSH 与终端
  * Group 3: 桌面应用 / 开发者
  */
 export const SETTINGS_NAV: SettingsNavItem[] = [
@@ -43,6 +44,7 @@ export const SETTINGS_NAV: SettingsNavItem[] = [
   { id: "cowork", label: "Cowork", icon: FolderCog, group: 2 },
   { id: "customize", label: "自定义", icon: Blocks, group: 2 },
   { id: "k8s", label: "Kubernetes", icon: Hexagon, group: 2 },
+  { id: "ssh", label: "SSH 与终端", icon: Terminal, group: 2 },
 
   { id: "desktop", label: "桌面应用", icon: Monitor, group: 3 },
   { id: "developer", label: "开发者", icon: Code2, group: 3 },
@@ -179,6 +181,36 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchItem[] = [
     tab: "k8s",
     title: "Kubernetes 终端默认设置（Shell / 字号 / 回滚行数）",
     keywords: "k8s kubernetes terminal shell fontSize scrollback 终端 字号",
+  },
+  {
+    id: "ssh-config-sources",
+    tab: "ssh",
+    title: "~/.ssh/config 自动发现与同步状态",
+    keywords: "ssh config autoscan rescan hosts alias 配置 自动发现 重扫",
+  },
+  {
+    id: "ssh-terminal-defaults",
+    tab: "ssh",
+    title: "SSH 终端默认设置（字号 / 回滚行数 / 光标 / 右键）",
+    keywords: "ssh terminal fontSize scrollback cursor right click vim 终端 字号 光标 右键",
+  },
+  {
+    id: "ssh-connection-shell",
+    tab: "ssh",
+    title: "SSH 连接保活、断线重连、Shell Integration 与 ZMODEM",
+    keywords: "ssh keepalive reconnect scrollback osc 633 shell integration zmodem 保活 重连",
+  },
+  {
+    id: "ssh-monitor-sftp",
+    tab: "ssh",
+    title: "无 Agent 监控间隔与 SFTP 默认冲突/并发策略",
+    keywords: "ssh monitor xtmon interval sftp conflict overwrite concurrency 监控 间隔 冲突 并发",
+  },
+  {
+    id: "ssh-vault-security",
+    tab: "ssh",
+    title: "SSH 密钥库加密状态、空闲锁屏与外部凭据提供方",
+    keywords: "ssh vault dpapi keychain lock screen keepassxc 1password 密钥库 锁屏 凭据 安全",
   },
   {
     id: "desktop-startup-tray",

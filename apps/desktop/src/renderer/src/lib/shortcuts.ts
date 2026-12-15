@@ -5,7 +5,13 @@ export type AppShortcutActionId =
   | "openSettings"
   | "focusComposer";
 
-export type KeyboardShortcutScope = "k8s-main-view" | "k8s-table" | "k8s-dock";
+export type KeyboardShortcutScope =
+  | "k8s-main-view"
+  | "k8s-table"
+  | "k8s-dock"
+  | "ssh-main-view"
+  | "ssh-sftp"
+  | "ssh-dock";
 
 export type ScopedShortcutHandler = (e: KeyboardEvent) => boolean | void;
 
@@ -13,6 +19,9 @@ const VALID_SHORTCUT_SCOPES = new Set<KeyboardShortcutScope>([
   "k8s-main-view",
   "k8s-table",
   "k8s-dock",
+  "ssh-main-view",
+  "ssh-sftp",
+  "ssh-dock",
 ]);
 
 const scopedHandlers = new Map<

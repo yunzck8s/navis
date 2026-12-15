@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { CommandPalette } from "./components/CommandPalette";
 import { CoworkWorkspace } from "./components/CoworkWorkspace";
 import { InspectorDrawer } from "./components/InspectorDrawer";
@@ -7,6 +7,8 @@ import { SchedulesView } from "./components/SchedulesView";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SkillsMcpView } from "./components/SkillsMcpView";
+import { SshWorkspace } from "./components/ssh/SshWorkspace";
+import { requestSshSplitRight } from "./components/ssh/sshUiEvents";
 import { TitleBar } from "./components/TitleBar";
 import { ToastViewport } from "./components/ui/ToastViewport";
 import { getNavisApi } from "./lib/navisClient";
@@ -16,8 +18,10 @@ import {
   matchesShortcut,
   resolveShortcut,
 } from "./lib/shortcuts";
+import { sharedTerminalPool } from "./lib/terminalPool";
 import { useAppStore } from "./store/useAppStore";
 import { useK8sStore } from "./store/useK8sStore";
+import { useSshStore } from "./store/useSshStore";
 import { useToastStore } from "./store/useToastStore";
 
 const INTERFACE_FONT_STACK: Record<string, string> = {
@@ -53,6 +57,26 @@ export function App() {
   const setStorageMigrationProgress = useAppStore(
     (s) => s.setStorageMigrationProgress,
   );
+  const openSshTabCount = useSshStore((s) => s.openTabs.length);
+  const [sshMounted, setSshMounted] = useState(
+    () => activeView === "ssh" || openSshTabCount > 0,
+  );
+
+  useEffect(() => {
+    if (activeView === "ssh" || openSshTabCount > 0) {
+      setSshMounted(true);
+    }
+  }, [activeView, openSshTabCount]);
+
+  // Decision #2 Option A: keep SshWorkspace mounted when hidden, but immediately release WebGL
+  useEffect(() => {
+    if (activeView !== "ssh") {
+      const activeSshTabId = useSshStore.getState().activeTabId;
+      if (activeSshTabId) {
+        sharedTerminalPool.deactivate(activeSshTabId);
+      }
+    }
+  }, [activeView]);
 
   useEffect(() => {
     void bootstrap();
@@ -148,14 +172,19 @@ export function App() {
       }
 
       if (
-        useAppStore.getState().activeView === "k8s" &&
+        (useAppStore.getState().activeView === "k8s" ||
+          useAppStore.getState().activeView === "ssh") &&
         (e.ctrlKey || e.metaKey) &&
         !e.shiftKey &&
         !e.altKey &&
         (e.key === "\\" || e.code === "Backslash")
       ) {
         e.preventDefault();
-        useK8sStore.getState().requestSplitRight();
+        if (useAppStore.getState().activeView === "k8s") {
+          useK8sStore.getState().requestSplitRight();
+        } else {
+          requestSshSplitRight();
+        }
         return;
       }
 
@@ -185,6 +214,7 @@ export function App() {
       }
       if (
         useAppStore.getState().activeView !== "k8s" &&
+        useAppStore.getState().activeView !== "ssh" &&
         matchesShortcut(e, resolveShortcut("newSession", shortcuts))
       ) {
         e.preventDefault();
@@ -250,6 +280,18 @@ export function App() {
             </>
           )}
           {activeView === "k8s" && <K8sWorkspace />}
+          {sshMounted && (
+            <div
+              data-testid="ssh-workspace-keepalive"
+              className={
+                activeView === "ssh"
+                  ? "flex min-h-0 min-w-0 flex-1 overflow-hidden"
+                  : "hidden"
+              }
+            >
+              <SshWorkspace visible={activeView === "ssh"} />
+            </div>
+          )}
           {activeView === "skills-mcp" && <SkillsMcpView />}
           {activeView === "schedules" && <SchedulesView />}
         </div>

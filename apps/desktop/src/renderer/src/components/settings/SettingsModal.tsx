@@ -16,6 +16,7 @@ import { ModelsTab } from "./tabs/ModelsTab";
 import { NotificationsTab } from "./tabs/NotificationsTab";
 import { PersonalizationTab } from "./tabs/PersonalizationTab";
 import { PrivacyTab } from "./tabs/PrivacyTab";
+import { SshTab } from "./tabs/SshTab";
 import { UsageTab } from "./tabs/UsageTab";
 
 const GROUPS: Array<0 | 1 | 2 | 3> = [0, 1, 2, 3];
@@ -443,6 +444,9 @@ export function SettingsModal() {
                 )}
                 {settingsTab === "k8s" && (
                   <K8sTab highlightedAnchor={highlightedAnchor} />
+                )}
+                {settingsTab === "ssh" && (
+                  <SshTab highlightedAnchor={highlightedAnchor} />
                 )}
                 {settingsTab === "desktop" && (
                   <DesktopAppTab

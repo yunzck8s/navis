@@ -30,6 +30,7 @@ import {
   SetPermissionModeRequest,
   SetSessionModelRequest,
   SetThinkingConfigRequest,
+  SshActiveContext,
   TimelineEntry,
   TranscriptSearchHit,
   TranscriptSearchRequest,
@@ -45,6 +46,7 @@ import {
 import { getNativeBridge } from "./nativeBridge.js";
 import type { OpsDaemonClient } from "./opsDaemonClient.js";
 import { formatK8sActiveContextPrompt } from "./k8sBridge.js";
+import { formatSshActiveContextPrompt } from "./sshBridge.js";
 import {
   buildVmMountPath,
   isBlockedSystemPath,
@@ -109,6 +111,7 @@ export interface CoworkManagerDeps {
     defaultPath?: string;
   }) => Promise<string | null>;
   getActiveK8sContext?: () => K8sActiveContext | null;
+  getActiveSshContext?: () => SshActiveContext | null;
   broadcastEvent: (event: CoworkEvent) => void;
 }
 
@@ -2286,6 +2289,13 @@ export class CoworkManager {
     );
     if (k8sSummary) {
       lines.push("", k8sSummary);
+    }
+
+    const sshSummary = formatSshActiveContextPrompt(
+      this.deps.getActiveSshContext?.(),
+    );
+    if (sshSummary) {
+      lines.push("", sshSummary);
     }
 
     return lines.join("\n");

@@ -62,6 +62,53 @@ import {
   SetPermissionModeRequestSchema,
   SetSessionModelRequestSchema,
   SetThinkingConfigRequestSchema,
+  SshActiveContextSchema,
+  SshBookmarkIdRequestSchema,
+  SshBookmarkSaveInputSchema,
+  SshCloseLocalShellRequestSchema,
+  SshDiagnosisRequestSchema,
+  SshDuplicateHostRequestSchema,
+  SshExportHostsRequestSchema,
+  SshGenerateKeyPairRequestSchema,
+  SshGroupDeleteRequestSchema,
+  SshGroupReorderRequestSchema,
+  SshGroupSaveInputSchema,
+  SshHostIdRequestSchema,
+  SshHostSaveInputSchema,
+  SshIdentityIdRequestSchema,
+  SshIdentitySaveInputSchema,
+  SshImportHostsRequestSchema,
+  SshIssueStreamLeaseRequestSchema,
+  SshListAuditLogsRequestSchema,
+  SshListBookmarksRequestSchema,
+  SshListCommandHistoryRequestSchema,
+  SshListProcessesRequestSchema,
+  SshListTunnelsRequestSchema,
+  SshOpenLocalShellRequestSchema,
+  SshPingHostsRequestSchema,
+  SshQuickCommandIdRequestSchema,
+  SshQuickCommandSaveInputSchema,
+  SshRemoveKnownHostRequestSchema,
+  SshSftpChmodChownRequestSchema,
+  SshSftpControlTransferRequestSchema,
+  SshSftpDeleteRequestSchema,
+  SshSftpExtractRequestSchema,
+  SshSftpListRequestSchema,
+  SshSftpListTransfersRequestSchema,
+  SshSftpMkdirRequestSchema,
+  SshSftpReadFileRequestSchema,
+  SshSftpRenameRequestSchema,
+  SshSftpSetPrivilegeRequestSchema,
+  SshSftpStartCrossTransferRequestSchema,
+  SshSftpStartDownloadRequestSchema,
+  SshSftpStartUploadRequestSchema,
+  SshSftpStatRequestSchema,
+  SshSftpWriteFileRequestSchema,
+  SshSignalProcessRequestSchema,
+  SshTestConnectionRequestSchema,
+  SshTunnelIdRequestSchema,
+  SshTunnelSaveInputSchema,
+  SshWriteLocalShellRequestSchema,
   StorageRelocateRequestSchema,
   StorageResetRequestSchema,
   TestModelProfileRequestSchema,
@@ -87,10 +134,12 @@ import { detectCliAuthStatus } from "./authEnvBuilder.js";
 import type { CoworkManager } from "./coworkManager.js";
 import type { DesktopIntegrationManager } from "./desktopIntegration.js";
 import type { K8sBridge } from "./k8sBridge.js";
+import type { LocalPtyManager } from "./localPtyManager.js";
 import { getNativeBridge } from "./nativeBridge.js";
 import type { OpsDaemonClient } from "./opsDaemonClient.js";
 import type { SettingsStore } from "./settingsStore.js";
 import type { SkillLoader } from "./skillLoader.js";
+import type { SshBridge } from "./sshBridge.js";
 import type { StorageManager } from "./storageManager.js";
 import type { VmClient } from "./vmClient.js";
 
@@ -99,6 +148,8 @@ export interface IpcHandlerDeps {
   cowork: CoworkManager;
   opsDaemon: OpsDaemonClient;
   k8sBridge: K8sBridge;
+  sshBridge: SshBridge;
+  localPtyManager: LocalPtyManager;
   vmClient: VmClient;
   skillLoader: SkillLoader;
   settingsStore: SettingsStore;
@@ -140,6 +191,8 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     cowork,
     opsDaemon,
     k8sBridge,
+    sshBridge,
+    localPtyManager,
     vmClient,
     skillLoader,
     settingsStore,
@@ -1037,5 +1090,293 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   registerHandler(EIPC_CHANNELS.k8s.sendToCoworkDiagnosis, (_evt, raw) => {
     const req = K8sDiagnosisRequestSchema.parse(raw);
     return k8sBridge.sendToCoworkDiagnosis(req);
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /*  navis.ssh                                                               */
+  /* ------------------------------------------------------------------------ */
+
+  registerHandler(EIPC_CHANNELS.ssh.listHosts, () => opsDaemon.ssh.listHosts());
+
+  registerHandler(EIPC_CHANNELS.ssh.saveHost, (_evt, raw) => {
+    const req = SshHostSaveInputSchema.parse(raw);
+    return opsDaemon.ssh.saveHost(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.deleteHost, (_evt, raw) => {
+    const req = SshHostIdRequestSchema.parse(raw);
+    return opsDaemon.ssh.deleteHost(req.hostId);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.duplicateHost, (_evt, raw) => {
+    const req = SshDuplicateHostRequestSchema.parse(raw);
+    return opsDaemon.ssh.duplicateHost(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.testConnection, (_evt, raw) => {
+    const req = SshTestConnectionRequestSchema.parse(raw);
+    return opsDaemon.ssh.testConnection(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.pingHosts, (_evt, raw) => {
+    const req = SshPingHostsRequestSchema.optional().parse(raw);
+    return opsDaemon.ssh.pingHosts(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listGroups, () =>
+    opsDaemon.ssh.listGroups(),
+  );
+
+  registerHandler(EIPC_CHANNELS.ssh.saveGroup, (_evt, raw) => {
+    const req = SshGroupSaveInputSchema.parse(raw);
+    return opsDaemon.ssh.saveGroup(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.deleteGroup, (_evt, raw) => {
+    const req = SshGroupDeleteRequestSchema.parse(raw);
+    return opsDaemon.ssh.deleteGroup(req.groupId);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.reorderGroups, (_evt, raw) => {
+    const req = SshGroupReorderRequestSchema.parse(raw);
+    return opsDaemon.ssh.reorderGroups(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listIdentities, () =>
+    opsDaemon.ssh.listIdentities(),
+  );
+
+  registerHandler(EIPC_CHANNELS.ssh.saveIdentity, (_evt, raw) => {
+    const req = SshIdentitySaveInputSchema.parse(raw);
+    return opsDaemon.ssh.saveIdentity(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.deleteIdentity, (_evt, raw) => {
+    const req = SshIdentityIdRequestSchema.parse(raw);
+    return opsDaemon.ssh.deleteIdentity(req.identityId);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.generateKeyPair, (_evt, raw) => {
+    const req = SshGenerateKeyPairRequestSchema.parse(raw);
+    return opsDaemon.ssh.generateKeyPair(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listKnownHosts, () =>
+    opsDaemon.ssh.listKnownHosts(),
+  );
+
+  registerHandler(EIPC_CHANNELS.ssh.removeKnownHost, (_evt, raw) => {
+    const req = SshRemoveKnownHostRequestSchema.parse(raw);
+    return opsDaemon.ssh.removeKnownHost(req.hostPort);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listSshConfigSources, () =>
+    opsDaemon.ssh.listSshConfigSources(),
+  );
+
+  registerHandler(EIPC_CHANNELS.ssh.rescanSshConfig, () =>
+    opsDaemon.ssh.rescanSshConfig(),
+  );
+
+  registerHandler(EIPC_CHANNELS.ssh.importHosts, (_evt, raw) => {
+    const req = SshImportHostsRequestSchema.parse(raw);
+    return opsDaemon.ssh.importHosts(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.exportHosts, (_evt, raw) => {
+    const req = SshExportHostsRequestSchema.optional().parse(raw);
+    return opsDaemon.ssh.exportHosts(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.issueStreamLease, (_evt, raw) => {
+    const req = SshIssueStreamLeaseRequestSchema.optional().parse(raw);
+    return opsDaemon.ssh.issueStreamLease(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.disconnectHost, (_evt, raw) => {
+    const req = SshHostIdRequestSchema.parse(raw);
+    return opsDaemon.ssh.disconnectHost(req.hostId);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.reestablishAll, () =>
+    opsDaemon.ssh.reestablishAll(),
+  );
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpList, (_evt, raw) => {
+    const req = SshSftpListRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpList(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpStat, (_evt, raw) => {
+    const req = SshSftpStatRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpStat(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpMkdir, (_evt, raw) => {
+    const req = SshSftpMkdirRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpMkdir(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpRename, (_evt, raw) => {
+    const req = SshSftpRenameRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpRename(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpDelete, (_evt, raw) => {
+    const req = SshSftpDeleteRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpDelete(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpChmodChown, (_evt, raw) => {
+    const req = SshSftpChmodChownRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpChmodChown(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpReadFile, (_evt, raw) => {
+    const req = SshSftpReadFileRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpReadFile(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpWriteFile, (_evt, raw) => {
+    const req = SshSftpWriteFileRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpWriteFile(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpExtract, (_evt, raw) => {
+    const req = SshSftpExtractRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpExtract(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpSetPrivilege, (_evt, raw) => {
+    const req = SshSftpSetPrivilegeRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpSetPrivilege(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpStartUpload, (_evt, raw) => {
+    const req = SshSftpStartUploadRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpStartUpload(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpStartDownload, (_evt, raw) => {
+    const req = SshSftpStartDownloadRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpStartDownload(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpStartCrossTransfer, (_evt, raw) => {
+    const req = SshSftpStartCrossTransferRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpStartCrossTransfer(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpControlTransfer, (_evt, raw) => {
+    const req = SshSftpControlTransferRequestSchema.parse(raw);
+    return opsDaemon.ssh.sftpControlTransfer(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sftpListTransfers, (_evt, raw) => {
+    const req = SshSftpListTransfersRequestSchema.optional().parse(raw);
+    return opsDaemon.ssh.sftpListTransfers(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listProcesses, (_evt, raw) => {
+    const req = SshListProcessesRequestSchema.parse(raw);
+    return opsDaemon.ssh.listProcesses(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.signalProcess, (_evt, raw) => {
+    const req = SshSignalProcessRequestSchema.parse(raw);
+    return opsDaemon.ssh.signalProcess(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listTunnels, (_evt, raw) => {
+    const req = SshListTunnelsRequestSchema.optional().parse(raw);
+    return opsDaemon.ssh.listTunnels(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.saveTunnel, (_evt, raw) => {
+    const req = SshTunnelSaveInputSchema.parse(raw);
+    return opsDaemon.ssh.saveTunnel(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.deleteTunnel, (_evt, raw) => {
+    const req = SshTunnelIdRequestSchema.parse(raw);
+    return opsDaemon.ssh.deleteTunnel(req.tunnelId);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.startTunnel, (_evt, raw) => {
+    const req = SshTunnelIdRequestSchema.parse(raw);
+    return opsDaemon.ssh.startTunnel(req.tunnelId);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.stopTunnel, (_evt, raw) => {
+    const req = SshTunnelIdRequestSchema.parse(raw);
+    return opsDaemon.ssh.stopTunnel(req.tunnelId);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listQuickCommands, () =>
+    opsDaemon.ssh.listQuickCommands(),
+  );
+
+  registerHandler(EIPC_CHANNELS.ssh.saveQuickCommand, (_evt, raw) => {
+    const req = SshQuickCommandSaveInputSchema.parse(raw);
+    return opsDaemon.ssh.saveQuickCommand(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.deleteQuickCommand, (_evt, raw) => {
+    const req = SshQuickCommandIdRequestSchema.parse(raw);
+    return opsDaemon.ssh.deleteQuickCommand(req.commandId);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listBookmarks, (_evt, raw) => {
+    const req = SshListBookmarksRequestSchema.optional().parse(raw);
+    return opsDaemon.ssh.listBookmarks(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.saveBookmark, (_evt, raw) => {
+    const req = SshBookmarkSaveInputSchema.parse(raw);
+    return opsDaemon.ssh.saveBookmark(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.deleteBookmark, (_evt, raw) => {
+    const req = SshBookmarkIdRequestSchema.parse(raw);
+    return opsDaemon.ssh.deleteBookmark(req.bookmarkId);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listCommandHistory, (_evt, raw) => {
+    const req = SshListCommandHistoryRequestSchema.optional().parse(raw);
+    return opsDaemon.ssh.listCommandHistory(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listAuditLogs, (_evt, raw) => {
+    const req = SshListAuditLogsRequestSchema.optional().parse(raw);
+    return opsDaemon.ssh.listAuditLogs(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.syncCoworkContext, (_evt, raw) => {
+    const req = SshActiveContextSchema.parse(raw);
+    return sshBridge.syncCoworkContext(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.sendToCoworkDiagnosis, (_evt, raw) => {
+    const req = SshDiagnosisRequestSchema.parse(raw);
+    return sshBridge.sendToCoworkDiagnosis(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.listLocalShells, () =>
+    localPtyManager.listLocalShells(),
+  );
+
+  registerHandler(EIPC_CHANNELS.ssh.openLocalShell, (_evt, raw) => {
+    const req = SshOpenLocalShellRequestSchema.optional().parse(raw);
+    return localPtyManager.openLocalShell(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.writeLocalShell, (_evt, raw) => {
+    const req = SshWriteLocalShellRequestSchema.parse(raw);
+    return localPtyManager.writeLocalShell(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.ssh.closeLocalShell, (_evt, raw) => {
+    const req = SshCloseLocalShellRequestSchema.parse(raw);
+    return localPtyManager.closeLocalShell(req);
   });
 }

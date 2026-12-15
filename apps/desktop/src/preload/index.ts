@@ -3,9 +3,11 @@ import {
   EIPC_CHANNELS,
   type K8sClusterStateEvent,
   type NavisPreloadApi,
+  type SshHostStateEvent,
+  type SshLocalShellEvent,
   type StorageMigrationProgress,
 } from "@navis/ipc-contract";
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 /**
  * Security boundary: validate top-frame + trusted origin before exposing any
@@ -46,6 +48,15 @@ const navisApi: NavisPreloadApi = {
     openPath: (req) => invokeTyped(EIPC_CHANNELS.window.openPath, req),
     selectFolder: (req) => invokeTyped(EIPC_CHANNELS.window.selectFolder, req),
     selectFiles: (req) => invokeTyped(EIPC_CHANNELS.window.selectFiles, req),
+    getPathForFile: (file) => {
+      try {
+        const resolved = webUtils.getPathForFile(file as File);
+        if (resolved) return resolved;
+      } catch {
+        // fallback for synthetic or non-Electron File instances
+      }
+      return file.path ?? "";
+    },
   },
   cowork: {
     listSessions: () => invokeTyped(EIPC_CHANNELS.cowork.listSessions),
@@ -253,6 +264,115 @@ const navisApi: NavisPreloadApi = {
       return () => {
         ipcRenderer.removeListener(
           EIPC_CHANNELS.k8s.onClusterStateChanged,
+          handler,
+        );
+      };
+    },
+  },
+  ssh: {
+    listHosts: () => invokeTyped(EIPC_CHANNELS.ssh.listHosts),
+    saveHost: (req) => invokeTyped(EIPC_CHANNELS.ssh.saveHost, req),
+    deleteHost: (req) => invokeTyped(EIPC_CHANNELS.ssh.deleteHost, req),
+    duplicateHost: (req) => invokeTyped(EIPC_CHANNELS.ssh.duplicateHost, req),
+    testConnection: (req) => invokeTyped(EIPC_CHANNELS.ssh.testConnection, req),
+    pingHosts: (req) => invokeTyped(EIPC_CHANNELS.ssh.pingHosts, req),
+    listGroups: () => invokeTyped(EIPC_CHANNELS.ssh.listGroups),
+    saveGroup: (req) => invokeTyped(EIPC_CHANNELS.ssh.saveGroup, req),
+    deleteGroup: (req) => invokeTyped(EIPC_CHANNELS.ssh.deleteGroup, req),
+    reorderGroups: (req) => invokeTyped(EIPC_CHANNELS.ssh.reorderGroups, req),
+    listIdentities: () => invokeTyped(EIPC_CHANNELS.ssh.listIdentities),
+    saveIdentity: (req) => invokeTyped(EIPC_CHANNELS.ssh.saveIdentity, req),
+    deleteIdentity: (req) => invokeTyped(EIPC_CHANNELS.ssh.deleteIdentity, req),
+    generateKeyPair: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.generateKeyPair, req),
+    listKnownHosts: () => invokeTyped(EIPC_CHANNELS.ssh.listKnownHosts),
+    removeKnownHost: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.removeKnownHost, req),
+    listSshConfigSources: () =>
+      invokeTyped(EIPC_CHANNELS.ssh.listSshConfigSources),
+    rescanSshConfig: () => invokeTyped(EIPC_CHANNELS.ssh.rescanSshConfig),
+    importHosts: (req) => invokeTyped(EIPC_CHANNELS.ssh.importHosts, req),
+    exportHosts: (req) => invokeTyped(EIPC_CHANNELS.ssh.exportHosts, req),
+    issueStreamLease: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.issueStreamLease, req),
+    disconnectHost: (req) => invokeTyped(EIPC_CHANNELS.ssh.disconnectHost, req),
+    reestablishAll: () => invokeTyped(EIPC_CHANNELS.ssh.reestablishAll),
+    sftpList: (req) => invokeTyped(EIPC_CHANNELS.ssh.sftpList, req),
+    sftpStat: (req) => invokeTyped(EIPC_CHANNELS.ssh.sftpStat, req),
+    sftpMkdir: (req) => invokeTyped(EIPC_CHANNELS.ssh.sftpMkdir, req),
+    sftpRename: (req) => invokeTyped(EIPC_CHANNELS.ssh.sftpRename, req),
+    sftpDelete: (req) => invokeTyped(EIPC_CHANNELS.ssh.sftpDelete, req),
+    sftpChmodChown: (req) => invokeTyped(EIPC_CHANNELS.ssh.sftpChmodChown, req),
+    sftpReadFile: (req) => invokeTyped(EIPC_CHANNELS.ssh.sftpReadFile, req),
+    sftpWriteFile: (req) => invokeTyped(EIPC_CHANNELS.ssh.sftpWriteFile, req),
+    sftpExtract: (req) => invokeTyped(EIPC_CHANNELS.ssh.sftpExtract, req),
+    sftpSetPrivilege: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.sftpSetPrivilege, req),
+    sftpStartUpload: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.sftpStartUpload, req),
+    sftpStartDownload: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.sftpStartDownload, req),
+    sftpStartCrossTransfer: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.sftpStartCrossTransfer, req),
+    sftpControlTransfer: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.sftpControlTransfer, req),
+    sftpListTransfers: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.sftpListTransfers, req),
+    listProcesses: (req) => invokeTyped(EIPC_CHANNELS.ssh.listProcesses, req),
+    signalProcess: (req) => invokeTyped(EIPC_CHANNELS.ssh.signalProcess, req),
+    listTunnels: (req) => invokeTyped(EIPC_CHANNELS.ssh.listTunnels, req),
+    saveTunnel: (req) => invokeTyped(EIPC_CHANNELS.ssh.saveTunnel, req),
+    deleteTunnel: (req) => invokeTyped(EIPC_CHANNELS.ssh.deleteTunnel, req),
+    startTunnel: (req) => invokeTyped(EIPC_CHANNELS.ssh.startTunnel, req),
+    stopTunnel: (req) => invokeTyped(EIPC_CHANNELS.ssh.stopTunnel, req),
+    listQuickCommands: () => invokeTyped(EIPC_CHANNELS.ssh.listQuickCommands),
+    saveQuickCommand: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.saveQuickCommand, req),
+    deleteQuickCommand: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.deleteQuickCommand, req),
+    listBookmarks: (req) => invokeTyped(EIPC_CHANNELS.ssh.listBookmarks, req),
+    saveBookmark: (req) => invokeTyped(EIPC_CHANNELS.ssh.saveBookmark, req),
+    deleteBookmark: (req) => invokeTyped(EIPC_CHANNELS.ssh.deleteBookmark, req),
+    listCommandHistory: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.listCommandHistory, req),
+    listAuditLogs: (req) => invokeTyped(EIPC_CHANNELS.ssh.listAuditLogs, req),
+    syncCoworkContext: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.syncCoworkContext, req),
+    sendToCoworkDiagnosis: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.sendToCoworkDiagnosis, req),
+    onHostStateChanged: (listener: (event: SshHostStateEvent) => void) => {
+      const handler = (
+        _evt: Electron.IpcRendererEvent,
+        payload: SshHostStateEvent,
+      ) => {
+        listener(payload);
+      };
+      ipcRenderer.on(EIPC_CHANNELS.ssh.onHostStateChanged, handler);
+      return () => {
+        ipcRenderer.removeListener(
+          EIPC_CHANNELS.ssh.onHostStateChanged,
+          handler,
+        );
+      };
+    },
+    listLocalShells: () => invokeTyped(EIPC_CHANNELS.ssh.listLocalShells),
+    openLocalShell: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.openLocalShell, req),
+    writeLocalShell: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.writeLocalShell, req),
+    closeLocalShell: (req) =>
+      invokeTyped(EIPC_CHANNELS.ssh.closeLocalShell, req),
+    onLocalShellEvent: (listener: (event: SshLocalShellEvent) => void) => {
+      const handler = (
+        _evt: Electron.IpcRendererEvent,
+        payload: SshLocalShellEvent,
+      ) => {
+        listener(payload);
+      };
+      ipcRenderer.on(EIPC_CHANNELS.ssh.onLocalShellEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(
+          EIPC_CHANNELS.ssh.onLocalShellEvent,
           handler,
         );
       };

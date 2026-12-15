@@ -22,13 +22,19 @@ import { getNavisApi } from "../lib/navisClient";
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { useK8sStore } from "../store/useK8sStore";
+import { useSshStore } from "../store/useSshStore";
 import { ApprovalCard } from "./ApprovalCard";
 import { K8sAuditPanel } from "./k8s/K8sAuditPanel";
+import {
+  SshTitleBarLeft,
+  SshTitleBarRight,
+} from "./ssh/SshTitleBarControls";
 import { Popover, Tooltip } from "./ui";
 
 const VIEW_TITLES: Record<string, string> = {
   cowork: "",
   k8s: "",
+  ssh: "",
   "skills-mcp": "技能与工具",
   schedules: "定时任务",
 };
@@ -71,6 +77,12 @@ export function TitleBar() {
   const setAuditDrawerOpen = useK8sStore((s) => s.setAuditDrawerOpen);
   const returnToK8sFromSession = useK8sStore(
     (s) => s.returnToK8sFromSession,
+  );
+  const sshReturnRefBySessionId = useSshStore(
+    (s) => s.sshReturnRefBySessionId,
+  );
+  const returnToSshFromSession = useSshStore(
+    (s) => s.returnToSshFromSession,
   );
 
   const [nsPopoverOpen, setNsPopoverOpen] = useState(false);
@@ -179,6 +191,10 @@ export function TitleBar() {
   const coworkReturnRef =
     activeView === "cowork" && coworkSessionId
       ? (k8sReturnRefBySessionId[coworkSessionId] ?? null)
+      : null;
+  const coworkSshReturnRef =
+    activeView === "cowork" && coworkSessionId
+      ? (sshReturnRefBySessionId[coworkSessionId] ?? null)
       : null;
   const isApprovalsOpen =
     activeView === "k8s" &&
@@ -479,6 +495,8 @@ export function TitleBar() {
               </Tooltip>
             </div>
           )
+        ) : activeView === "ssh" ? (
+          <SshTitleBarLeft />
         ) : (
           <>
             {coworkReturnRef && coworkSessionId && (
@@ -499,6 +517,25 @@ export function TitleBar() {
                   ← 返回 K8s ·{" "}
                   {coworkReturnRef.clusterName || coworkReturnRef.clusterId} /{" "}
                   {coworkReturnRef.kind}/{coworkReturnRef.name}
+                </span>
+              </button>
+            )}
+            {coworkSshReturnRef && coworkSessionId && (
+              <button
+                type="button"
+                onClick={() => void returnToSshFromSession(coworkSessionId)}
+                data-testid="cowork-return-ssh-btn"
+                className="app-no-drag cds-icon-press flex h-7 max-w-[320px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-opacity hover:opacity-90"
+                style={{
+                  backgroundColor: "var(--claude-soft)",
+                  borderColor:
+                    "color-mix(in srgb, var(--claude) 28%, transparent)",
+                  color: "var(--claude)",
+                }}
+                title={`返回 SSH · ${coworkSshReturnRef.hostAlias}`}
+              >
+                <span className="truncate">
+                  ← 返回 SSH · {coworkSshReturnRef.hostAlias}
                 </span>
               </button>
             )}
@@ -653,6 +690,8 @@ export function TitleBar() {
             )}
           </>
         )}
+
+        {activeView === "ssh" && <SshTitleBarRight />}
 
         {activeView === "cowork" && (
           <button

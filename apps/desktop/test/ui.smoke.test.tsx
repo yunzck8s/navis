@@ -511,6 +511,137 @@ function createMockNavisApi(opts?: {
       })),
       onClusterStateChanged: vi.fn(() => () => undefined),
     },
+    ssh: {
+      listHosts: vi.fn(async () => []),
+      saveHost: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      deleteHost: vi.fn(async () => ({ ok: true })),
+      duplicateHost: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      testConnection: vi.fn(async () => ({ ok: false })),
+      pingHosts: vi.fn(async () => ({ results: [] })),
+      listGroups: vi.fn(async () => []),
+      saveGroup: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      deleteGroup: vi.fn(async () => ({ ok: true })),
+      reorderGroups: vi.fn(async () => []),
+      listIdentities: vi.fn(async () => []),
+      saveIdentity: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      deleteIdentity: vi.fn(async () => ({ ok: true })),
+      generateKeyPair: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      listKnownHosts: vi.fn(async () => []),
+      removeKnownHost: vi.fn(async () => ({ ok: true })),
+      listSshConfigSources: vi.fn(async () => []),
+      rescanSshConfig: vi.fn(async () => []),
+      importHosts: vi.fn(async () => ({ imported: [], skipped: 0, warnings: [] })),
+      exportHosts: vi.fn(async () => ({
+        format: "ssh_config" as const,
+        content: "",
+        hostCount: 0,
+        redactedSecrets: true,
+      })),
+      issueStreamLease: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      disconnectHost: vi.fn(async () => ({ ok: true })),
+      reestablishAll: vi.fn(async () => ({
+        ok: true,
+        reconnectedHostIds: [],
+        failed: {},
+      })),
+      sftpList: vi.fn(async (req) => ({
+        path: req.path ?? ".",
+        realPath: req.path ?? ".",
+        entries: [],
+        elevated: false,
+      })),
+      sftpStat: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      sftpMkdir: vi.fn(async (req) => ({ ok: true, path: req.path })),
+      sftpRename: vi.fn(async () => ({ ok: true })),
+      sftpDelete: vi.fn(async () => ({ ok: true, deletedCount: 0 })),
+      sftpChmodChown: vi.fn(async () => ({ ok: true })),
+      sftpReadFile: vi.fn(async (req) => ({
+        path: req.path,
+        content: "",
+        encoding: req.encoding ?? ("utf-8" as const),
+        lineEnding: "lf" as const,
+        sizeBytes: 0,
+        isBinary: false,
+      })),
+      sftpWriteFile: vi.fn(async (req) => ({
+        ok: true,
+        path: req.path,
+        sizeBytes: 0,
+      })),
+      sftpExtract: vi.fn(async (req) => ({
+        ok: true,
+        targetDir: req.targetDir ?? "",
+      })),
+      sftpSetPrivilege: vi.fn(async (req) => ({
+        hostId: req.hostId,
+        elevated: false,
+        generation: 0,
+      })),
+      sftpStartUpload: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      sftpStartDownload: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      sftpStartCrossTransfer: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      sftpControlTransfer: vi.fn(async () => ({ ok: true })),
+      sftpListTransfers: vi.fn(async () => []),
+      listProcesses: vi.fn(async () => []),
+      signalProcess: vi.fn(async () => ({ ok: true })),
+      listTunnels: vi.fn(async () => []),
+      saveTunnel: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      deleteTunnel: vi.fn(async () => ({ ok: true })),
+      startTunnel: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      stopTunnel: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      listQuickCommands: vi.fn(async () => []),
+      saveQuickCommand: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      deleteQuickCommand: vi.fn(async () => ({ ok: true })),
+      listBookmarks: vi.fn(async () => []),
+      saveBookmark: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      deleteBookmark: vi.fn(async () => ({ ok: true })),
+      listCommandHistory: vi.fn(async () => []),
+      listAuditLogs: vi.fn(async () => []),
+      syncCoworkContext: vi.fn(async () => ({ ok: true })),
+      sendToCoworkDiagnosis: vi.fn(async () => ({
+        ok: false,
+        sessionId: "",
+        error: "not implemented",
+      })),
+      onHostStateChanged: vi.fn(() => () => undefined),
+      listLocalShells: vi.fn(async () => []),
+      openLocalShell: vi.fn(async () => {
+        throw new Error("not implemented");
+      }),
+      writeLocalShell: vi.fn(async () => ({ ok: true })),
+      closeLocalShell: vi.fn(async () => ({ ok: true })),
+      onLocalShellEvent: vi.fn(() => () => undefined),
+    },
   };
 
   return {
@@ -643,7 +774,8 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
         "今天一起处理什么？",
       );
     });
-    expect(screen.getByText("SSH（即将推出）")).toBeInTheDocument();
+    expect(screen.queryByText("SSH（即将推出）")).not.toBeInTheDocument();
+    expect(screen.getByTestId("nav-mode-ssh")).toBeInTheDocument();
     expect(screen.queryByText(/VM Sandbox/i)).not.toBeInTheDocument();
     expect(screen.queryByTestId("nav-vm")).not.toBeInTheDocument();
 
@@ -923,7 +1055,9 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(screen.getByTestId("k8s-titlebar-catalog-btn")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("nav-mode-cowork"));
     fireEvent.click(screen.getByTestId("nav-mode-ssh"));
-    expect(await screen.findByRole("status")).toHaveTextContent("Linux SSH / SFTP");
+    expect(await screen.findByTestId("ssh-navigator")).toBeInTheDocument();
+    expect(screen.getByTestId("ssh-connection-center")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("nav-mode-cowork"));
 
     // 2. Borderless editorial suggestions list + shuffle
     const sugBox = screen.getByTestId("cowork-suggestions");

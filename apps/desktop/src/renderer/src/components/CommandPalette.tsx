@@ -1,5 +1,6 @@
-import type { K8sCrdDescriptor } from "@navis/ipc-contract";
+import type { K8sCrdDescriptor, SshQuickCommand } from "@navis/ipc-contract";
 import {
+  ArrowRightLeft,
   Blocks,
   Cable,
   CalendarClock,
@@ -13,20 +14,36 @@ import {
   Moon,
   PanelBottom,
   Plus,
+  RefreshCw,
   Search,
   Server,
   Settings,
+  ShieldCheck,
   Sliders,
   Sun,
   Table2,
   Terminal,
   X,
+  Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { getNavisApi } from "../lib/navisClient";
+import {
+  getEnvTag,
+  opsTintBg,
+  opsTintBorder,
+  resolveOpsAccent,
+} from "../lib/opsTheme";
 import { formatShortTime } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { type K8sResourceRef, useK8sStore } from "../store/useK8sStore";
+import { parseQuickConnectExpr, useSshStore } from "../store/useSshStore";
 import { ClusterStatusLed } from "./k8s/ResourceStatusBadge";
+import {
+  openCreateHostModal,
+  openCredentialsDialog,
+  sendInputToActiveTerminal,
+} from "./ssh/sshUiEvents";
 
 interface QuickActionItem {
   id: string;
@@ -35,6 +52,7 @@ interface QuickActionItem {
   keywords: string;
   icon: typeof Plus;
   isK8s?: boolean;
+  isSsh?: boolean;
   run: () => void;
 }
 
@@ -112,8 +130,22 @@ export function CommandPalette() {
   const openClusterSettings = useK8sStore((s) => s.openClusterSettings);
   const toggleDockCollapsed = useK8sStore((s) => s.toggleDockCollapsed);
 
+  const sshHosts = useSshStore((s) => s.hosts);
+  const sshGroups = useSshStore((s) => s.groups);
+  const sshOpenTabs = useSshStore((s) => s.openTabs);
+  const sshTunnels = useSshStore((s) => s.tunnels);
+  const openHostTerminal = useSshStore((s) => s.openHostTerminal);
+  const setActiveSshTab = useSshStore((s) => s.setActiveTab);
+  const setSshWorkspaceMode = useSshStore((s) => s.setWorkspaceMode);
+  const setSshRightRailTab = useSshStore((s) => s.setRightRailTab);
+  const quickConnectSsh = useSshStore((s) => s.quickConnect);
+  const rescanSshConfig = useSshStore((s) => s.rescanSshConfig);
+
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [sshQuickCommands, setSshQuickCommands] = useState<SshQuickCommand[]>(
+    [],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -329,6 +361,74 @@ export function CommandPalette() {
           openClusterSettings(activeClusterId);
         },
       },
+      {
+        id: "nav-ssh",
+        label: "前往 SSH 运维工作台",
+        keywords: "ssh linux terminal server sftp 终端 服务器 工作台",
+        icon: Terminal,
+        isSsh: true,
+        run: () => {
+          setActiveView("ssh");
+          closeCommandPalette();
+        },
+      },
+      {
+        id: "ssh-connection-center",
+        label: "SSH: 打开连接中心",
+        keywords: "ssh connection center hosts home 打开连接中心 主机列表",
+        icon: Server,
+        isSsh: true,
+        run: () => {
+          setActiveView("ssh");
+          setSshWorkspaceMode("home");
+          closeCommandPalette();
+        },
+      },
+      {
+        id: "ssh-new-host",
+        label: "SSH: 新建 SSH 主机",
+        keywords: "ssh new host add server create 新建 主机 添加 服务器",
+        icon: Plus,
+        isSsh: true,
+        run: () => {
+          setActiveView("ssh");
+          setSshWorkspaceMode("home");
+          closeCommandPalette();
+          openCreateHostModal();
+        },
+      },
+      {
+        id: "ssh-rescan-config",
+        label: "SSH: 刷新 ~/.ssh/config",
+        keywords: "ssh config rescan refresh import 刷新 重扫 配置文件",
+        icon: RefreshCw,
+        isSsh: true,
+        run: () => {
+          setActiveView("ssh");
+          closeCommandPalette();
+          void rescanSshConfig();
+        },
+      },
+      {
+        id: "ssh-credentials",
+        label: "SSH: 凭据与密钥库",
+        keywords: "ssh credentials vault keys identity 凭据 密钥 密钥库",
+        icon: ShieldCheck,
+        isSsh: true,
+        run: () => {
+          setActiveView("ssh");
+          closeCommandPalette();
+          openCredentialsDialog();
+        },
+      },
+      {
+        id: "ssh-settings",
+        label: "SSH: SSH 与终端设置",
+        keywords: "ssh settings terminal sftp monitor vault 设置 终端",
+        icon: Settings,
+        isSsh: true,
+        run: () => openSettings("ssh"),
+      },
     ],
     [
       activeClusterId,
@@ -344,7 +444,9 @@ export function CommandPalette() {
       openResourceTab,
       openSettings,
       recentResources,
+      rescanSshConfig,
       setActiveView,
+      setSshWorkspaceMode,
       theme,
       toggleDockCollapsed,
       toggleTheme,
@@ -352,23 +454,67 @@ export function CommandPalette() {
   );
 
   const rawTrimmed = searchQuery.trim();
-  const mode: "all" | "actions" | "k8s" = rawTrimmed.startsWith(">")
+  const mode: "all" | "actions" | "k8s" | "ssh" = rawTrimmed.startsWith(">")
     ? "actions"
     : rawTrimmed.toLowerCase().startsWith("@k8s")
       ? "k8s"
-      : "all";
-  const query =
+      : rawTrimmed.toLowerCase().startsWith("@ssh")
+        ? "ssh"
+        : "all";
+  const queryRaw =
     mode === "actions"
-      ? rawTrimmed.slice(1).trim().toLowerCase()
-      : mode === "k8s"
-        ? rawTrimmed.slice(4).trim().toLowerCase()
-        : rawTrimmed.toLowerCase();
+      ? rawTrimmed.slice(1).trim()
+      : mode === "k8s" || mode === "ssh"
+        ? rawTrimmed.slice(4).trim()
+        : rawTrimmed;
+  const query = queryRaw.toLowerCase();
+
+  useEffect(() => {
+    if (!open) return;
+    if (mode !== "ssh" && activeView !== "ssh") return;
+    const sshApi = getNavisApi().ssh;
+    if (!sshApi?.listQuickCommands) return;
+    let cancelled = false;
+    void sshApi
+      .listQuickCommands()
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) {
+          setSshQuickCommands(list);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeView, mode, open]);
+
+  const sshQuickConnectCandidate = useMemo(() => {
+    if (mode === "actions" || mode === "k8s") return null;
+    const candidateExpr = mode === "ssh" ? queryRaw : rawTrimmed;
+    return parseQuickConnectExpr(candidateExpr);
+  }, [mode, queryRaw, rawTrimmed]);
+
+  const sshGroupNameById = useMemo(
+    () => new Map(sshGroups.map((g) => [g.id, g.name])),
+    [sshGroups],
+  );
+
+  const sshHostById = useMemo(
+    () => new Map(sshHosts.map((h) => [h.id, h])),
+    [sshHosts],
+  );
 
   const filteredActions = useMemo(() => {
     const pool =
-      mode === "k8s" ? quickActions.filter((a) => a.isK8s) : quickActions;
+      mode === "k8s"
+        ? quickActions.filter((a) => a.isK8s)
+        : mode === "ssh"
+          ? quickActions.filter((a) => a.isSsh)
+          : quickActions;
     if (!query) {
-      return mode === "actions" || mode === "k8s" ? pool : pool.slice(0, 6);
+      return mode === "actions" || mode === "k8s" || mode === "ssh"
+        ? pool
+        : pool.slice(0, 6);
     }
     return pool.filter(
       (a) =>
@@ -388,8 +534,111 @@ export function CommandPalette() {
     return searchHits;
   }, [mode, query, searchHits]);
 
+  const filteredSshTabs = useMemo(() => {
+    if (mode === "actions" || mode === "k8s" || sshOpenTabs.length === 0) {
+      return [];
+    }
+    if (!query) {
+      return mode === "ssh"
+        ? sshOpenTabs.slice(0, 6)
+        : activeView === "ssh"
+          ? sshOpenTabs.slice(0, 4)
+          : [];
+    }
+    return sshOpenTabs
+      .filter((tab) => {
+        const host = sshHostById.get(tab.hostId);
+        return (
+          tab.title.toLowerCase().includes(query) ||
+          (tab.cwd ?? "").toLowerCase().includes(query) ||
+          (host?.host ?? "").toLowerCase().includes(query) ||
+          (host?.username ?? "").toLowerCase().includes(query)
+        );
+      })
+      .slice(0, 6);
+  }, [activeView, mode, query, sshHostById, sshOpenTabs]);
+
+  const filteredSshHosts = useMemo(() => {
+    if (mode === "actions" || mode === "k8s" || sshHosts.length === 0) {
+      return [];
+    }
+    if (!query) {
+      return mode === "ssh"
+        ? sshHosts.slice(0, 10)
+        : activeView === "ssh"
+          ? sshHosts.slice(0, 5)
+          : sshHosts.slice(0, 3);
+    }
+    return sshHosts
+      .filter((h) => {
+        const groupName = h.groupId ? (sshGroupNameById.get(h.groupId) ?? "") : "";
+        return (
+          h.title.toLowerCase().includes(query) ||
+          h.host.toLowerCase().includes(query) ||
+          h.username.toLowerCase().includes(query) ||
+          (h.note ?? "").toLowerCase().includes(query) ||
+          (h.envTag ?? "").toLowerCase().includes(query) ||
+          groupName.toLowerCase().includes(query)
+        );
+      })
+      .slice(0, 10);
+  }, [activeView, mode, query, sshGroupNameById, sshHosts]);
+
+  const filteredSshTunnels = useMemo(() => {
+    if (mode === "actions" || mode === "k8s" || sshTunnels.length === 0) {
+      return [];
+    }
+    if (!query) {
+      return mode === "ssh"
+        ? sshTunnels.slice(0, 6)
+        : activeView === "ssh"
+          ? sshTunnels.slice(0, 3)
+          : [];
+    }
+    return sshTunnels
+      .filter((t) => {
+        const host = sshHostById.get(t.hostId);
+        return (
+          t.name.toLowerCase().includes(query) ||
+          t.direction.toLowerCase().includes(query) ||
+          t.localAddr.toLowerCase().includes(query) ||
+          String(t.localPort).includes(query) ||
+          t.remoteAddr.toLowerCase().includes(query) ||
+          String(t.remotePort).includes(query) ||
+          (host?.title ?? "").toLowerCase().includes(query)
+        );
+      })
+      .slice(0, 6);
+  }, [activeView, mode, query, sshHostById, sshTunnels]);
+
+  const filteredSshQuickCommands = useMemo(() => {
+    if (
+      mode === "actions" ||
+      mode === "k8s" ||
+      sshQuickCommands.length === 0
+    ) {
+      return [];
+    }
+    if (!query) {
+      return mode === "ssh"
+        ? sshQuickCommands.slice(0, 6)
+        : activeView === "ssh"
+          ? sshQuickCommands.slice(0, 3)
+          : [];
+    }
+    return sshQuickCommands
+      .filter(
+        (cmd) =>
+          cmd.name.toLowerCase().includes(query) ||
+          cmd.content.toLowerCase().includes(query) ||
+          cmd.note.toLowerCase().includes(query) ||
+          cmd.execMode.toLowerCase().includes(query),
+      )
+      .slice(0, 6);
+  }, [activeView, mode, query, sshQuickCommands]);
+
   const filteredClusters = useMemo(() => {
-    if (mode === "actions" || clusters.length === 0) return [];
+    if (mode === "actions" || mode === "ssh" || clusters.length === 0) return [];
     if (!query) return mode === "k8s" ? clusters.slice(0, 6) : clusters.slice(0, 3);
     return clusters.filter(
       (c) =>
@@ -402,7 +651,9 @@ export function CommandPalette() {
   }, [clusters, mode, query]);
 
   const filteredRecentResources = useMemo(() => {
-    if (mode === "actions" || recentResources.length === 0) return [];
+    if (mode === "actions" || mode === "ssh" || recentResources.length === 0) {
+      return [];
+    }
     if (!query) {
       return mode === "k8s"
         ? recentResources.slice(0, 8)
@@ -446,7 +697,7 @@ export function CommandPalette() {
   }, [activeClusterId, capabilitiesByCluster]);
 
   const filteredK8sResources = useMemo(() => {
-    if (mode === "actions") return [];
+    if (mode === "actions" || mode === "ssh") return [];
     if (!query) {
       if (mode === "k8s") return allK8sResources.slice(0, 8);
       return activeView === "k8s" ? allK8sResources.slice(0, 4) : [];
@@ -490,6 +741,16 @@ export function CommandPalette() {
 
   const selectableItems = useMemo(() => {
     const items: Array<{ key: string; run: () => void }> = [];
+    if (sshQuickConnectCandidate) {
+      items.push({
+        key: "ssh-quick-connect",
+        run: () => {
+          setActiveView("ssh");
+          closeCommandPalette();
+          void quickConnectSsh(sshQuickConnectCandidate.raw);
+        },
+      });
+    }
     for (const s of filteredSessions) {
       items.push({
         key: `sess-${s.id}`,
@@ -501,6 +762,51 @@ export function CommandPalette() {
       items.push({
         key: `hit-${hit.sessionId}-${i}`,
         run: () => void selectSession(hit.sessionId),
+      });
+    }
+    for (const tab of filteredSshTabs) {
+      items.push({
+        key: `ssh-tab-${tab.tabId}`,
+        run: () => {
+          setActiveView("ssh");
+          setSshWorkspaceMode("workspace");
+          setActiveSshTab(tab.tabId);
+          closeCommandPalette();
+        },
+      });
+    }
+    for (const host of filteredSshHosts) {
+      items.push({
+        key: `ssh-host-${host.id}`,
+        run: () => {
+          setActiveView("ssh");
+          openHostTerminal(host.id);
+          closeCommandPalette();
+        },
+      });
+    }
+    for (const tunnel of filteredSshTunnels) {
+      items.push({
+        key: `ssh-tunnel-${tunnel.id}`,
+        run: () => {
+          setActiveView("ssh");
+          openHostTerminal(tunnel.hostId);
+          setSshRightRailTab("tunnels");
+          closeCommandPalette();
+        },
+      });
+    }
+    for (const cmd of filteredSshQuickCommands) {
+      items.push({
+        key: `ssh-cmd-${cmd.id}`,
+        run: () => {
+          setActiveView("ssh");
+          setSshWorkspaceMode("workspace");
+          closeCommandPalette();
+          sendInputToActiveTerminal({
+            data: cmd.execMode === "exec" ? `${cmd.content}\r` : cmd.content,
+          });
+        },
       });
     }
     for (const c of filteredClusters) {
@@ -539,16 +845,31 @@ export function CommandPalette() {
     filteredRecentResources,
     filteredSearchHits,
     filteredSessions,
+    filteredSshHosts,
+    filteredSshQuickCommands,
+    filteredSshTabs,
+    filteredSshTunnels,
     openCatalogTab,
+    openHostTerminal,
     openMainTab,
     openResourceDetail,
     openResourceTab,
+    quickConnectSsh,
     selectCluster,
     selectSession,
+    setActiveSshTab,
     setActiveView,
+    setSshRightRailTab,
+    setSshWorkspaceMode,
+    sshQuickConnectCandidate,
   ]);
 
   if (!open) return null;
+
+  const safeSelectedIndex =
+    selectableItems.length === 0
+      ? 0
+      : Math.min(selectedIndex, selectableItems.length - 1);
 
   let runningIdx = 0;
 
@@ -582,9 +903,9 @@ export function CommandPalette() {
                 ? 0
                 : (prev - 1 + selectableItems.length) % selectableItems.length,
             );
-          } else if (e.key === "Enter" && selectableItems[selectedIndex]) {
+          } else if (e.key === "Enter" && selectableItems[safeSelectedIndex]) {
             e.preventDefault();
-            selectableItems[selectedIndex].run();
+            selectableItems[safeSelectedIndex].run();
           }
         }}
       >
@@ -606,7 +927,7 @@ export function CommandPalette() {
                 color: "var(--accent)",
               }}
             >
-              {mode === "actions" ? "操作" : "@k8s"}
+              {mode === "actions" ? "操作" : mode === "k8s" ? "@k8s" : "@ssh"}
             </span>
           )}
           <input
@@ -617,13 +938,19 @@ export function CommandPalette() {
               setSelectedIndex(0);
               const val = e.target.value;
               const t = val.trimStart();
-              if (t.startsWith(">") || t.toLowerCase().startsWith("@k8s")) {
+              const lower = t.toLowerCase();
+              if (
+                t.startsWith(">") ||
+                lower.startsWith("@k8s") ||
+                lower.startsWith("@ssh") ||
+                parseQuickConnectExpr(t) !== null
+              ) {
                 useAppStore.setState({ searchQuery: val, searchHits: [] });
               } else {
                 void searchTranscripts(val);
               }
             }}
-            placeholder="搜索任务、K8s 集群/资源（输入 > 操作，@k8s 聚焦 K8s）…"
+            placeholder="搜索任务、K8s / SSH（输入 > 操作，@k8s 聚焦 K8s，@ssh 聚焦 SSH）…"
             aria-label="全局搜索"
             className="flex-1 bg-transparent text-[14px] outline-none select-text"
             style={{ color: "var(--text-primary)" }}
@@ -652,6 +979,56 @@ export function CommandPalette() {
 
         {/* Results */}
         <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          {sshQuickConnectCandidate && (
+            <div className="mb-2">
+              <div
+                className="px-2.5 py-1.5 text-[11px] font-medium"
+                style={{ color: "var(--text-muted)" }}
+              >
+                SSH 快速连接
+              </div>
+              {(() => {
+                const idx = runningIdx++;
+                const selected = idx === safeSelectedIndex;
+                const endpoint = `${sshQuickConnectCandidate.username ? `${sshQuickConnectCandidate.username}@` : ""}${sshQuickConnectCandidate.host}:${sshQuickConnectCandidate.port}`;
+                return (
+                  <button
+                    key="ssh-quick-connect"
+                    type="button"
+                    data-testid="command-palette-ssh-quick-connect"
+                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onClick={() => {
+                      setActiveView("ssh");
+                      closeCommandPalette();
+                      void quickConnectSsh(sshQuickConnectCandidate.raw);
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors"
+                    style={{
+                      backgroundColor: selected ? "var(--bg-hover)" : undefined,
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <Zap
+                        className="size-3.5 shrink-0"
+                        style={{ color: "var(--accent)" }}
+                      />
+                      <span className="truncate font-medium">
+                        快速连接 SSH：{endpoint}
+                      </span>
+                    </span>
+                    <span
+                      className="shrink-0 font-mono text-[11px]"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      Enter 直连
+                    </span>
+                  </button>
+                );
+              })()}
+            </div>
+          )}
+
           {filteredSessions.length > 0 && (
             <div className="mb-2">
               <div
@@ -662,7 +1039,7 @@ export function CommandPalette() {
               </div>
               {filteredSessions.map((sess) => {
                 const idx = runningIdx++;
-                const selected = idx === selectedIndex;
+                const selected = idx === safeSelectedIndex;
                 return (
                   <button
                     key={sess.id}
@@ -708,7 +1085,7 @@ export function CommandPalette() {
               </div>
               {filteredSearchHits.map((hit, i) => {
                 const idx = runningIdx++;
-                const selected = idx === selectedIndex;
+                const selected = idx === safeSelectedIndex;
                 return (
                   <button
                     key={`${hit.sessionId}-${i}`}
@@ -740,6 +1117,261 @@ export function CommandPalette() {
             </div>
           )}
 
+          {filteredSshTabs.length > 0 && (
+            <div className="mb-2">
+              <div
+                className="px-2.5 py-1.5 text-[11px] font-medium"
+                style={{ color: "var(--text-muted)" }}
+              >
+                活跃 SSH 会话标签
+              </div>
+              {filteredSshTabs.map((tab) => {
+                const idx = runningIdx++;
+                const selected = idx === safeSelectedIndex;
+                return (
+                  <button
+                    key={tab.tabId}
+                    type="button"
+                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onClick={() => {
+                      setActiveView("ssh");
+                      setSshWorkspaceMode("workspace");
+                      setActiveSshTab(tab.tabId);
+                      closeCommandPalette();
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors"
+                    style={{
+                      backgroundColor: selected ? "var(--bg-hover)" : undefined,
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <Terminal
+                        className="size-3.5 shrink-0"
+                        style={{ color: "var(--accent)" }}
+                      />
+                      <span className="truncate font-medium">{tab.title}</span>
+                      {tab.cwd && (
+                        <span
+                          className="truncate font-mono text-[11px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {tab.cwd}
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      className="shrink-0 text-[11px]"
+                      style={{
+                        color:
+                          tab.status === "connected"
+                            ? "var(--success)"
+                            : tab.status === "error"
+                              ? "var(--danger)"
+                              : "var(--text-muted)",
+                      }}
+                    >
+                      {tab.status}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {filteredSshHosts.length > 0 && (
+            <div className="mb-2">
+              <div
+                className="px-2.5 py-1.5 text-[11px] font-medium"
+                style={{ color: "var(--text-muted)" }}
+              >
+                SSH 主机
+              </div>
+              {filteredSshHosts.map((host) => {
+                const idx = runningIdx++;
+                const selected = idx === safeSelectedIndex;
+                const accent = resolveOpsAccent(host);
+                const envTag = getEnvTag(host);
+                const groupName = host.groupId
+                  ? sshGroupNameById.get(host.groupId)
+                  : undefined;
+                return (
+                  <button
+                    key={host.id}
+                    type="button"
+                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onClick={() => {
+                      setActiveView("ssh");
+                      openHostTerminal(host.id);
+                      closeCommandPalette();
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors"
+                    style={{
+                      backgroundColor: selected ? "var(--bg-hover)" : undefined,
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="size-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: accent }}
+                      />
+                      <span className="truncate font-medium">{host.title}</span>
+                      {envTag && (
+                        <span
+                          className="shrink-0 rounded border px-1 py-0.5 text-[10px] font-semibold leading-none"
+                          style={
+                            envTag.tone === "danger"
+                              ? {
+                                  color: "var(--danger)",
+                                  backgroundColor:
+                                    "color-mix(in srgb, var(--danger) 12%, transparent)",
+                                  borderColor:
+                                    "color-mix(in srgb, var(--danger) 32%, transparent)",
+                                }
+                              : envTag.tone === "warning"
+                                ? {
+                                    color: "var(--warning)",
+                                    backgroundColor:
+                                      "color-mix(in srgb, var(--warning) 12%, transparent)",
+                                    borderColor:
+                                      "color-mix(in srgb, var(--warning) 32%, transparent)",
+                                  }
+                                : {
+                                    color: "var(--text-secondary)",
+                                    backgroundColor: opsTintBg(accent, 10),
+                                    borderColor: opsTintBorder(accent, 28),
+                                  }
+                          }
+                        >
+                          {envTag.label}
+                        </span>
+                      )}
+                      {groupName && (
+                        <span
+                          className="truncate text-[11px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {groupName}
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      className="shrink-0 font-mono text-[11px]"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {host.username}@{host.host}
+                      {host.port !== 22 ? `:${host.port}` : ""}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {filteredSshTunnels.length > 0 && (
+            <div className="mb-2">
+              <div
+                className="px-2.5 py-1.5 text-[11px] font-medium"
+                style={{ color: "var(--text-muted)" }}
+              >
+                SSH 端口转发隧道
+              </div>
+              {filteredSshTunnels.map((tunnel) => {
+                const idx = runningIdx++;
+                const selected = idx === safeSelectedIndex;
+                const endpoint =
+                  tunnel.direction === "dynamic"
+                    ? `${tunnel.localAddr}:${tunnel.localPort} (SOCKS5)`
+                    : `${tunnel.localAddr}:${tunnel.localPort} → ${tunnel.remoteAddr || "127.0.0.1"}:${tunnel.remotePort}`;
+                return (
+                  <button
+                    key={tunnel.id}
+                    type="button"
+                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onClick={() => {
+                      setActiveView("ssh");
+                      openHostTerminal(tunnel.hostId);
+                      setSshRightRailTab("tunnels");
+                      closeCommandPalette();
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors"
+                    style={{
+                      backgroundColor: selected ? "var(--bg-hover)" : undefined,
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <ArrowRightLeft
+                        className="size-3.5 shrink-0"
+                        style={{ color: "var(--accent)" }}
+                      />
+                      <span className="truncate font-medium">{tunnel.name}</span>
+                    </span>
+                    <span
+                      className="shrink-0 font-mono text-[11px]"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {endpoint}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {filteredSshQuickCommands.length > 0 && (
+            <div className="mb-2">
+              <div
+                className="px-2.5 py-1.5 text-[11px] font-medium"
+                style={{ color: "var(--text-muted)" }}
+              >
+                SSH 快捷命令
+              </div>
+              {filteredSshQuickCommands.map((cmd) => {
+                const idx = runningIdx++;
+                const selected = idx === safeSelectedIndex;
+                return (
+                  <button
+                    key={cmd.id}
+                    type="button"
+                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onClick={() => {
+                      setActiveView("ssh");
+                      setSshWorkspaceMode("workspace");
+                      closeCommandPalette();
+                      sendInputToActiveTerminal({
+                        data:
+                          cmd.execMode === "exec"
+                            ? `${cmd.content}\r`
+                            : cmd.content,
+                      });
+                    }}
+                    className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors"
+                    style={{
+                      backgroundColor: selected ? "var(--bg-hover)" : undefined,
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <Terminal
+                        className="size-3.5 shrink-0"
+                        style={{ color: "var(--text-secondary)" }}
+                      />
+                      <span className="truncate font-medium">{cmd.name}</span>
+                    </span>
+                    <span
+                      className="max-w-[220px] truncate font-mono text-[11px]"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {cmd.content}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {filteredClusters.length > 0 && (
             <div className="mb-2">
               <div
@@ -750,7 +1382,7 @@ export function CommandPalette() {
               </div>
               {filteredClusters.map((c) => {
                 const idx = runningIdx++;
-                const selected = idx === selectedIndex;
+                const selected = idx === safeSelectedIndex;
                 return (
                   <button
                     key={c.id}
@@ -801,7 +1433,7 @@ export function CommandPalette() {
               </div>
               {filteredRecentResources.map((ref) => {
                 const idx = runningIdx++;
-                const selected = idx === selectedIndex;
+                const selected = idx === safeSelectedIndex;
                 return (
                   <button
                     key={`${ref.clusterId}-${ref.gvr}-${ref.namespace ?? ""}-${ref.name}`}
@@ -851,7 +1483,7 @@ export function CommandPalette() {
               </div>
               {filteredK8sResources.map((res) => {
                 const idx = runningIdx++;
-                const selected = idx === selectedIndex;
+                const selected = idx === safeSelectedIndex;
                 return (
                   <button
                     key={res.id}
@@ -896,7 +1528,7 @@ export function CommandPalette() {
               {filteredActions.map((act) => {
                 const Icon = act.icon;
                 const idx = runningIdx++;
-                const selected = idx === selectedIndex;
+                const selected = idx === safeSelectedIndex;
                 return (
                   <button
                     key={act.id}

@@ -20,14 +20,20 @@ import { DesktopIntegrationManager } from "./desktopIntegration.js";
 import { createDevLogger } from "./devLogger.js";
 import { registerAllEipcHandlers } from "./ipcHandlers.js";
 import { K8sBridge } from "./k8sBridge.js";
+import { LocalPtyManager } from "./localPtyManager.js";
 import { OpsDaemonClient } from "./opsDaemonClient.js";
 import { SettingsStore } from "./settingsStore.js";
 import { SkillLoader } from "./skillLoader.js";
+import { SshBridge } from "./sshBridge.js";
 import {
   resolveInitialStoragePaths,
   StorageManager,
 } from "./storageManager.js";
 import { getDefaultVmBundleDir, VmClient } from "./vmClient.js";
+import type {
+  PtyWorkerInboundMessage,
+  PtyWorkerOutboundMessage,
+} from "../workers/ptyHostWorker.js";
 import type {
   CliWorkerInboundMessage,
   CliWorkerOutboundMessage,
@@ -59,6 +65,8 @@ let mainWindow: BrowserWindow | null = null;
 let coworkManager: CoworkManager | null = null;
 let opsDaemon: OpsDaemonClient | null = null;
 let k8sBridge: K8sBridge | null = null;
+let sshBridge: SshBridge | null = null;
+let localPtyManager: LocalPtyManager | null = null;
 let vmClient: VmClient | null = null;
 let settingsStore: SettingsStore | null = null;
 let desktopIntegration: DesktopIntegrationManager | null = null;
@@ -288,6 +296,11 @@ if (!gotSingleInstanceLock) {
       StallWorkerOutboundMessage
     >("workers/stallSamplerWorker.js", "navis-stall-sampler");
 
+    const ptyWorker = wrapUtilityProcess<
+      PtyWorkerInboundMessage,
+      PtyWorkerOutboundMessage
+    >("workers/ptyHostWorker.js", "navis-local-pty-host");
+
     stallWorker?.onMessage((msg) => {
       if (msg.type === "ping") {
         stallWorker.postMessage({
@@ -349,6 +362,7 @@ if (!gotSingleInstanceLock) {
         return result.filePaths[0];
       },
       getActiveK8sContext: () => k8sBridge?.getActiveK8sContext() ?? null,
+      getActiveSshContext: () => sshBridge?.getActiveSshContext() ?? null,
       broadcastEvent: (ev) => {
         broadcastEvent(ev);
         if (
@@ -399,6 +413,18 @@ if (!gotSingleInstanceLock) {
     });
     k8sBridge.start();
 
+    sshBridge = new SshBridge({
+      opsDaemon,
+      cowork: coworkManager,
+      getMainWindow: () => mainWindow,
+    });
+    sshBridge.start();
+
+    localPtyManager = new LocalPtyManager({
+      worker: ptyWorker,
+      getMainWindow: () => mainWindow,
+    });
+
     registerSafeNavisFileProtocol(coworkManager);
 
     const material = getWindowMaterial();
@@ -407,6 +433,8 @@ if (!gotSingleInstanceLock) {
       cowork: coworkManager,
       opsDaemon,
       k8sBridge,
+      sshBridge,
+      localPtyManager,
       vmClient,
       skillLoader,
       settingsStore,
@@ -478,6 +506,8 @@ if (!gotSingleInstanceLock) {
     desktopIntegration?.markQuitting();
     desktopIntegration?.dispose();
     k8sBridge?.dispose();
+    sshBridge?.dispose();
+    localPtyManager?.dispose();
     coworkManager?.dispose();
     opsDaemon?.stop();
     vmClient?.dispose();

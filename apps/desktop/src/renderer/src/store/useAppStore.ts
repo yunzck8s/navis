@@ -44,7 +44,7 @@ import { getConfiguredProfiles, getProfileDisplayName } from "../lib/modelConfig
 import { getNavisApi } from "../lib/navisClient";
 import { type ToastTone, useToastStore } from "./useToastStore";
 
-export type NavView = "cowork" | "k8s" | "skills-mcp" | "schedules";
+export type NavView = "cowork" | "k8s" | "ssh" | "skills-mcp" | "schedules";
 export type SettingsTab =
   | "models"
   | "usage"
@@ -57,6 +57,7 @@ export type SettingsTab =
   | "cowork"
   | "customize"
   | "k8s"
+  | "ssh"
   | "desktop"
   | "developer";
 export type InspectorTab = "workspace" | "outputs";

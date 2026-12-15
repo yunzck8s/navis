@@ -69,6 +69,7 @@ import type {
   PendingApproval,
   SaveModelProfileRequest,
   ScheduleItem,
+  SshHostStateEvent,
   TestModelProfileResult,
   UsageLedgerEntry,
   UsageSummary,
@@ -91,7 +92,12 @@ import {
   getCuratedModelsForProvider,
   mergeModelSpecs,
 } from "./modelCatalog.js";
-import { getNativeBridge } from "./nativeBridge.js";
+import { ensureSshVaultDek, getNativeBridge } from "./nativeBridge.js";
+import {
+  dispatchNormalizedSshBusEvent,
+  formatSshDaemonError,
+  SshDaemonClient,
+} from "./sshDaemonClient.js";
 
 const opsDaemonClientDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -99,6 +105,7 @@ export interface OpsDaemonCallbacks {
   onMcpApprovalRequested?: (approval: PendingApproval) => void;
   onScheduleFired?: (scheduleId: string) => void;
   onK8sStateEvent?: (event: K8sClusterStateEvent) => void;
+  onSshStateEvent?: (event: SshHostStateEvent) => void;
   onLog?: (source: string, line: string) => void;
 }
 
@@ -382,7 +389,15 @@ export class OpsDaemonClient {
   private readonly k8sStateListeners = new Set<
     (event: K8sClusterStateEvent) => void
   >();
+  private readonly sshStateListeners = new Set<
+    (event: SshHostStateEvent) => void
+  >();
   private readonly k8sClient = new K8sDaemonClient({
+    isConnected: () => Boolean(this.connected && this.addr),
+    requestJson: (method, endpoint, body, timeoutMs) =>
+      this.requestJson(method, endpoint, body, timeoutMs),
+  });
+  private readonly sshClient = new SshDaemonClient({
     isConnected: () => Boolean(this.connected && this.addr),
     requestJson: (method, endpoint, body, timeoutMs) =>
       this.requestJson(method, endpoint, body, timeoutMs),
@@ -450,6 +465,10 @@ export class OpsDaemonClient {
     return this.token;
   }
 
+  get ssh(): SshDaemonClient {
+    return this.sshClient;
+  }
+
   getBuiltInMcpEndpoint(
     executionMode: ExecutionMode = "local",
   ): { url: string; token: string } | null {
@@ -484,6 +503,58 @@ export class OpsDaemonClient {
     return () => {
       this.k8sStateListeners.delete(listener);
     };
+  }
+
+  onSshStateEvent(listener: (event: SshHostStateEvent) => void): () => void {
+    this.sshStateListeners.add(listener);
+    return () => {
+      this.sshStateListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Unseals the per-machine 32-byte SSH vault DEK using OS credential
+   * protection (Windows DPAPI / macOS Keychain) and injects it into
+   * `navis-ops-daemon` memory over authenticated loopback HTTP (never via
+   * CLI args or env vars), zeroizing the intermediate DEK buffer immediately.
+   */
+  async unlockSshVault(): Promise<boolean> {
+    if (!this.connected || !this.addr) {
+      return false;
+    }
+    let dek: Buffer | null = null;
+    try {
+      dek = ensureSshVaultDek(this.dataDir, this.native);
+      const dekBase64 = dek.toString("base64");
+      dek.fill(0);
+      dek = null;
+
+      const res = await this.sshClient.unlockVault(dekBase64);
+      const unlocked = Boolean(res?.unlocked);
+      this.emitSshStateEvent({
+        type: "vault.status",
+        unlocked,
+        timestamp: new Date().toISOString(),
+      });
+      this.callbacks.onLog?.(
+        "ops-daemon",
+        `ssh vault unlock status=${String(unlocked)}`,
+      );
+      return unlocked;
+    } catch (err) {
+      if (dek) {
+        dek.fill(0);
+        dek = null;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      this.callbacks.onLog?.("ops-daemon", `ssh vault unlock failed: ${msg}`);
+      this.emitSshStateEvent({
+        type: "vault.status",
+        unlocked: false,
+        timestamp: new Date().toISOString(),
+      });
+      return false;
+    }
   }
 
   async healthz(): Promise<{ status: string; service?: string } | null> {
@@ -619,6 +690,7 @@ export class OpsDaemonClient {
         `started addr=${started.addr}${started.gatewayAddr ? ` gatewayAddr=${started.gatewayAddr}` : ""}`,
       );
       this.connectWebSocket();
+      await this.unlockSshVault();
       return true;
     } catch {
       this.stop();
@@ -2067,6 +2139,17 @@ export class OpsDaemonClient {
             if (ev) {
               this.emitK8sStateEvent(ev);
             }
+          } else if (
+            eventType === "ssh.host.state" ||
+            eventType === "ssh.tunnel.state" ||
+            eventType === "ssh.vault.state"
+          ) {
+            void dispatchNormalizedSshBusEvent(parsed.payload, eventTimestamp, {
+              connected: Boolean(this.connected && this.addr),
+              listHosts: () => this.sshClient.listHosts(),
+              listConfigSources: () => this.sshClient.listSshConfigSources(),
+              emit: (ev) => this.emitSshStateEvent(ev),
+            });
           }
         } catch {
           // ignore invalid ws payload
@@ -2096,6 +2179,17 @@ export class OpsDaemonClient {
     }
   }
 
+  private emitSshStateEvent(event: SshHostStateEvent): void {
+    this.callbacks.onSshStateEvent?.(event);
+    for (const listener of this.sshStateListeners) {
+      try {
+        listener(event);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
   private async requestJson<T = unknown>(
     method: string,
     endpoint: string,
@@ -2103,6 +2197,19 @@ export class OpsDaemonClient {
     timeoutMs = 8000,
   ): Promise<T> {
     if (!this.addr) {
+      if (endpoint.startsWith("/api/ssh")) {
+        throw formatSshDaemonError(
+          method,
+          endpoint,
+          503,
+          JSON.stringify({
+            code: "DAEMON_DISCONNECTED",
+            httpStatus: 503,
+            error: "ops-daemon is not connected",
+            retryable: true,
+          }),
+        );
+      }
       throw new Error("ops-daemon is not connected");
     }
     const res = await fetch(`http://${this.addr}${endpoint}`, {
@@ -2116,6 +2223,9 @@ export class OpsDaemonClient {
     });
     const text = await res.text();
     if (!res.ok) {
+      if (endpoint.startsWith("/api/ssh")) {
+        throw formatSshDaemonError(method, endpoint, res.status, text);
+      }
       let detail = "";
       let k8sErrorPayload: string | null = null;
       if (text) {

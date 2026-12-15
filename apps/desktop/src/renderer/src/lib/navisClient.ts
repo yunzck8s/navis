@@ -22,6 +22,7 @@ const noopFallback: NavisPreloadApi = {
     openPath: async () => ({ ok: false, error: "当前为预览模式，无法打开本地路径" }),
     selectFolder: async () => null,
     selectFiles: async () => [],
+    getPathForFile: (file) => file.path ?? "",
   },
   cowork: {
     listSessions: async () => [],
@@ -350,6 +351,144 @@ const noopFallback: NavisPreloadApi = {
     }),
     onClusterStateChanged: () => () => undefined,
   },
+  ssh: {
+    listHosts: async () => [],
+    saveHost: async () => {
+      throw new Error("当前为预览模式");
+    },
+    deleteHost: async () => ({ ok: true }),
+    duplicateHost: async () => {
+      throw new Error("当前为预览模式");
+    },
+    testConnection: async () => ({
+      ok: false,
+      error: {
+        code: "DAEMON_DISCONNECTED",
+        message: "当前为预览模式",
+        retryable: false,
+      },
+    }),
+    pingHosts: async () => ({ results: [] }),
+    listGroups: async () => [],
+    saveGroup: async () => {
+      throw new Error("当前为预览模式");
+    },
+    deleteGroup: async () => ({ ok: true }),
+    reorderGroups: async () => [],
+    listIdentities: async () => [],
+    saveIdentity: async () => {
+      throw new Error("当前为预览模式");
+    },
+    deleteIdentity: async () => ({ ok: true }),
+    generateKeyPair: async () => {
+      throw new Error("当前为预览模式");
+    },
+    listKnownHosts: async () => [],
+    removeKnownHost: async () => ({ ok: true }),
+    listSshConfigSources: async () => [],
+    rescanSshConfig: async () => [],
+    importHosts: async () => ({ imported: [], skipped: 0, warnings: [] }),
+    exportHosts: async (req) => ({
+      format: req?.format ?? "ssh_config",
+      content: "",
+      hostCount: 0,
+      redactedSecrets: true,
+    }),
+    issueStreamLease: async () => {
+      throw new Error("当前为预览模式");
+    },
+    disconnectHost: async () => ({ ok: true }),
+    reestablishAll: async () => ({
+      ok: true,
+      reconnectedHostIds: [],
+      failed: {},
+    }),
+    sftpList: async (req) => ({
+      path: req.path ?? ".",
+      realPath: req.path ?? ".",
+      entries: [],
+      elevated: false,
+    }),
+    sftpStat: async () => {
+      throw new Error("当前为预览模式");
+    },
+    sftpMkdir: async (req) => ({ ok: false, path: req.path }),
+    sftpRename: async () => ({ ok: false }),
+    sftpDelete: async () => ({ ok: false, deletedCount: 0 }),
+    sftpChmodChown: async () => ({ ok: false }),
+    sftpReadFile: async (req) => ({
+      path: req.path,
+      content: "",
+      encoding: req.encoding ?? "utf-8",
+      lineEnding: "lf",
+      sizeBytes: 0,
+      isBinary: false,
+    }),
+    sftpWriteFile: async (req) => ({
+      ok: false,
+      path: req.path,
+      sizeBytes: 0,
+    }),
+    sftpExtract: async (req) => ({
+      ok: false,
+      targetDir: req.targetDir ?? "",
+    }),
+    sftpSetPrivilege: async (req) => ({
+      hostId: req.hostId,
+      elevated: false,
+      generation: 0,
+    }),
+    sftpStartUpload: async () => {
+      throw new Error("当前为预览模式");
+    },
+    sftpStartDownload: async () => {
+      throw new Error("当前为预览模式");
+    },
+    sftpStartCrossTransfer: async () => {
+      throw new Error("当前为预览模式");
+    },
+    sftpControlTransfer: async () => ({ ok: false }),
+    sftpListTransfers: async () => [],
+    listProcesses: async () => [],
+    signalProcess: async () => ({ ok: false }),
+    listTunnels: async () => [],
+    saveTunnel: async () => {
+      throw new Error("当前为预览模式");
+    },
+    deleteTunnel: async () => ({ ok: true }),
+    startTunnel: async () => {
+      throw new Error("当前为预览模式");
+    },
+    stopTunnel: async () => {
+      throw new Error("当前为预览模式");
+    },
+    listQuickCommands: async () => [],
+    saveQuickCommand: async () => {
+      throw new Error("当前为预览模式");
+    },
+    deleteQuickCommand: async () => ({ ok: true }),
+    listBookmarks: async () => [],
+    saveBookmark: async () => {
+      throw new Error("当前为预览模式");
+    },
+    deleteBookmark: async () => ({ ok: true }),
+    listCommandHistory: async () => [],
+    listAuditLogs: async () => [],
+    syncCoworkContext: async () => ({ ok: true }),
+    sendToCoworkDiagnosis: async () => ({
+      ok: false,
+      sessionId: "",
+      error: "当前为预览模式",
+    }),
+    onHostStateChanged: () => () => undefined,
+    listLocalShells: async () => [],
+    openLocalShell: async () => {
+      throw new Error("当前为预览模式");
+    },
+    writeLocalShell: async () => ({ ok: false }),
+    closeLocalShell: async () => ({ ok: true }),
+    onLocalShellEvent: () => () => undefined,
+  },
 };
 
 export function getNavisApi(): NavisPreloadApi {
@@ -369,5 +508,6 @@ export function getNavisApi(): NavisPreloadApi {
     settings: { ...noopFallback.settings, ...(bridge.settings ?? {}) },
     storage: { ...noopFallback.storage, ...(bridge.storage ?? {}) },
     k8s: { ...noopFallback.k8s, ...(bridge.k8s ?? {}) },
+    ssh: { ...noopFallback.ssh, ...(bridge.ssh ?? {}) },
   };
 }

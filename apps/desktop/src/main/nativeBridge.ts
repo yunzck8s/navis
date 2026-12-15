@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -397,4 +398,167 @@ export function getNativeBridge(): NavisNativeAddon {
 
 export function resetNativeBridgeCacheForTests(): void {
   cachedBridge = null;
+}
+
+export const SSH_VAULT_DEK_FILENAME = "vault-dek.sealed";
+export const SSH_VAULT_DEK_BYTES = 32;
+
+function makeVaultLockedError(message: string): Error {
+  const envelope = {
+    code: "VAULT_LOCKED",
+    httpStatus: 423,
+    message,
+    retryable: false,
+  };
+  return new Error(`${message} NAVIS_SSH_ERR:${JSON.stringify(envelope)}`);
+}
+
+function isInsecureVaultFallbackAllowed(): boolean {
+  return process.env.NAVIS_ALLOW_INSECURE_VAULT_FALLBACK === "1";
+}
+
+/**
+ * Reports whether hardware/OS-backed credential sealing (Windows DPAPI or
+ * macOS Keychain) is loaded and active in `@navis/native`.
+ */
+export function isOsCredentialEncryptionAvailable(
+  bridge: NavisNativeAddon = getNativeBridge(),
+): boolean {
+  const info = bridge.nativeInfo();
+  if (!info.nativeLoaded) {
+    return false;
+  }
+  return (
+    info.capabilities.includes("dpapi_credentials") ||
+    info.capabilities.includes("keychain_credentials")
+  );
+}
+
+/**
+ * Seals a 32-byte SSH vault DEK with OS credential protection (DPAPI / macOS Keychain).
+ * Refuses insecure `plain-v1:` fallback in production unless
+ * `NAVIS_ALLOW_INSECURE_VAULT_FALLBACK=1` is explicitly enabled for tests/dev.
+ */
+export function sealSshVaultDek(
+  dek: Buffer,
+  bridge: NavisNativeAddon = getNativeBridge(),
+): string {
+  if (!Buffer.isBuffer(dek) || dek.length !== SSH_VAULT_DEK_BYTES) {
+    throw makeVaultLockedError(
+      `SSH vault DEK must be exactly ${SSH_VAULT_DEK_BYTES} bytes`,
+    );
+  }
+  const allowInsecure = isInsecureVaultFallbackAllowed();
+  if (!isOsCredentialEncryptionAvailable(bridge) && !allowInsecure) {
+    throw makeVaultLockedError(
+      "Native OS credential protection (DPAPI/Keychain) is unavailable; cannot seal SSH vault DEK",
+    );
+  }
+
+  let sealed: string;
+  try {
+    sealed = bridge.encryptSecret(dek.toString("base64"));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw makeVaultLockedError(`Failed to seal SSH vault DEK: ${detail}`);
+  }
+
+  if (!sealed || (!allowInsecure && sealed.startsWith("plain-v1:"))) {
+    throw makeVaultLockedError(
+      "Refusing insecure plain-v1 SSH vault DEK sealing in production; OS DPAPI/Keychain protection is required",
+    );
+  }
+  return sealed;
+}
+
+/**
+ * Unseals a previously sealed SSH vault DEK blob back into a 32-byte `Buffer`.
+ * Rejects `plain-v1:` blobs unless `NAVIS_ALLOW_INSECURE_VAULT_FALLBACK=1`.
+ * Callers MUST zeroize the returned buffer (`dek.fill(0)`) immediately after use.
+ */
+export function unsealSshVaultDek(
+  sealedRaw: string,
+  bridge: NavisNativeAddon = getNativeBridge(),
+): Buffer {
+  const sealed = sealedRaw.trim();
+  if (!sealed) {
+    throw makeVaultLockedError("SSH vault DEK file is empty");
+  }
+  const allowInsecure = isInsecureVaultFallbackAllowed();
+  if (sealed.startsWith("plain-v1:") && !allowInsecure) {
+    throw makeVaultLockedError(
+      "Refusing insecure plain-v1 SSH vault DEK in production; OS DPAPI/Keychain protection is required",
+    );
+  }
+  if (!isOsCredentialEncryptionAvailable(bridge) && !allowInsecure) {
+    throw makeVaultLockedError(
+      "Native OS credential protection (DPAPI/Keychain) is unavailable; cannot unseal SSH vault DEK",
+    );
+  }
+
+  let plainB64: string;
+  try {
+    plainB64 = bridge.decryptSecret(sealed);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw makeVaultLockedError(`Failed to unseal SSH vault DEK: ${detail}`);
+  }
+
+  const dek = Buffer.from(plainB64.trim(), "base64");
+  if (dek.length !== SSH_VAULT_DEK_BYTES) {
+    dek.fill(0);
+    throw makeVaultLockedError(
+      `Unsealed SSH vault DEK has invalid length ${dek.length} (expected ${SSH_VAULT_DEK_BYTES})`,
+    );
+  }
+  return dek;
+}
+
+/**
+ * Loads and unseals `<dataDir>/vault-dek.sealed`, or generates and atomically
+ * seals a fresh 32-byte CSPRNG DEK with mode `0o600` on first launch.
+ * Callers MUST call `dek.fill(0)` immediately after base64 handoff to `ops-daemon`.
+ */
+export function ensureSshVaultDek(
+  dataDir: string,
+  bridge: NavisNativeAddon = getNativeBridge(),
+): Buffer {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const sealedPath = path.join(dataDir, SSH_VAULT_DEK_FILENAME);
+
+  if (fs.existsSync(sealedPath)) {
+    const raw = fs.readFileSync(sealedPath, "utf8");
+    return unsealSshVaultDek(raw, bridge);
+  }
+
+  const dek = randomBytes(SSH_VAULT_DEK_BYTES);
+  const tmpPath = path.join(
+    dataDir,
+    `${SSH_VAULT_DEK_FILENAME}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`,
+  );
+  try {
+    const sealed = sealSshVaultDek(dek, bridge);
+    fs.writeFileSync(tmpPath, sealed, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
+    fs.renameSync(tmpPath, sealedPath);
+    try {
+      fs.chmodSync(sealedPath, 0o600);
+    } catch {
+      // Windows NTFS ignores POSIX chmod; DPAPI encrypts per-user.
+    }
+    return dek;
+  } catch (err) {
+    dek.fill(0);
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // best-effort temp cleanup
+    }
+    throw err;
+  }
 }
