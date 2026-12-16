@@ -474,8 +474,8 @@ function AssistantTurnBody({
           const isActionBarTarget = block.entry.id === latestAssistantBlockId;
           const streaming = Boolean(block.entry.streaming);
           const pendingFold = Boolean(block.pendingFold);
-          const showActions =
-            isActionBarTarget && !(streaming || pendingFold);
+          // A tool call closes the text part while the turn is still running.
+          const isCompletedAnswer = isActionBarTarget && !isMessageStreaming;
 
           return (
             <div
@@ -488,7 +488,7 @@ function AssistantTurnBody({
                 content={block.entry.text}
                 streaming={streaming}
                 className={
-                  !isActionBarTarget && !block.entry.text.trim().includes("\n")
+                  !isCompletedAnswer && !block.entry.text.trim().includes("\n")
                     ? "navis-progress-note"
                     : undefined
                 }
@@ -576,7 +576,7 @@ function AssistantTurnBody({
                   </Artifact>
                 )}
 
-              {showActions && (
+              {isCompletedAnswer && (
                 <div
                   data-cds="MessageActions"
                   data-testid="message-actions"

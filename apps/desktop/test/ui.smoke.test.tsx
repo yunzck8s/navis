@@ -2186,6 +2186,50 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(groups[0]).toHaveTextContent("Show Grafana datasources");
   });
 
+  it("keeps progress prose stable across tool calls and shows actions only after turn completion", async () => {
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+    render(<App />);
+    const composer = await screen.findByTestId("cowork-composer");
+    fireEvent.change(composer, { target: { value: "检查集群" } });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    const timeline = await screen.findByTestId("cowork-timeline");
+    const sessionId = "cw-demo-1";
+    const delta = "ConfigMap 的返回存在 schema 校验问题，但数据已可见。接下来继续核对 Cilium CRD、网络策略，以及 agent 的运行日志。";
+    const progress = () => timeline.querySelector(".navis-streamdown");
+    act(() => {
+      emit({ type: "text.delta", sessionId, timestamp: "2026-12-14T16:10:00Z", delta });
+    });
+    expect(progress()).toHaveTextContent("ConfigMap");
+    const initialNode = progress();
+    expect(initialNode).toHaveClass("navis-progress-note");
+    act(() => {
+      emit({ type: "tool.call", sessionId, timestamp: "2026-12-14T16:10:01Z",
+        toolId: "inspect", toolName: "Bash", input: { command: "kubectl get pods" } });
+    });
+    expect(screen.queryByTestId("message-actions")).toBeNull();
+    expect(progress()).toBe(initialNode);
+    expect(progress()).toHaveClass("navis-progress-note");
+    act(() => {
+      emit({ type: "tool.result", sessionId, timestamp: "2026-12-14T16:10:02Z",
+        toolId: "inspect", output: "Running", isError: false });
+    });
+    expect(screen.queryByTestId("message-actions")).toBeNull();
+    act(() => {
+      emit({ type: "text.delta", sessionId, timestamp: "2026-12-14T16:10:03Z", delta: "检查完成。" });
+    });
+    expect(progress()).toHaveTextContent("ConfigMap");
+    expect(progress()).toBe(initialNode);
+    expect(progress()).toHaveClass("navis-progress-note");
+    act(() => {
+      emit({ type: "turn.done", sessionId, timestamp: "2026-12-14T16:10:04Z",
+        durationMs: 4000, isError: false });
+    });
+    expect(screen.getByTestId("message-actions").parentElement).toHaveTextContent("检查完成");
+    expect(timeline.querySelectorAll(".navis-streamdown")[1]).not.toHaveClass("navis-progress-note");
+    expect(progress()).toHaveClass("navis-progress-note");
+  });
+
   it("keeps substantive intermediate report outside TurnStatusGroup while holding busy during tentative streaming tail", async () => {
     const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
