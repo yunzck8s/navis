@@ -373,5 +373,14 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
         cwd: "/sessions/sess-vm",
       }),
     );
+    await vmBackend.execBash({ command: "navis-ensure-kubectl v1.35.5" });
+    expect(bridge.vmExec).toHaveBeenLastCalledWith(
+      "sess-vm",
+      expect.objectContaining({
+        command: "/bin/sh",
+        args: ["-c", expect.stringContaining("sha256sum"), "navis-ensure-kubectl", "v1.35.5", "/sessions/sess-vm"],
+        timeoutMs: 200_000,
+      }),
+    );
   });
 });

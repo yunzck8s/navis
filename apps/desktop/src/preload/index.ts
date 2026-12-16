@@ -46,6 +46,7 @@ const navisApi: NavisPreloadApi = {
     isMaximized: () => invokeTyped(EIPC_CHANNELS.window.isMaximized),
     getPlatformInfo: () => invokeTyped(EIPC_CHANNELS.window.getPlatformInfo),
     openPath: (req) => invokeTyped(EIPC_CHANNELS.window.openPath, req),
+    openExternal: (req) => invokeTyped(EIPC_CHANNELS.window.openExternal, req),
     selectFolder: (req) => invokeTyped(EIPC_CHANNELS.window.selectFolder, req),
     selectFiles: (req) => invokeTyped(EIPC_CHANNELS.window.selectFiles, req),
     getPathForFile: (file) => {
@@ -76,6 +77,16 @@ const navisApi: NavisPreloadApi = {
     updateFolderMountMode: (req) =>
       invokeTyped(EIPC_CHANNELS.cowork.updateFolderMountMode, req),
     uploadFiles: (req) => invokeTyped(EIPC_CHANNELS.cowork.uploadFiles, req),
+    removeUploadedFile: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.removeUploadedFile, req),
+    uploadPastedFile: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.uploadPastedFile, req),
+    regenerateTurn: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.regenerateTurn, req),
+    editAndResend: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.editAndResend, req),
+    steerMessage: (req) => invokeTyped(EIPC_CHANNELS.cowork.steerMessage, req),
+    stopSubagent: (req) => invokeTyped(EIPC_CHANNELS.cowork.stopSubagent, req),
     listOutputs: (req) => invokeTyped(EIPC_CHANNELS.cowork.listOutputs, req),
     readOutputPreview: (req) =>
       invokeTyped(EIPC_CHANNELS.cowork.readOutputPreview, req),

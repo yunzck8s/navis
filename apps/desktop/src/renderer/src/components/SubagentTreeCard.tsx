@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
-import { Check, ChevronRight, GitBranch, Layers, XCircle } from "lucide-react";
 import type { SubagentStep, TimelineEntry } from "@navis/ipc-contract";
+import { Check, ChevronRight, GitBranch, Layers, XCircle } from "lucide-react";
+import { useEffect, useState } from "react";
 import { formatCompactTokens } from "../lib/modelConfig";
 import { cn } from "../lib/utils";
 import { MarkdownView } from "./MarkdownView";
@@ -91,22 +91,34 @@ function ChildStepRow({ step }: { step: SubagentStep }) {
   );
 }
 
+import { Square } from "lucide-react";
+import { getNavisApi } from "../lib/navisClient";
+import { useExpansionOpen } from "./turnStatus/turnExpansionStore";
+
 export function SubagentTreeCard({
   entry,
+  sessionId,
   forceExpanded,
 }: {
   entry: SubagentTimelineEntry;
+  sessionId?: string;
   forceExpanded?: boolean | null;
 }) {
-  const [localExpanded, setLocalExpanded] = useState(entry.status === "running");
+  const [storedExpanded, setStoredExpanded] = useExpansionOpen(
+    `${sessionId ?? "default"}:subagent:${entry.taskId}`,
+  );
+  const [stopping, setStopping] = useState(false);
 
   useEffect(() => {
     if (forceExpanded !== undefined && forceExpanded !== null) {
-      setLocalExpanded(forceExpanded);
+      setStoredExpanded(forceExpanded);
     }
-  }, [forceExpanded]);
+  }, [forceExpanded, setStoredExpanded]);
 
-  const expanded = localExpanded;
+  const expanded =
+    forceExpanded !== undefined && forceExpanded !== null
+      ? forceExpanded
+      : storedExpanded;
 
   const statusColor =
     entry.status === "running"
@@ -161,67 +173,90 @@ export function SubagentTreeCard({
         borderLeft: `2.5px solid ${statusColor}`,
       }}
     >
-      <button
-        type="button"
-        data-expanded={expanded}
-        onClick={() => setLocalExpanded((v) => !v)}
-        className="flex w-full items-center gap-2 text-left"
-      >
-        <span
-          className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold"
-          style={{ backgroundColor: roleStyle.bg, color: roleStyle.fg }}
+      <div className="flex w-full items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          data-expanded={expanded}
+          onClick={() => setStoredExpanded(!expanded)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
-          {roleText}
-        </span>
-
-        <span
-          className="min-w-0 flex-1 truncate font-medium"
-          style={{ color: "var(--text-primary)" }}
-        >
-          {entry.title}
-        </span>
-
-        {entry.model && (
           <span
-            className="hidden shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] sm:inline-flex"
-            style={{
-              backgroundColor: "var(--bg-canvas)",
-              color: "var(--text-secondary)",
-            }}
+            className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold"
+            style={{ backgroundColor: roleStyle.bg, color: roleStyle.fg }}
           >
-            {entry.model}
-            {entry.effort ? ` · ${entry.effort}` : ""}
+            {roleText}
           </span>
-        )}
 
-        {metricParts.length > 0 && (
           <span
-            className="shrink-0 font-mono text-[10.5px]"
-            style={{ color: "var(--text-muted)" }}
+            className="min-w-0 flex-1 truncate font-medium"
+            style={{ color: "var(--text-primary)" }}
           >
-            {metricParts.join(" · ")}
+            {entry.title}
           </span>
-        )}
 
-        <span
-          className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium"
-          style={{ color: statusColor }}
-        >
-          {entry.status === "running" ? (
-            <GitBranch className="size-3 animate-pulse" />
-          ) : entry.status === "error" ? (
-            <XCircle className="size-3" />
-          ) : (
-            <Check className="size-3" />
+          {entry.model && (
+            <span
+              className="hidden shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] sm:inline-flex"
+              style={{
+                backgroundColor: "var(--bg-canvas)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              {entry.model}
+              {entry.effort ? ` · ${entry.effort}` : ""}
+            </span>
           )}
-          <span>{statusLabel}</span>
-        </span>
 
-        <ChevronRight
-          className="cds-chevron-right size-3.5 shrink-0"
-          style={{ color: "var(--text-muted)" }}
-        />
-      </button>
+          {metricParts.length > 0 && (
+            <span
+              className="shrink-0 font-mono text-[10.5px]"
+              style={{ color: "var(--text-muted)" }}
+            >
+              {metricParts.join(" · ")}
+            </span>
+          )}
+
+          <span
+            className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium"
+            style={{ color: statusColor }}
+          >
+            {entry.status === "running" ? (
+              <GitBranch className="size-3 animate-pulse" />
+            ) : entry.status === "error" ? (
+              <XCircle className="size-3" />
+            ) : (
+              <Check className="size-3" />
+            )}
+            <span>{statusLabel}</span>
+          </span>
+
+          <ChevronRight
+            className="cds-chevron-right size-3.5 shrink-0"
+            style={{ color: "var(--text-muted)" }}
+          />
+        </button>
+
+        {entry.status === "running" && sessionId && (
+          <button
+            type="button"
+            aria-label="停止子 Agent"
+            title="停止子 Agent"
+            disabled={stopping}
+            onClick={(e) => {
+              e.stopPropagation();
+              setStopping(true);
+              void getNavisApi()
+                .cowork.stopSubagent({ sessionId, taskId: entry.taskId })
+                .catch(() => setStopping(false));
+            }}
+            className="inline-flex shrink-0 items-center justify-center rounded-md p-1 transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            style={{ color: "var(--danger)" }}
+          >
+            <Square className="size-3 fill-current" />
+          </button>
+        )}
+      </div>
 
       {!expanded && entry.status === "running" && currentStepText && (
         <div
@@ -272,8 +307,10 @@ export function SubagentTreeCard({
 
 export function ParallelSubagentGroup({
   entries,
+  sessionId,
 }: {
   entries: SubagentTimelineEntry[];
+  sessionId?: string;
 }) {
   const [groupExpanded, setGroupExpanded] = useState<boolean | null>(null);
   const doneCount = entries.filter((e) => e.status === "done").length;
@@ -310,6 +347,7 @@ export function ParallelSubagentGroup({
           <SubagentTreeCard
             key={item.id}
             entry={item}
+            sessionId={sessionId}
             forceExpanded={groupExpanded}
           />
         ))}

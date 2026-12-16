@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import type { McpToolInfo } from "@navis/ipc-contract";
 import { getNativeBridge } from "../main/nativeBridge.js";
+import { listMcpToolPages } from "./mcpToolPages.js";
 import type {
   McpWorkerInboundMessage,
   McpWorkerOutboundMessage,
@@ -23,7 +24,7 @@ interface SupervisedMcp {
   url?: string;
   env?: Record<string, string>;
   httpSessionId?: string;
-  initializeResult?: Record<string, unknown>;
+  initialized?: Promise<Record<string, unknown>>;
   toolCount: number;
   tools: McpToolInfo[];
   nextRpcId: number;
@@ -159,7 +160,48 @@ async function postHttpJsonRpc(
   return parsed;
 }
 
-async function probeHttpMcp(entry: SupervisedMcp): Promise<void> {
+function rpcError(response: Record<string, unknown>): Error {
+  const error = response.error as { message?: string } | undefined;
+  return new Error(error?.message ?? "Invalid MCP response");
+}
+
+async function initializeMcp(entry: SupervisedMcp): Promise<Record<string, unknown>> {
+  const send = (payload: Record<string, unknown>) =>
+    entry.transport === "http"
+      ? postHttpJsonRpc(entry, payload, 8_000)
+      : sendStdioRpc(entry, payload, 8_000);
+  const response = await send({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "navis-mcp-supervisor", version: "0.2.0" },
+    },
+  });
+  if (response.error || !response.result || typeof response.result !== "object") {
+    throw rpcError(response);
+  }
+  await send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  return response.result as Record<string, unknown>;
+}
+
+function listTools(entry: SupervisedMcp, request: Record<string, unknown>) {
+  const deadline = Date.now() + MCP_RPC_TIMEOUT_MS;
+  return listMcpToolPages(request, (page) => {
+    if (servers.get(entry.serverId) !== entry) {
+      throw new Error("MCP server stopped during tools/list");
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("MCP tools/list timed out");
+    return entry.transport === "http"
+      ? postHttpJsonRpc(entry, { ...page, id: ++entry.nextRpcId }, remaining)
+      : sendStdioRpc(entry, page, remaining);
+  });
+}
+
+async function probeMcp(entry: SupervisedMcp): Promise<void> {
   post({
     type: "server_status",
     serverId: entry.serverId,
@@ -168,42 +210,17 @@ async function probeHttpMcp(entry: SupervisedMcp): Promise<void> {
     tools: [],
   });
   try {
-    const initResp = await postHttpJsonRpc(
-      entry,
-      {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-03-26",
-          capabilities: {},
-          clientInfo: { name: "navis-mcp-supervisor", version: "0.2.0" },
-        },
-      },
-      8_000,
-    );
-    if (initResp.result && typeof initResp.result === "object") {
-      entry.initializeResult = initResp.result as Record<string, unknown>;
-    }
-
-    // Best-effort initialized notification
-    await postHttpJsonRpc(
-      entry,
-      { jsonrpc: "2.0", method: "notifications/initialized" },
-      5_000,
-    ).catch(() => undefined);
-
-    const listResp = await postHttpJsonRpc(
-      entry,
-      { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
-      8_000,
-    ).catch(() => null);
-
-    const resultObj =
-      listResp?.result && typeof listResp.result === "object"
-        ? (listResp.result as { tools?: unknown })
-        : undefined;
-    const tools = normalizeToolList(resultObj?.tools);
+    entry.initialized = initializeMcp(entry);
+    await entry.initialized;
+    const listResp = await listTools(entry, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/list",
+      params: {},
+    });
+    if (servers.get(entry.serverId) !== entry) return;
+    if (listResp.error) throw rpcError(listResp);
+    const tools = normalizeToolList((listResp.result as { tools: unknown }).tools);
     entry.tools = tools;
     entry.toolCount = tools.length;
 
@@ -215,6 +232,7 @@ async function probeHttpMcp(entry: SupervisedMcp): Promise<void> {
       tools,
     });
   } catch (err) {
+    if (servers.get(entry.serverId) !== entry) return;
     post({
       type: "server_status",
       serverId: entry.serverId,
@@ -229,6 +247,7 @@ async function probeHttpMcp(entry: SupervisedMcp): Promise<void> {
 function sendStdioRpc(
   entry: SupervisedMcp,
   message: Record<string, unknown>,
+  timeoutMs = MCP_RPC_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
   const child = entry.child;
   if (!child || child.stdin.destroyed) {
@@ -251,10 +270,10 @@ function sendStdioRpc(
       entry.pendingRpcs.delete(internalId);
       reject(
         new Error(
-          `MCP tool/RPC timeout (${MCP_RPC_TIMEOUT_MS}ms) on server "${entry.name}"`,
+          `MCP tool/RPC timeout (${timeoutMs}ms) on server "${entry.name}"`,
         ),
       );
-    }, MCP_RPC_TIMEOUT_MS);
+    }, timeoutMs);
 
     entry.pendingRpcs.set(internalId, { origId, resolve, reject, timer });
     child.stdin.write(`${JSON.stringify(outgoing)}\n`);
@@ -276,14 +295,6 @@ function startStdioMcp(
     });
     return;
   }
-
-  post({
-    type: "server_status",
-    serverId: msg.serverId,
-    status: "starting",
-    toolCount: 0,
-    tools: [],
-  });
 
   const child = spawn(msg.command, msg.args ?? [], {
     env: { ...process.env, ...(msg.env ?? {}) },
@@ -320,34 +331,6 @@ function startStdioMcp(
         entry.pendingRpcs.delete(id);
         clearTimeout(pending.timer);
         pending.resolve({ ...parsed, id: pending.origId });
-        return;
-      }
-
-      if (id === 1) {
-        if (parsed.result && typeof parsed.result === "object") {
-          entry.initializeResult = parsed.result as Record<string, unknown>;
-        }
-        child.stdin.write(
-          `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
-        );
-        child.stdin.write(
-          `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`,
-        );
-      } else if (id === 2) {
-        const resObj =
-          parsed.result && typeof parsed.result === "object"
-            ? (parsed.result as { tools?: unknown })
-            : undefined;
-        const tools = normalizeToolList(resObj?.tools);
-        entry.tools = tools;
-        entry.toolCount = tools.length;
-        post({
-          type: "server_status",
-          serverId: msg.serverId,
-          status: "connected",
-          toolCount: tools.length,
-          tools,
-        });
       }
     } catch {
       // ignore non-JSON log lines on stdout
@@ -389,19 +372,7 @@ function startStdioMcp(
     }
   });
 
-  // Send MCP JSON-RPC initialize handshake
-  child.stdin.write(
-    `${JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-03-26",
-        capabilities: {},
-        clientInfo: { name: "navis-mcp-supervisor", version: "0.2.0" },
-      },
-    })}\n`,
-  );
+  void probeMcp(entry);
 }
 
 function stopServer(serverId: string): void {
@@ -460,24 +431,18 @@ async function handleMcpRpc(
     return;
   }
 
-  if (method === "initialize" && entry.initializeResult) {
-    post({
-      type: "mcp_rpc_response",
-      rpcId: msg.rpcId,
-      response: {
-        jsonrpc: "2.0",
-        id: reqId,
-        result: entry.initializeResult,
-      },
-    });
-    return;
-  }
-
   try {
-    const response =
-      entry.transport === "http"
+    const initialized = await entry.initialized;
+    let response: Record<string, unknown>;
+    if (method === "initialize") {
+      response = { jsonrpc: "2.0", id: reqId, result: initialized };
+    } else if (method === "tools/list") {
+      response = await listTools(entry, rpcMsg);
+    } else {
+      response = entry.transport === "http"
         ? await postHttpJsonRpc(entry, rpcMsg, MCP_RPC_TIMEOUT_MS)
         : await sendStdioRpc(entry, rpcMsg);
+    }
     post({
       type: "mcp_rpc_response",
       rpcId: msg.rpcId,
@@ -517,7 +482,7 @@ async function handleMessage(msg: McpWorkerInboundMessage): Promise<void> {
           pendingRpcs: new Map(),
         };
         servers.set(msg.serverId, entry);
-        await probeHttpMcp(entry);
+        await probeMcp(entry);
       } else {
         startStdioMcp(msg);
       }
@@ -528,7 +493,7 @@ async function handleMessage(msg: McpWorkerInboundMessage): Promise<void> {
     case "health_check": {
       const entry = servers.get(msg.serverId);
       if (entry?.transport === "http" && entry.url) {
-        await probeHttpMcp(entry);
+        await probeMcp(entry);
       }
       return;
     }

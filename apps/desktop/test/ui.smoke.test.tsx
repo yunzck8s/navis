@@ -222,6 +222,7 @@ function createMockNavisApi(opts?: {
         material: "mica" as const,
       })),
       openPath: vi.fn(async () => ({ ok: true })),
+      openExternal: vi.fn(async () => ({ ok: true })),
       selectFolder: vi.fn(async () => null),
       selectFiles: vi.fn(async () => []),
     },
@@ -257,6 +258,19 @@ function createMockNavisApi(opts?: {
       addFolderMount: vi.fn(async () => mockSession.mounts[0]),
       updateFolderMountMode: vi.fn(async () => mockSession.mounts[0]),
       uploadFiles: vi.fn(async () => []),
+      removeUploadedFile: vi.fn(async () => ({ ok: true })),
+      uploadPastedFile: vi.fn(async () => ({
+        id: "up-paste",
+        name: "paste.png",
+        relativePath: "paste.png",
+        sizeBytes: 128,
+        mimeType: "image/png",
+        uploadedAt: "2026-12-16T00:00:00.000Z",
+      })),
+      regenerateTurn: vi.fn(async () => ({ ok: true })),
+      editAndResend: vi.fn(async () => ({ ok: true })),
+      steerMessage: vi.fn(async () => ({ ok: true, delivered: true })),
+      stopSubagent: vi.fn(async () => ({ ok: true })),
       listOutputs: vi.fn(async () => mockSession.outputs),
       readOutputPreview: vi.fn(async () => ({
         relativePath: "audit-report.md",
@@ -1041,6 +1055,13 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(await screen.findByTestId("mcp-empty-state")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("add-external-mcp-btn"));
+    fireEvent.click(screen.getByRole("button", { name: "Grafana" }));
+    expect(screen.getByDisplayValue("mcp-grafana")).toBeInTheDocument();
+    expect(screen.getByDisplayValue(/-t stdio --disable-write --enabled-tools search,datasource,prometheus,loki/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "GitHub" }));
+    expect(screen.getByDisplayValue("github-mcp-server")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("stdio --read-only --toolsets repos,issues,pull_requests")).toBeInTheDocument();
+    expect(api.mcp.addServer).not.toHaveBeenCalled();
     fireEvent.change(screen.getByPlaceholderText("服务名称（如 github）"), {
       target: { value: "github" },
     });
@@ -2300,6 +2321,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     await waitFor(() =>
       expect(useAppStore.getState().toastMessage).toContain("18.5K → 3.2K tokens"),
     );
+    expect(useAppStore.getState().activeSession?.contextTokens).toBe(3200);
 
     // Also works when user types /compact directly and presses Enter
     fireEvent.change(composer, { target: { value: "/compact" } });
@@ -2442,5 +2464,332 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
         }),
       ),
     );
+  });
+
+  it("guards ApprovalCard hotkeys behind open dialogs, forwards edited tool input JSON, and supports wide composer layout", async () => {
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    fireEvent.change(screen.getByTestId("cowork-composer"), {
+      target: { value: "执行脚本检查" },
+    });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument(),
+    );
+
+    // Wide-mode composer container uses responsive CSS variable class
+    const composerRoot = screen
+      .getByTestId("cowork-composer")
+      .closest(".cds-composer-surface");
+    expect(composerRoot).toHaveClass("max-w-[var(--navis-chat-max-w,760px)]");
+
+    act(() => {
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T12:00:00.000Z",
+        toolId: "tl-guard-1",
+        toolName: "Bash",
+        input: { command: "echo hi" },
+      });
+      emit({
+        type: "approval.requested",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T12:00:01.000Z",
+        approval: {
+          id: "apr-guard-1",
+          sessionId: "cw-demo-1",
+          requestId: "req-guard-1",
+          toolCallId: "tl-guard-1",
+          kind: "can_use_tool",
+          toolName: "Bash",
+          title: "确认执行 Bash 命令",
+          summary: "echo hi",
+          input: { command: "echo hi" },
+          riskLevel: "low",
+          createdAt: "2026-12-16T12:00:01.000Z",
+        },
+      });
+    });
+
+    expect(
+      await screen.findByTestId("approval-card-apr-guard-1"),
+    ).toBeInTheDocument();
+
+    // Open Settings modal -> global hotkeys (`1` / `Escape`) MUST NOT fire approval.decide!
+    fireEvent.click(screen.getByTestId("open-settings-btn"));
+    expect(await screen.findByTestId("settings-modal")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "1" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(api.approval.decide).not.toHaveBeenCalled();
+
+    // Pressing Escape closed Settings modal cleanly without deciding approval
+    await waitFor(() =>
+      expect(screen.queryByTestId("settings-modal")).not.toBeInTheDocument(),
+    );
+
+    // Inline JSON parameter editor -> forwards updatedInput on Allow
+    fireEvent.click(screen.getByTestId("approval-edit-input-toggle"));
+    fireEvent.change(screen.getByTestId("approval-edit-input-textarea"), {
+      target: { value: '{"command":"echo safe"}' },
+    });
+    fireEvent.click(screen.getByText("允许本次"));
+
+    await waitFor(() =>
+      expect(api.approval.decide).toHaveBeenCalledWith({
+        approvalId: "apr-guard-1",
+        decision: "allow",
+        reason: undefined,
+        updatedInput: { command: "echo safe" },
+      }),
+    );
+  });
+
+  it("sends only the queued snapshot and preserves later draft text and uploads", async () => {
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    window.navis = api;
+    render(<App />);
+    const input = await screen.findByTestId("cowork-composer");
+    await waitFor(() => expect(useAppStore.getState().initialized).toBe(true));
+    fireEvent.change(input, { target: { value: "first" } });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    const composer = screen.getByTestId("cowork-composer");
+    fireEvent.change(composer, { target: { value: "queued" } });
+    fireEvent.click(screen.getByTestId("cowork-queue-btn"));
+    fireEvent.change(composer, { target: { value: "draft" } });
+    fireEvent.paste(composer, {
+      clipboardData: { files: [new File(["x"], "paste.png", { type: "image/png" })] },
+    });
+    await waitFor(() => expect(api.cowork.uploadPastedFile).toHaveBeenCalledTimes(1));
+    const finish = () => emit({
+      type: "turn.done",
+      sessionId: "cw-demo-1",
+      timestamp: new Date().toISOString(),
+      durationMs: 10,
+      isError: false,
+    });
+    act(finish);
+    await waitFor(() => expect(api.cowork.sendMessage).toHaveBeenCalledTimes(2));
+    expect(api.cowork.sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ text: "queued", attachments: [] }),
+    );
+    expect(screen.getByTestId("cowork-composer")).toHaveValue("draft");
+    act(finish);
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    await waitFor(() => expect(api.cowork.sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ text: "draft", attachments: ["paste.png"] }),
+    ));
+    act(finish);
+  });
+
+  it("waits for steering acknowledgement before automatically sending a queued message", async () => {
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    let acknowledge!: (result: { ok: boolean; delivered: boolean }) => void;
+    vi.mocked(api.cowork.steerMessage).mockImplementationOnce(
+      () => new Promise((resolve) => { acknowledge = resolve; }),
+    );
+    window.navis = api;
+    render(<App />);
+    await waitFor(() => expect(useAppStore.getState().initialized).toBe(true));
+    fireEvent.change(screen.getByTestId("cowork-composer"), { target: { value: "first" } });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    fireEvent.change(screen.getByTestId("cowork-composer"), { target: { value: "queued" } });
+    fireEvent.click(screen.getByTestId("cowork-queue-btn"));
+    const steer = screen.getByLabelText("立即补充指令");
+    fireEvent.click(steer);
+    expect(steer).toBeDisabled();
+    act(() => emit({
+      type: "turn.done",
+      sessionId: "cw-demo-1",
+      timestamp: new Date().toISOString(),
+      durationMs: 10,
+      isError: false,
+    }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      acknowledge({ ok: true, delivered: true });
+    });
+    expect(screen.queryByTestId("composer-queue-bar")).toBeNull();
+    expect(api.cowork.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("dequeues for the originating session after leaving Cowork", async () => {
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    window.navis = api;
+    render(<App />);
+    await waitFor(() => expect(useAppStore.getState().initialized).toBe(true));
+    fireEvent.change(screen.getByTestId("cowork-composer"), { target: { value: "first" } });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    fireEvent.change(screen.getByTestId("cowork-composer"), { target: { value: "queued" } });
+    fireEvent.click(screen.getByTestId("cowork-queue-btn"));
+    act(() => useAppStore.getState().setActiveView("skills-mcp"));
+    expect(screen.queryByTestId("cowork-composer")).toBeNull();
+    const finish = () => emit({
+      type: "turn.done",
+      sessionId: "cw-demo-1",
+      timestamp: new Date().toISOString(),
+      durationMs: 10,
+      isError: false,
+    });
+    act(finish);
+    await waitFor(() => expect(api.cowork.sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sessionId: "cw-demo-1", text: "queued" }),
+    ));
+    act(finish);
+  });
+
+  it("supports attachment removal, active-turn steer/queue buttons, Context gauge, and MessageBranch after regenerate", async () => {
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(useAppStore.getState().initialized).toBe(true),
+    );
+
+    // Seed an uploaded attachment into session & trigger scoped removal
+    act(() => {
+      useAppStore.setState((s) => ({
+        activeSession: s.activeSession
+          ? {
+              ...s.activeSession,
+              uploads: [
+                {
+                  id: "up-1",
+                  name: "debug.log",
+                  relativePath: "debug.log",
+                  mimeType: "text/plain",
+                  sizeBytes: 512,
+                  uploadedAt: "2026-12-16T12:00:00.000Z",
+                },
+              ],
+            }
+          : null,
+      }));
+    });
+
+    vi.mocked(api.cowork.removeUploadedFile).mockResolvedValueOnce({ ok: false });
+    await act(async () => {
+      expect(
+        await useAppStore.getState().removeUploadedFile("cw-demo-1", "debug.log"),
+      ).toBe(false);
+    });
+    expect(useAppStore.getState().toastMessage).toBe("移除附件失败");
+    expect(useAppStore.getState().activeSession?.uploads[0]?.name).toBe("debug.log");
+
+    // Send first prompt -> while running, typing shows Steer & Queue buttons
+    fireEvent.change(screen.getByTestId("cowork-composer"), {
+      target: { value: "分析集群问题" },
+    });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument(),
+    );
+
+    fireEvent.change(screen.getByTestId("cowork-composer"), {
+      target: { value: "请优先排查 ingress" },
+    });
+    const steerBtn = screen.getByTestId("cowork-steer-btn");
+    expect(screen.getByTestId("cowork-queue-btn")).toBeInTheDocument();
+    fireEvent.click(steerBtn);
+    await waitFor(() =>
+      expect(api.cowork.steerMessage).toHaveBeenCalledWith({
+        sessionId: "cw-demo-1",
+        text: "请优先排查 ingress",
+        attachments: undefined,
+        interrupt: false,
+      }),
+    );
+
+    // Complete first turn with token metadata -> Context gauge becomes visible
+    act(() => {
+      emit({
+        type: "user.steered",
+        sessionId: "cw-demo-1",
+        entryId: "msg-steer-1",
+        timestamp: "2026-12-16T12:00:59.000Z",
+        text: "请优先排查 ingress",
+      });
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T12:01:00.000Z",
+        delta: "初步结论：Ingress 正常。",
+      });
+      emit({
+        type: "turn.done",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T12:01:02.000Z",
+        durationMs: 2000,
+        inputTokens: 335553,
+        outputTokens: 3763,
+        cacheReadTokens: 231296,
+        reasoningTokens: 1474,
+        contextWindow: 1000000,
+        contextTokens: 119807,
+        model: "claude-sonnet-4-5",
+        isError: false,
+      });
+    });
+
+    expect(
+      await screen.findByTestId("composer-context-gauge"),
+    ).toHaveTextContent("12%");
+
+    // Regenerate first response -> invokes cowork.regenerateTurn & displays MessageBranch (2 of 2)
+    const actionsBar = screen.getByTestId("message-actions");
+    const retryBtn = Array.from(actionsBar.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("重试"),
+    )!;
+    fireEvent.click(retryBtn);
+
+    await waitFor(() =>
+      expect(api.cowork.regenerateTurn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: "cw-demo-1",
+          fromTimelineEntryId: "msg-steer-1",
+        }),
+      ),
+    );
+
+    act(() => {
+      emit({
+        type: "text.delta",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T12:02:00.000Z",
+        delta: "重新生成结论：Ingress 与 CoreDNS 均正常。",
+      });
+      emit({
+        type: "turn.done",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T12:02:02.000Z",
+        durationMs: 2000,
+        inputTokens: 335553,
+        outputTokens: 3763,
+        contextWindow: 1000000,
+        isError: false,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("cowork-timeline")).toHaveTextContent("2 of 2");
+    });
+    // Legacy turns have aggregate usage but no last-request footprint.
+    expect(screen.getByTestId("composer-context-gauge")).toHaveTextContent("用量");
+
+    // Trigger uploaded file removal store action directly to verify IPC dispatch
+    await act(async () => {
+      await useAppStore.getState().removeUploadedFile("cw-demo-1", "debug.log");
+    });
+    expect(api.cowork.removeUploadedFile).toHaveBeenCalledWith({
+      sessionId: "cw-demo-1",
+      filename: "debug.log",
+    });
   });
 });

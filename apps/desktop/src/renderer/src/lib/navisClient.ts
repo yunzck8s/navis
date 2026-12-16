@@ -20,6 +20,7 @@ const noopFallback: NavisPreloadApi = {
       material: "none",
     }),
     openPath: async () => ({ ok: false, error: "当前为预览模式，无法打开本地路径" }),
+    openExternal: async () => ({ ok: false, error: "当前为预览模式，无法打开外部链接" }),
     selectFolder: async () => null,
     selectFiles: async () => [],
     getPathForFile: (file) => file.path ?? "",
@@ -49,6 +50,14 @@ const noopFallback: NavisPreloadApi = {
       throw new Error("未检测到桌面端通信通道");
     },
     uploadFiles: async () => [],
+    removeUploadedFile: async () => ({ ok: false }),
+    uploadPastedFile: async () => {
+      throw new Error("未检测到桌面端通信通道");
+    },
+    regenerateTurn: async () => ({ ok: false }),
+    editAndResend: async () => ({ ok: false }),
+    steerMessage: async () => ({ ok: false, delivered: false }),
+    stopSubagent: async () => ({ ok: false }),
     listOutputs: async () => [],
     readOutputPreview: async () => {
       throw new Error("未检测到桌面端通信通道");
@@ -482,7 +491,7 @@ const noopFallback: NavisPreloadApi = {
 };
 
 export function getNavisApi(): NavisPreloadApi {
-  const bridge = window.navis;
+  const bridge = (window as unknown as { navis?: NavisPreloadApi }).navis;
   if (!bridge) {
     return noopFallback;
   }

@@ -1,7 +1,40 @@
 @import "tailwindcss";
 @import "dockview-react/dist/styles/dockview.css";
+@import "katex/dist/katex.min.css";
+
+@source "../../../../../../node_modules/streamdown/dist/*.js";
+@source "../../../../../../node_modules/@streamdown/code/dist/*.js";
+@source "../../../../../../node_modules/@streamdown/mermaid/dist/*.js";
+@source "../../../../../../node_modules/@streamdown/math/dist/*.js";
+@source "../../../../../../node_modules/@streamdown/cjk/dist/*.js";
 
 @custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--bg-canvas);
+  --color-foreground: var(--text-primary);
+  --color-card: var(--bg-elevated);
+  --color-card-foreground: var(--text-primary);
+  --color-popover: var(--bg-popover);
+  --color-popover-foreground: var(--text-primary);
+  --color-primary: var(--accent);
+  --color-primary-foreground: #ffffff;
+  --color-secondary: var(--bg-elevated-hover);
+  --color-secondary-foreground: var(--text-primary);
+  --color-muted: var(--bg-code);
+  --color-muted-foreground: var(--text-secondary);
+  --color-accent: var(--bg-hover);
+  --color-accent-foreground: var(--text-primary);
+  --color-destructive: var(--danger);
+  --color-destructive-foreground: #ffffff;
+  --color-border: var(--border-default);
+  --color-input: var(--border-default);
+  --color-ring: var(--accent);
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+}
 
 /* -------------------------------------------------------------------------- */
 /*  Navis Editorial Slate × Claude Desktop (CDS) Motion & Surface Tokens      */
@@ -835,14 +868,126 @@ aside:hover .df-sidebar-hover-reveal,
   animation: cds-cursor-blink 0.9s ease-in-out infinite;
 }
 
-/* Assistant Optical Alignment (--cds-assistant-message-text-inset & stop) */
-.cds-assistant-prose {
-  padding-left: 4px;
-  padding-right: clamp(0px, (100% - 384px) * 0.12, 42px);
+.navis-chat-log {
+  container-type: inline-size;
 }
-.cds-prose-full {
-  margin-left: -4px;
-  margin-right: calc(-1 * clamp(0px, (100% - 384px) * 0.12, 42px));
+@container (min-width: 1320px) {
+  .navis-scroll-latest { left: calc(50% + 632px); }
+}
+
+/* Measure the actual conversation pane, excluding the sidebar and inspector. */
+.navis-chat-log [data-cds="AssistantMessage"] > .navis-streamdown {
+  --data-gutter: min(0px, (100% - min(1200px, 100cqi - 4rem)) / 2);
+}
+.navis-streamdown > div > :is(.navis-table-layout, div:has(> [data-streamdown="code-block"])) {
+  margin-inline: var(--data-gutter, 0px);
+}
+.navis-streamdown > div > div > [data-streamdown="code-block"],
+.navis-table-layout > [data-streamdown="table-wrapper"] {
+  width: fit-content;
+  min-width: min(100%, var(--navis-chat-max-w, 760px));
+  max-width: 100%;
+  margin-inline: auto;
+}
+.navis-table-layout > [data-streamdown="table-wrapper"] {
+  position: relative;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.navis-table-layout [data-streamdown="table-wrapper"] > div:first-child:not(:only-child) {
+  position: absolute;
+  inset: auto 0 calc(100% - 8px) auto;
+  z-index: 1;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-popover);
+}
+@media (hover: hover) {
+  .navis-table-layout:not(:hover, :focus-within) [data-streamdown="table-wrapper"] > div:first-child:not(:only-child) {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+.navis-table-layout [data-streamdown="table-wrapper"] > div:last-child {
+  border-color: var(--border-machined);
+  border-radius: 10px;
+}
+.navis-table-layout table {
+  width: max-content;
+  min-width: 100%;
+  font-size: 13.5px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+.navis-table-layout :is(th, td) {
+  max-width: 32ch;
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  white-space: normal;
+}
+.navis-table-layout th {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.navis-streamdown { color: var(--text-primary); }
+.navis-streamdown.navis-progress-note {
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+.navis-streamdown :is(h1, h2, h3, h4) {
+  margin-block: 1.2em 0.45em;
+  font-size: 1.1em;
+  line-height: 1.4;
+  font-weight: 600;
+}
+.navis-streamdown h1 { font-size: 1.4em; }
+.navis-streamdown h2 { font-size: 1.25em; }
+.navis-streamdown > div > :first-child { margin-top: 0; }
+.navis-streamdown > div > :last-child { margin-bottom: 0; }
+.navis-streamdown :is(ul, ol) {
+  list-style-position: outside;
+  padding-inline-start: 1.45em;
+}
+.navis-streamdown li {
+  padding-block: 0.15em;
+  padding-inline-start: 0.2em;
+}
+.navis-streamdown li::marker { color: var(--text-secondary); }
+.navis-streamdown li:has(> input[type="checkbox"]) { list-style: none; }
+.navis-streamdown :is(p, li) { overflow-wrap: anywhere; }
+
+/* Streamdown 2.x Navis typography & code-wrap overrides */
+.navis-streamdown [data-streamdown="code-block"] {
+  border-color: var(--border-machined);
+  background-color: var(--bg-code);
+}
+.navis-streamdown [data-streamdown="code-block-header"] {
+  color: var(--text-secondary);
+}
+.navis-streamdown.navis-code-wrap pre,
+.navis-streamdown.navis-code-wrap code,
+.navis-code-wrap pre,
+.navis-code-wrap code {
+  white-space: pre-wrap !important;
+  word-break: break-word !important;
+}
+.navis-streamdown [data-streamdown="inline-code"] {
+  background-color: var(--bg-hover);
+  border-radius: 5px;
+  font-weight: 450;
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  font-size: 0.87em;
+  padding: 0.1em 0.38em;
+}
+.navis-streamdown [data-streamdown="blockquote"] {
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+  padding-left: 0.9em;
 }
 
 .cds-shimmer-text {

@@ -80,9 +80,13 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 	// 1. k8s_list_clusters
 	type listClustersIn struct {
 		Status string `json:"status,omitempty" jsonschema:"Optional cluster status filter"`
+		Limit  int    `json:"limit,omitempty" jsonschema:"Page size 1-100 (default 8)"`
+		Cursor string `json:"cursor,omitempty" jsonschema:"Copy nextCursor with the same filters for the next page"`
 	}
 	type listClustersOut struct {
-		Clusters []types.ClusterSummary `json:"clusters"`
+		Total      int          `json:"total"`
+		NextCursor string       `json:"nextCursor,omitempty"`
+		Clusters   []clusterRow `json:"clusters"`
 	}
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "k8s_list_clusters",
@@ -95,34 +99,36 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 				return "", errors.New("kubernetes cluster provider not configured")
 			}
 			all := s.k8s.Clusters.ListClusterSummaries()
-			filtered := make([]types.ClusterSummary, 0, len(all))
+			filtered := make([]clusterRow, 0, len(all))
 			statusFilter := strings.TrimSpace(in.Status)
 			for _, c := range all {
 				if statusFilter == "" || string(c.Status) == statusFilter {
-					filtered = append(filtered, c)
+					filtered = append(filtered, clusterRow{
+						ID: c.ID, Name: c.Name, Alias: c.Alias, ContextName: c.ContextName,
+						ServerURL: c.ServerURL, Status: c.Status, K8sVersion: c.K8sVersion, NodeCount: c.NodeCount,
+					})
 				}
 			}
-			out.Clusters = filtered
-			return fmt.Sprintf("listed %d clusters", len(filtered)), nil
+			if in.Limit == 0 {
+				in.Limit = 8
+			}
+			page, next, err := listPage(filtered, in.Limit, in.Cursor, func(c clusterRow) string { return c.ID })
+			if err != nil {
+				return "", err
+			}
+			out = listClustersOut{Total: len(filtered), NextCursor: next, Clusters: page}
+			return fmt.Sprintf("listed %d of %d clusters", len(page), len(filtered)), nil
 		})
 		return nil, out, err
 	})
 
 	// 2. k8s_list_resources
-	type listResourcesIn struct {
-		ClusterID  string   `json:"clusterId" jsonschema:"Target Kubernetes cluster ID"`
-		GVR        string   `json:"gvr" jsonschema:"Group/Version/Resource key (e.g. v1/pods, apps/v1/deployments)"`
-		Namespaces []string `json:"namespaces,omitempty" jsonschema:"Optional namespace filter list"`
-	}
-	type listResourcesOut struct {
-		Items []types.CompactItem `json:"items"`
-	}
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "k8s_list_resources",
-		Description: "List Kubernetes resources in a cluster by GVR as compact items (Secret values are always masked).",
+		Description: "List Kubernetes resource summaries by GVR. Follow nextCursor for more. Use detail=full for list metadata or k8s_get_resource for a single manifest. Secret values are always masked here.",
 		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *sdk.CallToolRequest, in listResourcesIn) (*sdk.CallToolResult, listResourcesOut, error) {
-		var out listResourcesOut
+	}, func(ctx context.Context, _ *sdk.CallToolRequest, in resourceListRequest) (*sdk.CallToolResult, resourceListResult, error) {
+		var out resourceListResult
 		_, err := s.gate.Execute(ctx, SessionIDFromContext(ctx), "k8s_list_resources", fmt.Sprintf("List %s on cluster %s", in.GVR, in.ClusterID), in, func(ctx context.Context) (string, error) {
 			if s.k8s == nil || s.k8s.Watcher == nil {
 				return "", errors.New("kubernetes watch provider not configured")
@@ -137,20 +143,22 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 			if len(in.Namespaces) > 0 {
 				gvr.Namespaced = true
 			}
-			items, err := s.k8s.Watcher.ListResources(ctx, in.ClusterID, gvr, in.Namespaces)
+			items, err := in.list(ctx, s.k8s.Watcher, gvr)
 			if err != nil {
 				return "", err
 			}
-			if items == nil {
-				items = []types.CompactItem{}
+			page, next, err := listPage(items, in.Limit, in.Cursor, func(item types.CompactItem) string {
+				return item.Namespace + "/" + item.Name
+			})
+			if err != nil {
+				return "", err
 			}
-			for i := range items {
-				if gvr.String() == "v1/secrets" || strings.EqualFold(items[i].Kind, "Secret") {
-					items[i].Annotations = watch.StripSensitiveSecretAnnotations(items[i].Annotations)
-				}
+			out.Total, out.NextCursor = len(items), next
+			out.Items = make([]any, len(page))
+			for i, item := range page {
+				out.Items[i] = resourceRow(item, gvr.String(), in.Detail)
 			}
-			out.Items = items
-			return fmt.Sprintf("listed %d %s items", len(items), gvr.String()), nil
+			return fmt.Sprintf("listed %d of %d %s items", len(page), len(items), gvr.String()), nil
 		})
 		return nil, out, err
 	})
@@ -232,15 +240,17 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 		Namespace string `json:"namespace" jsonschema:"Pod namespace"`
 		Pod       string `json:"pod" jsonschema:"Pod name"`
 		Container string `json:"container,omitempty" jsonschema:"Optional container name"`
-		TailLines int64  `json:"tailLines,omitempty" jsonschema:"Tail line count (default 200, max 2000)"`
+		TailLines int64  `json:"tailLines,omitempty" jsonschema:"Merged tail line count (default 50, max 500)"`
 		Previous  bool   `json:"previous,omitempty" jsonschema:"Read logs from previously terminated container"`
 	}
 	type getPodLogsOut struct {
-		Entries []types.LogEntry `json:"entries"`
+		Entries   []types.LogEntry `json:"entries"`
+		TailLines int64            `json:"tailLines"`
+		Truncated bool             `json:"truncated"`
 	}
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "k8s_get_pod_logs",
-		Description: "Fetch recent merged logs for one or all containers in a Kubernetes Pod.",
+		Description: "Fetch a merged Pod log tail (up to 24 KiB of entries). Narrow by container for detail. Use previous for the last terminated instance.",
 		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in getPodLogsIn) (*sdk.CallToolResult, getPodLogsOut, error) {
 		var out getPodLogsOut
@@ -248,22 +258,14 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 			if s.k8s == nil || s.k8s.Logs == nil {
 				return "", errors.New("kubernetes log streamer not configured")
 			}
-			tail := in.TailLines
-			if tail <= 0 {
-				tail = 200
-			}
-			if tail > 2000 {
-				tail = 2000
-			}
-			entries, err := s.k8s.Logs.FetchRecentLogs(ctx, in.ClusterID, in.Namespace, in.Pod, in.Container, tail, in.Previous)
+			out.TailLines = logTailLimit(in.TailLines)
+			// One extra line distinguishes an exact fit from a clipped tail.
+			entries, err := s.k8s.Logs.FetchRecentLogs(ctx, in.ClusterID, in.Namespace, in.Pod, in.Container, out.TailLines+1, in.Previous)
 			if err != nil {
 				return "", err
 			}
-			if entries == nil {
-				entries = []types.LogEntry{}
-			}
-			out.Entries = entries
-			return fmt.Sprintf("fetched %d log lines from %s/%s", len(entries), in.Namespace, in.Pod), nil
+			out.Entries, out.Truncated = compactLogTail(entries, out.TailLines)
+			return fmt.Sprintf("fetched %d log lines from %s/%s", len(out.Entries), in.Namespace, in.Pod), nil
 		})
 		return nil, out, err
 	})
@@ -274,13 +276,17 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 		Namespace   string `json:"namespace,omitempty" jsonschema:"Optional namespace filter"`
 		ObjectName  string `json:"objectName,omitempty" jsonschema:"Optional involvedObject name filter"`
 		OnlyWarning bool   `json:"onlyWarning,omitempty" jsonschema:"Return only Warning events"`
+		Limit       int    `json:"limit,omitempty" jsonschema:"Page size (default 25, max 100)"`
+		Cursor      string `json:"cursor,omitempty" jsonschema:"Previous nextCursor with the same filters"`
 	}
 	type getEventsOut struct {
-		Events []types.CompactItem `json:"events"`
+		Events     []eventSummary `json:"events"`
+		Total      int            `json:"total"`
+		NextCursor string         `json:"nextCursor,omitempty"`
 	}
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "k8s_get_events",
-		Description: "List Kubernetes events in a cluster or namespace, optionally filtered by involved object name or Warning type.",
+		Description: "List recent event summaries newest first. For full details, call k8s_get_resource with gvr v1/events, namespace and event name.",
 		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in getEventsIn) (*sdk.CallToolResult, getEventsOut, error) {
 		var out getEventsOut
@@ -304,7 +310,7 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 				return "", err
 			}
 			objNeedle := strings.ToLower(strings.TrimSpace(in.ObjectName))
-			filtered := make([]types.CompactItem, 0, len(all))
+			filtered := make([]eventSummary, 0, len(all))
 			for _, ev := range all {
 				if in.OnlyWarning && ev.Status != "Warning" {
 					continue
@@ -316,10 +322,14 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 						continue
 					}
 				}
-				filtered = append(filtered, ev)
+				filtered = append(filtered, summarizeEvent(ev))
 			}
-			out.Events = filtered
-			return fmt.Sprintf("fetched %d events", len(filtered)), nil
+			out.Total = len(filtered)
+			out.Events, out.NextCursor, err = listPage(filtered, in.Limit, in.Cursor, eventSummaryKey)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("fetched %d of %d events", len(out.Events), out.Total), nil
 		})
 		return nil, out, err
 	})

@@ -1,4 +1,8 @@
-import { Suspense, lazy, useEffect, useState } from "react";
+import type {
+  ApprovalDecision,
+  PendingApproval,
+  PendingDialog,
+} from "@navis/ipc-contract";
 import {
   Check,
   CheckCheck,
@@ -7,16 +11,14 @@ import {
   FileDiff,
   HelpCircle,
   Hexagon,
+  Pencil,
   ShieldAlert,
   ShieldOff,
   TriangleAlert,
 } from "lucide-react";
-import type {
-  ApprovalDecision,
-  PendingApproval,
-  PendingDialog,
-} from "@navis/ipc-contract";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { formatToolAction } from "../lib/modelConfig";
+import { useAppStore } from "../store/useAppStore";
 
 const LazyMonacoDiffModal = lazy(() =>
   import("./k8s/YamlEditorTab").then((m) => ({
@@ -31,7 +33,21 @@ interface ApprovalCardProps {
     approvalId: string,
     decision: ApprovalDecision,
     reason?: string,
+    updatedInput?: Record<string, unknown>,
   ) => void;
+}
+
+function isInteractiveFocusedElement(el: Element | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  const tag = el.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    tag === "BUTTON" ||
+    tag === "A" ||
+    el.isContentEditable
+  );
 }
 
 export function ApprovalCard({
@@ -42,33 +58,94 @@ export function ApprovalCard({
   const [denyReason, setDenyReason] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(Boolean(approval.diffPreview));
   const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [editInputOpen, setEditInputOpen] = useState(false);
+  const [editedInputText, setEditedInputText] = useState(() =>
+    JSON.stringify(approval.input ?? {}, null, 2),
+  );
+  const [editInputError, setEditInputError] = useState<string | null>(null);
   const isRwdUpgrade = approval.kind === "upgrade_rwd";
+  const isCanUseTool = approval.kind === "can_use_tool";
   const isDestructive = approval.riskLevel === "destructive";
   const isHigh = approval.riskLevel === "high" || isDestructive;
 
   useEffect(() => {
+    setEditInputOpen(false);
+    setEditedInputText(JSON.stringify(approval.input ?? {}, null, 2));
+    setEditInputError(null);
+  }, [approval.id, approval.input]);
+
+  const resolveUpdatedInput = (): {
+    ok: boolean;
+    value?: Record<string, unknown>;
+  } => {
+    if (!editInputOpen || !isCanUseTool) return { ok: true };
+    try {
+      const parsed: unknown = JSON.parse(editedInputText);
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
+        setEditInputError("参数必须是有效的 JSON 对象");
+        return { ok: false };
+      }
+      setEditInputError(null);
+      return { ok: true, value: parsed as Record<string, unknown> };
+    } catch {
+      setEditInputError("JSON 语法无效，请检查后重试");
+      return { ok: false };
+    }
+  };
+
+  const handleAllow = (decision: "allow" | "allow_always") => {
+    const resolved = resolveUpdatedInput();
+    if (!resolved.ok) return;
+    if (resolved.value) {
+      onDecide(approval.id, decision, undefined, resolved.value);
+    } else {
+      onDecide(approval.id, decision);
+    }
+  };
+
+  const latestShortcutHandlersRef = useRef<{
+    handleAllow: (decision: "allow" | "allow_always") => void;
+    onDeny: () => void;
+  }>({
+    handleAllow: () => undefined,
+    onDeny: () => undefined,
+  });
+  latestShortcutHandlersRef.current = {
+    handleAllow,
+    onDeny: () => onDecide(approval.id, "deny", denyReason.trim() || undefined),
+  };
+
+  useEffect(() => {
     if (!isPrimary || isRwdUpgrade || diffModalOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      const { settingsOpen, commandPaletteOpen, previewModalOpen } =
+        useAppStore.getState();
+      if (settingsOpen || commandPaletteOpen || previewModalOpen) return;
+      if (document.querySelector('[role="dialog"]')) return;
+
       if (e.key === "Escape") {
         e.preventDefault();
-        onDecide(approval.id, "deny", denyReason.trim() || undefined);
+        latestShortcutHandlersRef.current.onDeny();
         return;
       }
-      const tag = (document.activeElement as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      if (isInteractiveFocusedElement(document.activeElement)) {
         return;
       }
       if (e.key === "1" || e.key === "Enter") {
         e.preventDefault();
-        onDecide(approval.id, "allow");
+        latestShortcutHandlersRef.current.handleAllow("allow");
       } else if (e.key === "2" && !isDestructive) {
         e.preventDefault();
-        onDecide(approval.id, "allow_always");
+        latestShortcutHandlersRef.current.handleAllow("allow_always");
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [approval.id, denyReason, diffModalOpen, isDestructive, isPrimary, isRwdUpgrade, onDecide]);
+  }, [diffModalOpen, isDestructive, isPrimary, isRwdUpgrade]);
 
   const kindLabel =
     approval.kind === "mcp_mutating"
@@ -79,11 +156,13 @@ export function ApprovalCard({
 
   return (
     <div
+      role="alertdialog"
+      aria-label={approval.title}
       data-testid={`approval-card-${approval.id}`}
-      className="rounded-2xl border p-4 transition-all"
+      className="rounded-xl border p-4 transition-all"
       style={{
         backgroundColor: "var(--bg-elevated)",
-        borderColor: "var(--border-machined)",
+        borderColor: isHigh ? "var(--danger)" : "var(--border-machined)",
         boxShadow: "var(--specular-top), var(--shadow-popover)",
       }}
     >
@@ -179,21 +258,77 @@ export function ApprovalCard({
                 </span>
               </button>
 
-              {approval.diffPreview && (
-                <button
-                  type="button"
-                  onClick={() => setDiffModalOpen(true)}
-                  className="cds-ghost-btn inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium"
-                  style={{
-                    borderColor: "var(--border-default)",
-                    color: "var(--accent)",
-                  }}
-                >
-                  <FileDiff className="size-3" />
-                  <span>View Full Diff (Monaco)</span>
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {isCanUseTool && (
+                  <button
+                    type="button"
+                    data-testid="approval-edit-input-toggle"
+                    onClick={() => {
+                      setEditInputOpen((v) => !v);
+                      setEditInputError(null);
+                    }}
+                    className="cds-ghost-btn inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                    style={{
+                      borderColor: editInputOpen
+                        ? "var(--accent)"
+                        : "var(--border-default)",
+                      color: editInputOpen
+                        ? "var(--accent)"
+                        : "var(--text-secondary)",
+                    }}
+                  >
+                    <Pencil className="size-3" />
+                    <span>{editInputOpen ? "取消编辑" : "编辑参数"}</span>
+                  </button>
+                )}
+
+                {approval.diffPreview && (
+                  <button
+                    type="button"
+                    onClick={() => setDiffModalOpen(true)}
+                    className="cds-ghost-btn inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                    style={{
+                      borderColor: "var(--border-default)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <FileDiff className="size-3" />
+                    <span>查看完整对比 (Monaco)</span>
+                  </button>
+                )}
+              </div>
             </div>
+
+            {editInputOpen && isCanUseTool && (
+              <div className="mt-2 space-y-1.5">
+                <textarea
+                  data-testid="approval-edit-input-textarea"
+                  value={editedInputText}
+                  onChange={(e) => {
+                    setEditedInputText(e.target.value);
+                    if (editInputError) setEditInputError(null);
+                  }}
+                  rows={5}
+                  spellCheck={false}
+                  className="w-full rounded-xl border p-2.5 font-mono text-[11.5px] leading-relaxed outline-none select-text"
+                  style={{
+                    backgroundColor: "var(--bg-code)",
+                    borderColor: editInputError
+                      ? "var(--danger)"
+                      : "var(--border-default)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+                {editInputError && (
+                  <p
+                    className="text-[11px] font-medium"
+                    style={{ color: "var(--danger)" }}
+                  >
+                    {editInputError}
+                  </p>
+                )}
+              </div>
+            )}
 
             {detailsOpen && (
               <pre
@@ -253,7 +388,7 @@ export function ApprovalCard({
               <>
                 <button
                   type="button"
-                  onClick={() => onDecide(approval.id, "allow")}
+                  onClick={() => handleAllow("allow")}
                   className="navis-accent-btn flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium"
                 >
                   <Check className="size-3.5" />
@@ -267,7 +402,7 @@ export function ApprovalCard({
                 {!isDestructive && (
                   <button
                     type="button"
-                    onClick={() => onDecide(approval.id, "allow_always")}
+                    onClick={() => handleAllow("allow_always")}
                     className="cds-ghost-btn flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
                     style={{
                       borderColor: "var(--border-machined)",

@@ -3,8 +3,8 @@ import { type ToolSet, tool } from "ai";
 import { z } from "zod";
 import type { SessionApprovalGate } from "./approvalGate.js";
 import { ExecutionAccessError } from "./executionBackend.js";
+import { kubectlSetupCommand } from "./vmKubectl.js";
 import {
-  evaluateToolRisk,
   isSafeReadOnlyBashCommand,
   SENSITIVE_PATH_PATTERN,
   type ToolPolicyContext,
@@ -17,7 +17,7 @@ import type {
 
 export interface BuiltinToolsOptions {
   backend: ExecutionBackend;
-  getPolicyContext: () => ToolPolicyContext;
+  getPolicyContext?: () => ToolPolicyContext;
   approvalGate?: SessionApprovalGate;
   runSubagent?: (request: SubagentRunRequest) => Promise<SubagentRunResult>;
   stopSubagent?: (taskId: string) => { stopped: boolean; taskId: string };
@@ -39,24 +39,8 @@ function formatAccessError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object"
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
 export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
-  const { backend, getPolicyContext } = opts;
-
-  const needsApprovalFor = (toolName: string) => {
-    return (input: unknown, callOpts: { toolCallId: string }): boolean => {
-      const ctx = getPolicyContext();
-      if (ctx.resumingApprovedToolCallIds?.has(callOpts.toolCallId)) {
-        return true;
-      }
-      return evaluateToolRisk(toolName, asRecord(input), ctx).needsApproval;
-    };
-  };
+  const { backend } = opts;
 
   const readTool = tool({
     description:
@@ -80,7 +64,6 @@ export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
         .optional()
         .describe("Maximum number of lines to return (default 500)"),
     }),
-    needsApproval: opts.readOnlyOnly ? false : needsApprovalFor("Read"),
     execute: async (input) => {
       if (opts.readOnlyOnly && SENSITIVE_PATH_PATTERN.test(input.file_path)) {
         throw new Error(
@@ -127,7 +110,6 @@ export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
         .describe("Optional directory to search within"),
       limit: z.number().int().min(1).max(1000).optional(),
     }),
-    needsApproval: opts.readOnlyOnly ? false : needsApprovalFor("Glob"),
     execute: async (input, { abortSignal }) => {
       if (
         opts.readOnlyOnly &&
@@ -171,7 +153,6 @@ export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
       case_insensitive: z.boolean().optional(),
       limit: z.number().int().min(1).max(500).optional(),
     }),
-    needsApproval: opts.readOnlyOnly ? false : needsApprovalFor("Grep"),
     execute: async (input, { abortSignal }) => {
       if (
         opts.readOnlyOnly &&
@@ -204,7 +185,9 @@ export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
   const bashTool = tool({
     description: opts.readOnlyOnly
       ? "Run strictly read-only inspection shell commands inside the session workspace."
-      : "Run a shell command inside the session workspace (or Micro-VM when VM mode is active).",
+      : backend.mode === "vm"
+        ? "Run a command in the Micro-VM. Prefer Kubernetes MCP for cluster access. If kubectl is needed, check kubectl version --client first. If missing, run exactly navis-ensure-kubectl vX.Y.Z with a compatible release to install a SHA-256 verified client. Use the returned absolute path. Use only an explicitly authorized VM context. If unavailable, use MCP. Never copy host credentials."
+        : "Run a command on the local host. Use Kubernetes MCP for cluster access. Do not auto-install tools on the host.",
     inputSchema: z.object({
       command: z.string().min(1).describe("Shell command to execute"),
       cwd: z
@@ -213,8 +196,15 @@ export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
         .describe("Optional working directory inside the workspace/mounts"),
       timeout_ms: z.number().int().min(1000).max(300_000).optional(),
     }),
-    needsApproval: opts.readOnlyOnly ? false : needsApprovalFor("Bash"),
     execute: async (input, { abortSignal }) => {
+      if (/^navis-ensure-kubectl\b/.test(input.command.trim())) {
+        if (backend.mode !== "vm" || opts.readOnlyOnly) {
+          throw new Error("kubectl setup requires a writable Micro-VM session");
+        }
+        if (!kubectlSetupCommand.test(input.command.trim())) {
+          throw new Error("Expected a standalone navis-ensure-kubectl vX.Y.Z command");
+        }
+      }
       if (opts.readOnlyOnly && !isSafeReadOnlyBashCommand(input.command)) {
         throw new Error(
           `Read-only subagent rejected non-read-only command: ${input.command}`,
@@ -263,7 +253,6 @@ export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
           .describe("Target file path inside outputs/ or a writable mount"),
         content: z.string().describe("Full UTF-8 text content to write"),
       }),
-      needsApproval: needsApprovalFor("Write"),
       execute: async (input) => {
         try {
           const res = await backend.writeFile(input.file_path, input.content);
@@ -289,7 +278,6 @@ export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
           .optional()
           .describe("Replace every occurrence instead of requiring a unique match"),
       }),
-      needsApproval: needsApprovalFor("Edit"),
       execute: async (input) => {
         try {
           const existing = await backend.readFile(input.file_path);
@@ -349,7 +337,6 @@ export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
           allow_custom_text: z.boolean().optional(),
           multi_select: z.boolean().optional(),
         }),
-        needsApproval: false,
         execute: async (input, { abortSignal }) => {
           const answer = await gate.requestDialog(
             {
@@ -397,7 +384,6 @@ export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
             .default("General")
             .describe("Subagent role controlling model routing and tool permissions"),
         }),
-        needsApproval: false,
         execute: async (input, { toolCallId, abortSignal }) => {
           const result = await runSubagent({
             description: input.description,
@@ -418,7 +404,6 @@ export function createBuiltinTools(opts: BuiltinToolsOptions): ToolSet {
         inputSchema: z.object({
           task_id: z.string().min(1).describe("The subagent taskId to cancel"),
         }),
-        needsApproval: false,
         execute: async (input) => {
           const res = stopSubagent(input.task_id);
           return JSON.stringify(res);

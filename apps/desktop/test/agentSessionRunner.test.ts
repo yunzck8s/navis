@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import type { CoworkEvent } from "@navis/ipc-contract";
 import type { ModelMessage } from "ai";
-import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
+import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAgentRuntimeWorkerController } from "../src/workers/agentRuntimeWorker.js";
+import { createStreamToolApproval } from "../src/workers/agent/approvalGate.js";
+import { validateExternalUrl } from "../src/main/ipcHandlers.js";
 import {
   findSafeCompactionSplitIndex,
   softPruneMessages,
@@ -31,21 +33,21 @@ const ZERO_USAGE = {
   outputTokens: { total: 40, text: 30, reasoning: 10 },
 };
 
-const STOP_FINISH: LanguageModelV3StreamPart = {
+const STOP_FINISH: LanguageModelV4StreamPart = {
   type: "finish",
   finishReason: { unified: "stop", raw: "end_turn" },
   usage: ZERO_USAGE,
 };
 
-const TOOL_FINISH: LanguageModelV3StreamPart = {
+const TOOL_FINISH: LanguageModelV4StreamPart = {
   type: "finish",
   finishReason: { unified: "tool-calls", raw: "tool_use" },
   usage: ZERO_USAGE,
 };
 
-function makeStream(chunks: LanguageModelV3StreamPart[]) {
+function makeStream(chunks: LanguageModelV4StreamPart[]) {
   return {
-    stream: simulateReadableStream<LanguageModelV3StreamPart>({
+    stream: simulateReadableStream<LanguageModelV4StreamPart>({
       chunks,
     }),
   };
@@ -108,7 +110,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
 
   it("streams reasoning, text, auto-allowed Read tool call/result, and emits turn.done with usage", async () => {
     let callNum = 0;
-    const mockModel = new MockLanguageModelV3({
+    const mockModel = new MockLanguageModelV4({
       doStream: async () => {
         callNum += 1;
         if (callNum === 1) {
@@ -212,13 +214,15 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
       expect(turnDone.isError).toBe(false);
       expect(turnDone.inputTokens).toBe(200);
       expect(turnDone.outputTokens).toBe(80);
+      // Both steps consumed 100 + 40, but only the last request occupies the window.
+      expect(turnDone).toMatchObject({ contextTokens: 140 });
       expect(turnDone.costUsd).toBeGreaterThan(0);
     }
   });
 
   it("handles parallel mixed auto + approval tools, preserves tool.call -> approval.requested order, and applies updatedInput", async () => {
     let callNum = 0;
-    const mockModel = new MockLanguageModelV3({
+    const mockModel = new MockLanguageModelV4({
       doStream: async () => {
         callNum += 1;
         if (callNum === 1) {
@@ -330,7 +334,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
 
   it("does NOT emit tool.result(isError: true) on approval denial (Renderer Invariant #1)", async () => {
     let callNum = 0;
-    const mockModel = new MockLanguageModelV3({
+    const mockModel = new MockLanguageModelV4({
       doStream: async () => {
         callNum += 1;
         if (callNum === 1) {
@@ -420,7 +424,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
 
   it("supports ask_user dialog suspend and resume", async () => {
     let callNum = 0;
-    const mockModel = new MockLanguageModelV3({
+    const mockModel = new MockLanguageModelV4({
       doStream: async () => {
         callNum += 1;
         if (callNum === 1) {
@@ -520,7 +524,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
     let subCall = 0;
     let observedSubagentToolNames: string[] = [];
 
-    const mainModel = new MockLanguageModelV3({
+    const mainModel = new MockLanguageModelV4({
       doStream: async () => {
         mainCall += 1;
         if (mainCall === 1) {
@@ -547,7 +551,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
       },
     });
 
-    const subModel = new MockLanguageModelV3({
+    const subModel = new MockLanguageModelV4({
       doStream: async (opts) => {
         subCall += 1;
         observedSubagentToolNames = (opts.tools ?? []).map((t) => t.name);
@@ -654,9 +658,9 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
     });
 
     // Verify stop_task aborts an in-flight subagent cleanly without throwing
-    const hangingSubModel = new MockLanguageModelV3({
+    const hangingSubModel = new MockLanguageModelV4({
       doStream: async ({ abortSignal }) => ({
-        stream: new ReadableStream<LanguageModelV3StreamPart>({
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
           start(controller) {
             abortSignal?.addEventListener("abort", () => {
               controller.error(new DOMException("Aborted", "AbortError"));
@@ -776,7 +780,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
 
     // 2. End-to-end 82% prepareStep compaction + manual compact_session via worker controller
     let generateSummaryCalls = 0;
-    const compactMockModel = new MockLanguageModelV3({
+    const compactMockModel = new MockLanguageModelV4({
       doGenerate: async () => {
         generateSummaryCalls += 1;
         return {
@@ -882,7 +886,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
 
   it("persists and resumes conversations from agent-messages.jsonl and falls back to legacyTimelineSeed", async () => {
     const observedPrompts: unknown[] = [];
-    const mockModel = new MockLanguageModelV3({
+    const mockModel = new MockLanguageModelV4({
       doStream: async (opts) => {
         observedPrompts.push(opts.prompt);
         return makeStream([
@@ -993,6 +997,43 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
     }
   });
 
+  it("deduplicates MCP results for the model without changing the original tool event", async () => {
+    const bridge = createTestBridge([]);
+    const data = { items: [{ name: "master1", ready: true }], total: 1 };
+    const result = {
+      content: [{ type: "text", text: JSON.stringify(data) }],
+      structuredContent: data,
+      isError: false,
+    };
+    const def = { name: "list", inputSchema: { type: "object", properties: {} } };
+    bridge.callMcpRpc = vi.fn(async (_sid, _server, rpc) => ({
+      jsonrpc: "2.0", id: rpc.id,
+      result: rpc.method === "tools/list" ? { tools: [def] } : result,
+    }));
+    const aggregator = new McpToolAggregator({
+      sessionId: "model-output", bridge,
+      createHttpClient: (async () => ({
+        listTools: async () => ({ tools: [def] }),
+        toolsFromDefinitions: () => ({ list: { execute: async () => result } }),
+        close: async () => {},
+      })) as unknown as typeof import("@ai-sdk/mcp").createMCPClient,
+    });
+    await aggregator.refresh({
+      navisMcp: { url: "http://localhost/mcp", token: "test" },
+      internalHostServers: ["cowork"], externalMcpServers: ["grafana"],
+    });
+    const tools = aggregator.getTools();
+    for (const name of ["navis", "cowork", "grafana"]) {
+      const tool = tools[`mcp__${name}__list`];
+      const output = await tool.execute!({}, { toolCallId: "id", messages: [], context: {} });
+      expect(await tool.toModelOutput?.({ input: {}, output, toolCallId: "id" }))
+        .toEqual({ type: "json", value: data });
+      expect(output).toEqual(result);
+      expect(result.content[0].text).toBe(JSON.stringify(data));
+    }
+    await aggregator.close();
+  });
+
   it("normalizes empty MCP schemas and enforces three-channel MCP approvals in McpToolAggregator", async () => {
     expect(normalizeMcpInputSchema({ type: "object" })).toEqual({
       type: "object",
@@ -1084,40 +1125,29 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
       "mcp__ext-github__list_prs",
     ]);
 
-    // Verify dynamic needsApproval behavior across auto and ask
-    const checkApproval = async (
-      t: (typeof allTools)[string],
-      input: Record<string, unknown>,
-    ) => {
-      if (typeof t.needsApproval === "function") {
-        return t.needsApproval(input, { toolCallId: "tc", messages: [] });
-      }
-      return Boolean(t.needsApproval);
-    };
+    // Verify centralized v7 toolApproval policy across auto and ask
+    const policy = createStreamToolApproval({
+      getPolicyContext: (toolName) => ({
+        permissionMode: mode,
+        mcpAnnotations: aggregator.getToolAnnotations(toolName),
+      }),
+    });
+    const checkApproval = (toolName: string, input: Record<string, unknown> = {}) =>
+      policy({ toolCall: { toolCallId: "tc", toolName, input } });
 
-    expect(await checkApproval(allTools.mcp__cowork__present_files, {})).toBe(
-      false,
-    );
-    expect(await checkApproval(allTools["mcp__ext-github__list_prs"], {})).toBe(
-      false,
-    );
-    expect(
-      await checkApproval(allTools["mcp__ext-github__delete_repo"], {}),
-    ).toBe(true);
+    expect(checkApproval("mcp__cowork__present_files")).toBe("not-applicable");
+    expect(checkApproval("mcp__ext-github__list_prs")).toBe("not-applicable");
+    expect(checkApproval("mcp__ext-github__delete_repo")).toBe("user-approval");
 
     mode = "ask";
-    expect(await checkApproval(allTools.mcp__cowork__present_files, {})).toBe(
-      false,
-    );
-    expect(await checkApproval(allTools["mcp__ext-github__list_prs"], {})).toBe(
-      true,
-    );
+    expect(checkApproval("mcp__cowork__present_files")).toBe("not-applicable");
+    expect(checkApproval("mcp__ext-github__list_prs")).toBe("user-approval");
   });
 
   it("aborts cleanly via parameterless AbortController.abort() and always emits turn.done", async () => {
-    const hangingModel = new MockLanguageModelV3({
+    const hangingModel = new MockLanguageModelV4({
       doStream: async ({ abortSignal }) => ({
-        stream: new ReadableStream<LanguageModelV3StreamPart>({
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
           start(controller) {
             controller.enqueue({ type: "text-start", id: "t1" });
             controller.enqueue({
@@ -1181,7 +1211,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
 
   it("resumes allow_always cleanly for non-destructive tools and refuses allow_always on destructive actions", async () => {
     let callNum = 0;
-    const mockModel = new MockLanguageModelV3({
+    const mockModel = new MockLanguageModelV4({
       doStream: async () => {
         callNum += 1;
         if (callNum === 1) {
@@ -1283,7 +1313,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
   });
 
   it("caps parallel subagents to 4 concurrent runs", async () => {
-    const delayedModel = new MockLanguageModelV3({
+    const delayedModel = new MockLanguageModelV4({
       doStream: async () => {
         await new Promise((r) => setTimeout(r, 25));
         return makeStream([
@@ -1348,7 +1378,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
     const observedToolSets: string[][] = [];
     let streamCall = 0;
 
-    const mockModel = new MockLanguageModelV3({
+    const mockModel = new MockLanguageModelV4({
       doStream: async (opts) => {
         streamCall += 1;
         observedToolSets.push((opts.tools ?? []).map((t) => t.name));
@@ -1511,7 +1541,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
   it("pauses and resumes General subagent tool approvals (including updatedInput) and blocks sensitive Read paths in read-only subagents", async () => {
     // 1. General subagent pauses on Write approval in ask mode, applies updatedInput, and executes Write
     let mainStep = 0;
-    const mainModel = new MockLanguageModelV3({
+    const mainModel = new MockLanguageModelV4({
       doStream: async () => {
         mainStep += 1;
         if (mainStep === 1) {
@@ -1539,7 +1569,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
     });
 
     let subStep = 0;
-    const generalSubModel = new MockLanguageModelV3({
+    const generalSubModel = new MockLanguageModelV4({
       doStream: async () => {
         subStep += 1;
         if (subStep === 1) {
@@ -1659,7 +1689,7 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
     };
 
     let exploreStep = 0;
-    const exploreSensitiveModel = new MockLanguageModelV3({
+    const exploreSensitiveModel = new MockLanguageModelV4({
       doStream: async () => {
         exploreStep += 1;
         if (exploreStep === 1) {
@@ -1731,5 +1761,311 @@ describe("AgentSessionRunner — end-to-end Vercel AI SDK v6 runtime", () => {
           e.message.includes("Read-only subagent rejected sensitive path read"),
       ),
     ).toBe(true);
+  });
+
+  it("emits source.added, reasoningTokens, multimodal image/PDF parts, and strips legacy system messages", async () => {
+    const uploadsDir = path.join(workspaceDir, "uploads");
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    fs.writeFileSync(path.join(uploadsDir, "shot.png"), Buffer.from([137, 80, 78, 71]));
+    fs.writeFileSync(path.join(uploadsDir, "spec.pdf"), Buffer.from("%PDF-1.4"));
+
+    // Seed agent-messages.jsonl with a legacy stray `role: "system"` message to verify v7 defensive load
+    const store = new AgentTranscriptStore(workspaceDir);
+    store.appendMessages([
+      { role: "system", content: "Legacy stray system" } as ModelMessage,
+      { role: "user", content: "Old question" },
+      { role: "assistant", content: "Old answer" },
+    ]);
+
+    const capturedPrompts: unknown[] = [];
+    const v7Model = new MockLanguageModelV4({
+      doStream: async (callOpts) => {
+        capturedPrompts.push(callOpts.prompt);
+        return makeStream([
+          {
+            type: "source",
+            sourceType: "url",
+            id: "src-url-1",
+            url: "https://ai-sdk.dev/docs",
+            title: "AI SDK Docs",
+          },
+          {
+            type: "source",
+            sourceType: "document",
+            id: "src-doc-1",
+            mediaType: "application/pdf",
+            title: "Spec PDF",
+            filename: "spec.pdf",
+          },
+          { type: "text-start", id: "t1" },
+          { type: "text-delta", id: "t1", delta: "Analyzed image and PDF." },
+          { type: "text-end", id: "t1" },
+          STOP_FINISH,
+        ]);
+      },
+    });
+
+    const events: CoworkEvent[] = [];
+    const runner = new AgentSessionRunner({
+      bridge: createTestBridge(events),
+      modelFactory: ({ endpoint }) => ({
+        endpoint,
+        model: v7Model,
+        providerOptions: {},
+        maxContextSize: 200_000,
+      }),
+    });
+
+    await runner.startOrUpdate({
+      type: "start_or_update_session",
+      sessionId: "sess-v7-multimodal",
+      workspaceDir,
+      executionMode: "local",
+      mounts: [],
+      hideGlobs: [],
+      permissionMode: "auto",
+      thinkingEnabled: true,
+      thinkingEffort: "med",
+      systemPrompt: "System instructions",
+      skillsPrompt: "",
+      endpoint: makeEndpoint(),
+      agentModelConfig: {
+        subagentDefault: { followMain: true },
+        enableRoleOverrides: false,
+        roleOverrides: {},
+      },
+      mcpConfig: { internalHostServers: [], externalMcpServers: [] },
+    });
+
+    expect(
+      runner.getMessagesSnapshot().some((m) => m.role === "system"),
+    ).toBe(false);
+
+    await runner.sendMessage({
+      type: "send_message",
+      sessionId: "sess-v7-multimodal",
+      text: "Check these attachments",
+      attachments: ["shot.png", "spec.pdf", "../shot.png"],
+    });
+
+    const sourceEvents = events.filter((e) => e.type === "source.added");
+    expect(sourceEvents).toHaveLength(2);
+    expect(sourceEvents[0]).toMatchObject({
+      sourceType: "url",
+      url: "https://ai-sdk.dev/docs",
+      title: "AI SDK Docs",
+    });
+    expect(sourceEvents[1]).toMatchObject({
+      sourceType: "document",
+      mediaType: "application/pdf",
+      filename: "spec.pdf",
+    });
+
+    const turnDone = events.find((e) => e.type === "turn.done");
+    expect(turnDone).toMatchObject({
+      type: "turn.done",
+      reasoningTokens: 10,
+      contextWindow: 200_000,
+      model: "claude-sonnet-4-6",
+      isError: false,
+    });
+
+    const lastPrompt = capturedPrompts[0] as Array<{
+      role: string;
+      content: unknown;
+    }>;
+    const latestUserPrompt = [...lastPrompt]
+      .reverse()
+      .find((p) => p.role === "user");
+    expect(Array.isArray(latestUserPrompt?.content)).toBe(true);
+    const contentArr = latestUserPrompt?.content as Array<{ type: string }>;
+    expect(
+      contentArr.filter((p) => p.type === "image" || p.type === "file"),
+    ).toHaveLength(2);
+  });
+
+  it("supports streamRetries, regenerateTurn, editAndResend, and mid-turn steering", async () => {
+    let streamCalls = 0;
+    const resilientModel = new MockLanguageModelV4({
+      doStream: async () => {
+        streamCalls += 1;
+        if (streamCalls === 1) {
+          return makeStream([
+            { type: "text-start", id: "t-fail" },
+            { type: "text-delta", id: "t-fail", delta: "partial" },
+            { type: "error", error: new Error("transient drop") },
+          ]);
+        }
+        return makeStream([
+          { type: "text-start", id: "t-ok" },
+          { type: "text-delta", id: "t-ok", delta: `Response #${streamCalls}` },
+          { type: "text-end", id: "t-ok" },
+          STOP_FINISH,
+        ]);
+      },
+    });
+
+    const events: CoworkEvent[] = [];
+    const runner = new AgentSessionRunner({
+      bridge: createTestBridge(events),
+      streamRetries: 1,
+      modelFactory: ({ endpoint }) => ({
+        endpoint,
+        model: resilientModel,
+        providerOptions: {},
+        maxContextSize: 200_000,
+      }),
+    });
+
+    await runner.startOrUpdate({
+      type: "start_or_update_session",
+      sessionId: "sess-v7-ops",
+      workspaceDir,
+      executionMode: "local",
+      mounts: [],
+      hideGlobs: [],
+      permissionMode: "auto",
+      thinkingEnabled: false,
+      thinkingEffort: "off",
+      systemPrompt: "",
+      skillsPrompt: "",
+      endpoint: makeEndpoint(),
+      agentModelConfig: {
+        subagentDefault: { followMain: true },
+        enableRoleOverrides: false,
+        roleOverrides: {},
+      },
+      mcpConfig: { internalHostServers: [], externalMcpServers: [] },
+    });
+
+    await runner.sendMessage({
+      type: "send_message",
+      sessionId: "sess-v7-ops",
+      text: "Hello v7",
+      entryId: "first",
+    });
+    expect(streamCalls).toBe(2);
+    expect(events.filter((e) => e.type === "turn.done")).toHaveLength(1);
+
+    const history = [{ id: "first", role: "user" as const, text: "Hello v7" }];
+    await runner.sendMessage({
+      type: "send_message",
+      sessionId: "sess-v7-ops",
+      text: "Hello v7 again",
+      entryId: "second",
+    });
+    await runner.regenerateTurn({
+      entryId: "first",
+      history,
+      type: "regenerate_turn",
+      sessionId: "sess-v7-ops",
+    });
+    expect(streamCalls).toBe(4);
+    expect(
+      runner.getMessagesSnapshot().filter((m) => m.role === "user"),
+    ).toHaveLength(1);
+
+    expect(runner.getMessagesSnapshot()[0].content).toBe("Hello v7");
+    await runner.sendMessage({
+      type: "send_message",
+      sessionId: "sess-v7-ops",
+      text: "Hello v7",
+      entryId: "third",
+    });
+    await runner.editAndResend({
+      type: "edit_and_resend",
+      sessionId: "sess-v7-ops",
+      text: "Edited v7 prompt",
+      entryId: "first",
+      history,
+    });
+    expect(streamCalls).toBe(6);
+    const userMsgs = runner
+      .getMessagesSnapshot()
+      .filter((m) => m.role === "user");
+    expect(userMsgs).toHaveLength(1);
+    expect(userMsgs[0].content).toBe("Edited v7 prompt");
+  });
+
+  it.each([true, false])("acknowledges steering only after HITL delivery (resume=%s)", async (resume) => {
+    const sessionId = "steering-test";
+    const outbound: AgentWorkerOutboundMessage[] = [];
+    let step = 0;
+    const model = new MockLanguageModelV4({
+      doStream: async () => ++step === 1
+        ? makeStream([{
+            type: "tool-call",
+            toolCallId: "steer-tool",
+            toolName: "Bash",
+            input: JSON.stringify({ command: "echo test > outputs/test.txt" }),
+          }, TOOL_FINISH])
+        : makeStream([STOP_FINISH]),
+    });
+    const controller = createAgentRuntimeWorkerController(
+      { postMessage: (m) => outbound.push(m) },
+      { modelFactory: ({ endpoint }) => ({
+        endpoint, model, providerOptions: {}, maxContextSize: 200_000,
+      }) },
+    );
+    const request = {
+      type: "steer_message" as const,
+      sessionId,
+      requestId: "steer-id",
+      text: "Use the new scope",
+    };
+    try {
+      await controller.handleMessage(request);
+      expect(outbound.pop()).toMatchObject({ type: "steer_result", delivered: false });
+      await controller.handleMessage({
+        type: "start_or_update_session",
+        sessionId, workspaceDir, executionMode: "local", mounts: [], hideGlobs: [],
+        permissionMode: "auto", thinkingEnabled: false, thinkingEffort: "off",
+        systemPrompt: "", skillsPrompt: "", endpoint: makeEndpoint(),
+        agentModelConfig: {
+          subagentDefault: { followMain: true }, enableRoleOverrides: false, roleOverrides: {},
+        },
+        mcpConfig: { internalHostServers: [], externalMcpServers: [] },
+      });
+      const runner = controller.getSession(sessionId)!;
+      const turn = runner.sendMessage({ type: "send_message", sessionId, text: "Start" });
+      const approval = await vi.waitFor(() => {
+        for (const msg of outbound) {
+          if (msg.type === "event" && msg.event.type === "approval.requested") {
+            return msg.event.approval;
+          }
+        }
+        throw new Error("Waiting for approval");
+      });
+      const pending = controller.handleMessage(request);
+      await Promise.resolve();
+      expect(outbound.some((m) => m.type === "steer_result")).toBe(false);
+      if (resume) runner.resolveApproval(approval.id, "deny");
+      else runner.interrupt();
+      await Promise.all([pending, turn]);
+      expect(outbound.filter((m) => m.type === "steer_result")).toEqual([{
+        type: "steer_result", requestId: request.requestId, sessionId, delivered: resume,
+      }]);
+      const steers = runner.getMessagesSnapshot().filter(
+        (m) => "timelineEntryId" in m && m.timelineEntryId === request.requestId,
+      );
+      expect(steers).toHaveLength(resume ? 1 : 0);
+    } finally {
+      await controller.shutdown();
+    }
+  });
+
+  it("enforces external URL protocol allowlist in validateExternalUrl", () => {
+    expect(validateExternalUrl("https://ai-sdk.dev/docs")).toBe(
+      "https://ai-sdk.dev/docs",
+    );
+    expect(validateExternalUrl("http://localhost:3000/test")).toBe(
+      "http://localhost:3000/test",
+    );
+    expect(validateExternalUrl("mailto:team@navis.dev")).toBe(
+      "mailto:team@navis.dev",
+    );
+    expect(() => validateExternalUrl("javascript:alert(1)")).toThrow();
+    expect(() => validateExternalUrl("file:///C:/Windows/System32")).toThrow();
+    expect(() => validateExternalUrl("data:text/html,<h1>x</h1>")).toThrow();
   });
 });

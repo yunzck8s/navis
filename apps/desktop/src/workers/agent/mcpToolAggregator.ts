@@ -1,8 +1,8 @@
 import { createMCPClient, type MCPClient } from "@ai-sdk/mcp";
 import { jsonSchema, type ToolSet, tool } from "ai";
 import type { SessionMcpRuntimeConfig } from "../workerMessages.js";
+import { mcpModelOutput } from "./mcpModelOutput.js";
 import {
-  evaluateToolRisk,
   type McpToolAnnotations,
   type ToolPolicyContext,
 } from "./toolRiskPolicy.js";
@@ -26,7 +26,7 @@ interface AggregatedToolRecord {
 export interface McpToolAggregatorOptions {
   sessionId: string;
   bridge: AgentHostBridge;
-  getPolicyContext: (annotations?: McpToolAnnotations) => ToolPolicyContext;
+  getPolicyContext?: (annotations?: McpToolAnnotations) => ToolPolicyContext;
   /** Injectable factory for unit testing `@ai-sdk/mcp` HTTP connections. */
   createHttpClient?: typeof createMCPClient;
 }
@@ -141,9 +141,6 @@ export function extractToolOutputSummary(output: unknown): {
 export class McpToolAggregator {
   private readonly sessionId: string;
   private readonly bridge: AgentHostBridge;
-  private readonly getPolicyContext: (
-    annotations?: McpToolAnnotations,
-  ) => ToolPolicyContext;
   private readonly createHttpClient: typeof createMCPClient;
 
   private navisClient: MCPClient | null = null;
@@ -163,7 +160,6 @@ export class McpToolAggregator {
   constructor(options: McpToolAggregatorOptions) {
     this.sessionId = options.sessionId;
     this.bridge = options.bridge;
-    this.getPolicyContext = options.getPolicyContext;
     this.createHttpClient = options.createHttpClient ?? createMCPClient;
   }
 
@@ -294,8 +290,9 @@ export class McpToolAggregator {
         const wrappedTool = tool({
           description: rawDef.description ?? `Navis MCP tool ${rawDef.name}`,
           inputSchema: jsonSchema(normalizeMcpInputSchema(rawDef.inputSchema)),
+          toModelOutput: ({ input, output }) => mcpModelOutput(qualifiedName, input, output),
           // Channel 2: ops-daemon /mcp tools are exclusively gated by Go ApprovalGate
-          needsApproval: false,
+          // (client `toolApproval` returns "not-applicable" for `mcp__navis__*`).
           execute: async (args, callOpts) => {
             return executeRaw(asRecord(args), callOpts);
           },
@@ -363,14 +360,7 @@ export class McpToolAggregator {
         const wrappedTool = tool({
           description: item.description ?? `MCP tool ${qualifiedName}`,
           inputSchema: jsonSchema(normalizeMcpInputSchema(item.inputSchema)),
-          needsApproval: (input, callOpts) => {
-            const ctx = this.getPolicyContext(annotations);
-            if (ctx.resumingApprovedToolCallIds?.has(callOpts.toolCallId)) {
-              return true;
-            }
-            return evaluateToolRisk(qualifiedName, asRecord(input), ctx)
-              .needsApproval;
-          },
+          toModelOutput: ({ input, output }) => mcpModelOutput(qualifiedName, input, output),
           execute: async (input) => {
             const callResp = (await this.bridge.callMcpRpc(
               this.sessionId,

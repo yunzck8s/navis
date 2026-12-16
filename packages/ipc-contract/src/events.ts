@@ -119,6 +119,25 @@ export const McpStatusEventSchema = z.object({
   lastError: z.string().optional(),
 });
 
+export const UserSteeredEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("user.steered"),
+  entryId: z.string(),
+  text: z.string(),
+  attachments: z.array(z.string()).optional(),
+});
+
+export const SourceAddedEventSchema = z.object({
+  ...BaseEventFields,
+  type: z.literal("source.added"),
+  sourceId: z.string(),
+  sourceType: z.enum(["url", "document"]),
+  url: z.string().optional(),
+  title: z.string().optional(),
+  mediaType: z.string().optional(),
+  filename: z.string().optional(),
+});
+
 export const TurnDoneEventSchema = z.object({
   ...BaseEventFields,
   type: z.literal("turn.done"),
@@ -127,6 +146,12 @@ export const TurnDoneEventSchema = z.object({
   costUsd: z.number().optional(),
   inputTokens: z.number().optional(),
   outputTokens: z.number().optional(),
+  reasoningTokens: z.number().optional(),
+  cacheReadTokens: z.number().optional(),
+  // Last model request only. Input/output above are cumulative across steps.
+  contextTokens: z.number().int().nonnegative().optional(),
+  contextWindow: z.number().int().positive().optional(),
+  model: z.string().optional(),
   isError: z.boolean().optional(),
 });
 
@@ -151,6 +176,8 @@ export const CoworkEventSchema = z.discriminatedUnion("type", [
   OutputUpdatedEventSchema,
   MountsUpdatedEventSchema,
   McpStatusEventSchema,
+  SourceAddedEventSchema,
+  UserSteeredEventSchema,
   TurnDoneEventSchema,
   ErrorEventSchema,
 ]);

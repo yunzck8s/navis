@@ -412,6 +412,32 @@ func invokeMCP(t *testing.T, handler http.Handler, sessID, method string, params
 	return rec.Code, out
 }
 
+func TestK8sListResourcePages(t *testing.T) {
+	srv, _, _, _, cid := setupK8sMCPTestEnv(t, &mockK8sState{})
+	handler := srv.Handler()
+	cursor := ""
+	for i, expected := range []string{"ev-norm", "ev-warn"} {
+		_, body := invokeMCP(t, handler, "sess-1", "tools/call", map[string]any{
+			"name": "k8s_list_resources",
+			"arguments": map[string]any{
+				"clusterId": cid, "gvr": "v1/events", "limit": 1, "cursor": cursor,
+				"fieldSelector": "metadata.namespace=default",
+			},
+		})
+		result, _ := body["result"].(map[string]any)
+		page, _ := result["structuredContent"].(map[string]any)
+		items, _ := page["items"].([]any)
+		if len(items) != 1 || page["total"] != float64(2) {
+			t.Fatalf("unexpected page: %v", body)
+		}
+		row, _ := items[0].(map[string]any)
+		cursor, _ = page["nextCursor"].(string)
+		if row["name"] != expected || (cursor == "") != (i == 1) {
+			t.Fatalf("wrong resource or cursor on page %d: %v", i, page)
+		}
+	}
+}
+
 func TestK8sMCPToolsAllowlistAndReadOnlySecretMasking(t *testing.T) {
 	state := &mockK8sState{
 		cmData:   map[string]any{"env": "staging"},
@@ -484,6 +510,18 @@ func TestK8sMCPToolsAllowlistAndReadOnlySecretMasking(t *testing.T) {
 	listSecRaw, _ := json.Marshal(listSecResp)
 	if strings.Contains(string(listSecRaw), "last-applied-configuration") || strings.Contains(string(listSecRaw), "c3VwZXItc2VjcmV0") {
 		t.Fatalf("k8s_list_resources leaked secret or last-applied-configuration: %s", listSecRaw)
+	}
+
+	if !strings.Contains(string(listSecRaw), "db-creds") || strings.Contains(string(listSecRaw), "safe/ann") {
+		t.Fatalf("expected a summary without annotations: %s", listSecRaw)
+	}
+	_, full := invokeMCP(t, handler, "sess-1", "tools/call", map[string]any{
+		"name":      "k8s_list_resources",
+		"arguments": map[string]any{"clusterId": cid, "gvr": "v1/secrets", "detail": "full"},
+	})
+	fullRaw, _ := json.Marshal(full)
+	if !strings.Contains(string(fullRaw), "safe/ann") || strings.Contains(string(fullRaw), "last-applied-configuration") || strings.Contains(string(fullRaw), "c3VwZXItc2VjcmV0") {
+		t.Fatalf("expected sanitized full list: %s", fullRaw)
 	}
 
 	// 4. k8s_get_resource with includeSecretValues=true blocks for HITL approval via k8s_read_secret_values.

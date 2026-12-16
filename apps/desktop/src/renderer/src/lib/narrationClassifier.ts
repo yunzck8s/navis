@@ -343,7 +343,7 @@ export interface NarrationClassification {
  */
 export function classifyTurnNarration(
   entries: TimelineEntry[],
-  opts: { isStreaming: boolean; earlyShown?: boolean },
+  opts: { isStreaming: boolean; earlyShown?: boolean; compactLead?: boolean },
 ): NarrationClassification {
   const earlyShown = opts.earlyShown ?? true;
   const events = toNormalizedEvents(entries);
@@ -410,7 +410,9 @@ export function classifyTurnNarration(
       ? tailFloor.index
       : undefined;
 
-  const leadingTextIdx = findLeadingTextIndex(events);
+  // Keep the opening narration visible until there is a final answer.
+  const compact = opts.compactLead && !opts.isStreaming && events.at(-1)?.eventClass === "run";
+  const leadingTextIdx = compact ? undefined : findLeadingTextIndex(events);
 
   const foldableIdx = new Set<number>();
   const pendingIdx = new Set<number>();

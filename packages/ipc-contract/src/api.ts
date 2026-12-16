@@ -14,6 +14,7 @@ import type {
   CreateScheduleRequest,
   CreateSessionRequest,
   DeleteModelProfileRequest,
+  EditAndResendRequest,
   ExecutionMode,
   ExportDataResult,
   ExportOutputRequest,
@@ -79,6 +80,7 @@ import type {
   McpServerConfig,
   ModelProfile,
   OpenConfigFileRequest,
+  OpenExternalUrlRequest,
   OpenPathRequest,
   OutputArtifact,
   OutputPreview,
@@ -86,8 +88,10 @@ import type {
   PruneInactiveSessionsRequest,
   PruneInactiveSessionsResult,
   ReadOutputPreviewRequest,
+  RegenerateTurnRequest,
   ReloadMcpServerRequest,
   RemoveMcpServerRequest,
+  RemoveUploadedFileRequest,
   SaveModelProfileRequest,
   ScheduleIdRequest,
   ScheduleItem,
@@ -100,6 +104,8 @@ import type {
   SetSessionModelRequest,
   SetThinkingConfigRequest,
   SkillInfo,
+  SteerMessageRequest,
+  StopSubagentRequest,
   SshActiveContext,
   SshAuditEntry,
   SshBookmark,
@@ -194,6 +200,7 @@ import type {
   UpdateFolderMountModeRequest,
   UploadedFile,
   UploadFilesRequest,
+  UploadPastedFileRequest,
   UsageSummary,
   VmConfigureRequest,
   VmRefreshProxyRequest,
@@ -215,6 +222,9 @@ export interface NavisPreloadApi {
     isMaximized(): Promise<boolean>;
     getPlatformInfo(): Promise<PlatformInfo>;
     openPath(req: OpenPathRequest): Promise<{ ok: boolean; error?: string }>;
+    openExternal(
+      req: OpenExternalUrlRequest,
+    ): Promise<{ ok: boolean; error?: string }>;
     selectFolder(req?: SelectFolderRequest): Promise<string | null>;
     selectFiles(req?: SelectFilesRequest): Promise<string[]>;
     /** Resolves an absolute filesystem path for a dropped DOM `File` via Electron `webUtils.getPathForFile`. */
@@ -233,6 +243,16 @@ export interface NavisPreloadApi {
     addFolderMount(req: AddFolderMountRequest): Promise<FolderMount>;
     updateFolderMountMode(req: UpdateFolderMountModeRequest): Promise<FolderMount>;
     uploadFiles(req: UploadFilesRequest): Promise<UploadedFile[]>;
+    removeUploadedFile(
+      req: RemoveUploadedFileRequest,
+    ): Promise<{ ok: boolean }>;
+    uploadPastedFile(req: UploadPastedFileRequest): Promise<UploadedFile>;
+    regenerateTurn(req: RegenerateTurnRequest): Promise<{ ok: boolean }>;
+    editAndResend(req: EditAndResendRequest): Promise<{ ok: boolean }>;
+    steerMessage(
+      req: SteerMessageRequest,
+    ): Promise<{ ok: boolean; delivered?: boolean }>;
+    stopSubagent(req: StopSubagentRequest): Promise<{ ok: boolean }>;
     listOutputs(req: SessionIdRequest): Promise<OutputArtifact[]>;
     readOutputPreview(req: ReadOutputPreviewRequest): Promise<OutputPreview>;
     exportOutput(

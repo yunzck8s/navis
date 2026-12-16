@@ -117,6 +117,8 @@ async function run() {
     }
 
     // Normal delete & missing delete
+    assert.throws(() => native.safeDeleteFile(root, 'nested'));
+    assert.equal(native.safeDeleteFile(root, 'nested/missing.txt'), false);
     assert.equal(native.safeDeletePath(root, 'nested/missing.txt'), false);
     assert.equal(native.safeDeletePath(root, 'nested/greeting.txt'), true);
     assert.equal(fs.existsSync(path.join(root, 'nested', 'greeting.txt')), false);

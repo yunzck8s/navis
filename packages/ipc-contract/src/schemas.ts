@@ -110,6 +110,13 @@ export const OpenPathRequestSchema = z.object({
 });
 export type OpenPathRequest = z.infer<typeof OpenPathRequestSchema>;
 
+export const OpenExternalUrlRequestSchema = z.object({
+  url: z.string().min(1),
+});
+export type OpenExternalUrlRequest = z.infer<
+  typeof OpenExternalUrlRequestSchema
+>;
+
 export const SelectFolderRequestSchema = z.object({
   title: z.string().optional(),
   defaultPath: z.string().optional(),
@@ -239,11 +246,26 @@ export const TimelineEntrySchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     id: z.string(),
+    kind: z.literal("source"),
+    sourceId: z.string(),
+    sourceType: z.enum(["url", "document"]),
+    url: z.string().optional(),
+    title: z.string().optional(),
+    mediaType: z.string().optional(),
+    filename: z.string().optional(),
+    timestamp: z.string(),
+  }),
+  z.object({
+    id: z.string(),
     kind: z.literal("turn_done"),
     durationMs: z.number().optional(),
     costUsd: z.number().optional(),
     inputTokens: z.number().optional(),
     outputTokens: z.number().optional(),
+    reasoningTokens: z.number().optional(),
+    cacheReadTokens: z.number().optional(),
+    contextWindow: z.number().int().positive().optional(),
+    model: z.string().optional(),
     isError: z.boolean().optional(),
     timestamp: z.string(),
   }),
@@ -283,6 +305,8 @@ export const CoworkSessionSummarySchema = z.object({
 export type CoworkSessionSummary = z.infer<typeof CoworkSessionSummarySchema>;
 
 export const CoworkSessionSchema = CoworkSessionSummarySchema.extend({
+  // Latest request footprint, or the history estimate after manual compaction.
+  contextTokens: z.number().int().nonnegative().optional(),
   thinkingEnabled: z.boolean().optional(),
   thinkingEffort: ThinkingEffortLevelSchema.optional(),
   workspaceDir: z.string(),
@@ -311,6 +335,7 @@ export const SessionIdRequestSchema = z.object({
 export type SessionIdRequest = z.infer<typeof SessionIdRequestSchema>;
 
 export const SendMessageRequestSchema = z.object({
+  entryId: z.string().min(1).max(128).optional(),
   sessionId: z.string().min(1),
   text: z.string().min(1),
   attachments: z.array(z.string()).optional(),
@@ -364,6 +389,58 @@ export const UploadFilesRequestSchema = z.object({
   filePaths: z.array(z.string().min(1)).min(1),
 });
 export type UploadFilesRequest = z.infer<typeof UploadFilesRequestSchema>;
+
+export const RemoveUploadedFileRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  filename: z.string().min(1),
+});
+export type RemoveUploadedFileRequest = z.infer<
+  typeof RemoveUploadedFileRequestSchema
+>;
+
+export const UploadPastedFileRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  name: z.string().min(1).max(200),
+  mimeType: z.string().min(1).max(120),
+  dataBase64: z.string().min(1),
+});
+export type UploadPastedFileRequest = z.infer<
+  typeof UploadPastedFileRequestSchema
+>;
+
+export const RegenerateTurnRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  fromTimelineEntryId: z.string().optional(),
+  thinkingEnabled: z.boolean().optional(),
+  thinkingEffort: ThinkingEffortLevelSchema.optional(),
+});
+export type RegenerateTurnRequest = z.infer<
+  typeof RegenerateTurnRequestSchema
+>;
+
+export const EditAndResendRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  entryId: z.string().min(1),
+  text: z.string().min(1),
+  attachments: z.array(z.string()).optional(),
+  thinkingEnabled: z.boolean().optional(),
+  thinkingEffort: ThinkingEffortLevelSchema.optional(),
+});
+export type EditAndResendRequest = z.infer<typeof EditAndResendRequestSchema>;
+
+export const SteerMessageRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  text: z.string().min(1),
+  attachments: z.array(z.string()).optional(),
+  interrupt: z.boolean().optional(),
+});
+export type SteerMessageRequest = z.infer<typeof SteerMessageRequestSchema>;
+
+export const StopSubagentRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  taskId: z.string().min(1),
+});
+export type StopSubagentRequest = z.infer<typeof StopSubagentRequestSchema>;
 
 export const ReadOutputPreviewRequestSchema = z.object({
   sessionId: z.string().min(1),

@@ -47,6 +47,8 @@ export function createAgentRuntimeWorkerController(
         return;
       }
 
+      case "regenerate_turn":
+      case "edit_and_resend":
       case "send_message": {
         const runner = sessions.get(msg.sessionId);
         if (!runner) {
@@ -68,7 +70,13 @@ export function createAgentRuntimeWorkerController(
         // Dispatch asynchronously so concurrent `interrupt`, `approval_decision`,
         // `dialog_answer`, `host_rpc_response`, and `vm_proc_event` messages
         // are processed while the turn is streaming.
-        void runner.sendMessage(msg).catch((err) => {
+        const turn =
+          msg.type === "send_message"
+            ? runner.sendMessage(msg)
+            : msg.type === "regenerate_turn"
+              ? runner.regenerateTurn(msg)
+              : runner.editAndResend(msg);
+        void turn.catch((err) => {
           bridge.emitEvent({
             type: "error",
             sessionId: msg.sessionId,
@@ -76,7 +84,34 @@ export function createAgentRuntimeWorkerController(
             code: "AGENT_UNHANDLED_ERROR",
             message: err instanceof Error ? err.message : String(err),
           });
+          bridge.emitEvent({
+            type: "turn.done",
+            sessionId: msg.sessionId,
+            timestamp: new Date().toISOString(),
+            isError: true,
+          });
         });
+        return;
+      }
+
+      case "steer_message": {
+        const runner = sessions.get(msg.sessionId);
+        let delivered = false;
+        try {
+          if (runner) delivered = (await runner.steerMessage(msg)).delivered;
+        } finally {
+          port.postMessage({
+            type: "steer_result",
+            requestId: msg.requestId,
+            sessionId: msg.sessionId,
+            delivered,
+          });
+        }
+        return;
+      }
+
+      case "stop_subagent": {
+        sessions.get(msg.sessionId)?.stopSubagent(msg.taskId);
         return;
       }
 
@@ -205,9 +240,12 @@ export function createAgentRuntimeWorkerController(
 
 if (process.parentPort) {
   const parentPort = process.parentPort;
-  const controller = createAgentRuntimeWorkerController({
-    postMessage: (msg) => parentPort.postMessage(msg),
-  });
+  const controller = createAgentRuntimeWorkerController(
+    {
+      postMessage: (msg) => parentPort.postMessage(msg),
+    },
+    { streamRetries: 1 },
+  );
 
   parentPort.on("message", (evt) => {
     void controller

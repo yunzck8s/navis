@@ -721,6 +721,10 @@ mod platform {
   }
 
   pub fn safe_delete_path_impl(root: &str, relative_path: &str) -> Result<bool> {
+    delete_impl(root, relative_path, false)
+  }
+
+  pub fn delete_impl(root: &str, relative_path: &str, file_only: bool) -> Result<bool> {
     let canonical_root = canonicalize_root_dir(root)?;
     let parts = parse_safe_relative_components(relative_path)?;
     let (leaf, parent_parts) = parts
@@ -753,6 +757,10 @@ mod platform {
         )));
       }
     };
+
+    if file_only && (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+      return Err(fs_err("expected a regular file for deletion"));
+    }
 
     // Refuse if target is a reparse point escaping root (or dangling).
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -1004,6 +1012,10 @@ mod platform {
   }
 
   pub fn safe_delete_path_impl(root: &str, relative_path: &str) -> Result<bool> {
+    delete_impl(root, relative_path, false)
+  }
+
+  pub fn delete_impl(root: &str, relative_path: &str, file_only: bool) -> Result<bool> {
     let canonical_root = canonicalize_root_dir(root)?;
     let parts = parse_safe_relative_components(relative_path)?;
     let (leaf, parent_parts) = parts
@@ -1020,6 +1032,9 @@ mod platform {
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
       Err(e) => return Err(fs_err(format!("lstat failed: {e}"))),
     };
+    if file_only && !meta.is_file() {
+      return Err(fs_err("expected a regular file for deletion"));
+    }
     if meta.file_type().is_symlink() {
       match fs::canonicalize(&target) {
         Ok(r) if is_path_within_root(&canonical_root, &r.to_string_lossy(), false) => {
@@ -1067,6 +1082,12 @@ pub fn write_safe_file(
   allow_overwrite: Option<bool>,
 ) -> Result<String> {
   platform::write_safe_file_impl(&root, &relative_path, content.as_ref(), allow_overwrite.unwrap_or(true))
+}
+
+/// Delete a regular file only. Never recurse into a directory or follow a link.
+#[napi]
+pub fn safe_delete_file(root: String, relative_path: String) -> Result<bool> {
+  platform::delete_impl(&root, &relative_path, true)
 }
 
 /// Safely deletes a file or directory strictly inside `root`, refusing to delete `root`

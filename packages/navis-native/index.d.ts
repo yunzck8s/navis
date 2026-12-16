@@ -48,6 +48,8 @@ export function writeSafeFile(
  * Returns `true` if deleted, `false` if the target did not exist.
  */
 export function safeDeletePath(root: string, relativePath: string): boolean;
+/** Delete only a regular file. Returns false if absent. */
+export function safeDeleteFile(root: string, relativePath: string): boolean;
 
 /**
  * Creates a Windows Job Object and assigns `pid` to it, returning an opaque `jobId`.

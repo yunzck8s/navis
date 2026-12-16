@@ -10,7 +10,9 @@ import { SkillsMcpView } from "./components/SkillsMcpView";
 import { SshWorkspace } from "./components/ssh/SshWorkspace";
 import { requestSshSplitRight } from "./components/ssh/sshUiEvents";
 import { TitleBar } from "./components/TitleBar";
+import { TooltipProvider } from "./components/shadcn/tooltip";
 import { ToastViewport } from "./components/ui/ToastViewport";
+import { coworkEventBus } from "./lib/chat/coworkEventBus";
 import { getNavisApi } from "./lib/navisClient";
 import {
   dispatchScopedShortcut,
@@ -82,8 +84,11 @@ export function App() {
     void bootstrap();
     void useK8sStore.getState().bootstrapK8s();
     const api = getNavisApi();
-    const unsubEvent = api.cowork.onEvent((event) => {
+    const unsubGlobal = coworkEventBus.subscribeGlobal((event) => {
       applyCoworkEvent(event);
+    });
+    const unsubEvent = api.cowork.onEvent((event) => {
+      coworkEventBus.publish(event);
     });
     const unsubStorage = api.storage.onProgress((progress) => {
       setStorageMigrationProgress(progress);
@@ -94,6 +99,7 @@ export function App() {
     window.addEventListener("navis:new-session", handleTrayNewSession);
     return () => {
       unsubEvent();
+      unsubGlobal();
       unsubStorage();
       window.removeEventListener("navis:new-session", handleTrayNewSession);
       useToastStore.getState().clear();
@@ -259,6 +265,7 @@ export function App() {
   }, []);
 
   return (
+    <TooltipProvider delayDuration={300}>
     <div
       className="flex h-full w-full overflow-hidden"
       style={{
@@ -304,5 +311,6 @@ export function App() {
       {/* Toast Notification Viewport */}
       <ToastViewport />
     </div>
+    </TooltipProvider>
   );
 }

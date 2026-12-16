@@ -68,6 +68,12 @@ export function estimateMessagesTokens(
         if (!part || typeof part !== "object") continue;
         if ("text" in part && typeof part.text === "string") {
           total += estimateTextTokens(part.text);
+        } else if (
+          "type" in part &&
+          (part.type === "image" || part.type === "file")
+        ) {
+          // Avoid blowing up heuristic token counts by serializing inline base64 payloads
+          total += 1024;
         } else {
           try {
             total += estimateTextTokens(JSON.stringify(part));
@@ -175,7 +181,7 @@ export function truncateLargeOldToolOutputs(
 }
 
 /**
- * Tier 1 (>= 70%): Truncates large old tool outputs and runs AI SDK v6
+ * Tier 1 (>= 70%): Truncates large old tool outputs and runs AI SDK v7
  * `pruneMessages` to strip stale reasoning and aged tool calls without
  * disturbing recent turns.
  */
@@ -241,6 +247,14 @@ function serializeMessagesForSummary(messages: readonly ModelMessage[]): string 
         if (!part || typeof part !== "object" || !("type" in part)) continue;
         if (part.type === "text" && "text" in part) {
           partTexts.push(String(part.text).slice(0, 3000));
+        } else if (part.type === "image") {
+          partTexts.push("[image attachment]");
+        } else if (part.type === "file") {
+          const fname =
+            "filename" in part && typeof part.filename === "string"
+              ? part.filename
+              : "file";
+          partTexts.push(`[file attachment: ${fname}]`);
         } else if (part.type === "tool-call" && "toolName" in part) {
           const inputStr = JSON.stringify(
             "input" in part ? part.input : {},
@@ -301,7 +315,7 @@ export async function compactConversationWithLlm(params: {
 
   const generated = await generateText({
     model,
-    system: COMPACTION_SYSTEM_PROMPT,
+    instructions: COMPACTION_SYSTEM_PROMPT,
     prompt: `Summarize the following earlier conversation turns concisely:\n\n${transcript}`,
     maxOutputTokens: 4096,
     abortSignal: signal,

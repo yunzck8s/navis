@@ -50,13 +50,19 @@ import {
   K8sWsServerFrameSchema,
   ModelProtocolSchema,
   ModelTrackSchema,
+  OpenExternalUrlRequestSchema,
   PendingApprovalSchema,
   PermissionModeSchema,
+  RegenerateTurnRequestSchema,
+  RemoveUploadedFileRequestSchema,
   ScheduleItemSchema,
   SetExecutionModeRequestSchema,
   SetThinkingConfigRequestSchema,
+  SteerMessageRequestSchema,
+  StopSubagentRequestSchema,
   StorageBreakdownSchema,
   StorageRelocateRequestSchema,
+  UploadPastedFileRequestSchema,
   eipcEventChannel,
   eipcMessageChannel,
   normalizePermissionMode,
@@ -88,6 +94,30 @@ describe("@navis/ipc-contract", () => {
     expect(EIPC_CHANNELS.models.getGatewayStatus).toBe(
       "$eipc_message$_navis.models_$_getGatewayStatus",
     );
+    expect(EIPC_CHANNELS.window.openExternal).toBe(
+      "$eipc_message$_navis.window_$_openExternal",
+    );
+    expect(EIPC_CHANNELS.cowork.steerMessage).toBe(
+      "$eipc_message$_navis.cowork_$_steerMessage",
+    );
+    expect(
+      OpenExternalUrlRequestSchema.safeParse({ url: "https://example.com" }).success,
+    ).toBe(true);
+    expect(
+      RemoveUploadedFileRequestSchema.safeParse({ sessionId: "s1", filename: "a.png" }).success,
+    ).toBe(true);
+    expect(
+      UploadPastedFileRequestSchema.safeParse({ sessionId: "s1", name: "paste.png", mimeType: "image/png", dataBase64: "AAAA" }).success,
+    ).toBe(true);
+    expect(
+      RegenerateTurnRequestSchema.safeParse({ sessionId: "s1" }).success,
+    ).toBe(true);
+    expect(
+      SteerMessageRequestSchema.safeParse({ sessionId: "s1", text: "focus on tests", interrupt: true }).success,
+    ).toBe(true);
+    expect(
+      StopSubagentRequestSchema.safeParse({ sessionId: "s1", taskId: "sub-1" }).success,
+    ).toBe(true);
     expect("triggerOfficialLogin" in EIPC_CHANNELS.models).toBe(false);
     expect("getAuthStatus" in EIPC_CHANNELS.models).toBe(false);
   });
@@ -136,14 +166,19 @@ describe("@navis/ipc-contract", () => {
       { ...base, type: "subagent.done", taskId: "sub-1", status: "done", summary: "Found 2 errors" },
       { ...base, type: "output.updated", outputs: [], presentedPaths: ["report.md"] },
       { ...base, type: "mounts.updated", mounts: [] },
+      { ...base, type: "user.steered", entryId: "msg-1", text: "retry", attachments: ["trace.log"] },
       { ...base, type: "mcp.status", serverId: "mcp-1", status: "connected", toolCount: 2, tools: [{ name: "ping" }] },
-      { ...base, type: "turn.done", durationMs: 1200, costUsd: 0.004, isError: false },
+      { ...base, type: "source.added", sourceId: "src-1", sourceType: "url", url: "https://ai-sdk.dev", title: "AI SDK" },
+      { ...base, type: "turn.done", durationMs: 1200, costUsd: 0.004, reasoningTokens: 42, cacheReadTokens: 120, contextTokens: 1500, contextWindow: 200000, model: "claude-sonnet-4-5", isError: false },
       { ...base, type: "error", message: "Network timeout", code: "ETIMEDOUT" },
     ];
 
     for (const s of samples) {
       const parsed = CoworkEventSchema.safeParse(s);
       expect(parsed.success, `Failed event: ${s.type}`).toBe(true);
+      if (s.type === "turn.done" && parsed.success) {
+        expect(parsed.data).toMatchObject({ contextTokens: 1500 });
+      }
       if (s.type === "session.init" && parsed.success && parsed.data.type === "session.init") {
         expect(parsed.data.engine).toBe("ai-sdk");
       }

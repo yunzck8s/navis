@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { ensureKubectlScript, kubectlSetupCommand } from "./vmKubectl.js";
 import type { ExecutionMode, FolderMount } from "@navis/ipc-contract";
 import {
   getNativeBridge,
@@ -1067,12 +1068,15 @@ export class VmExecutionBackend implements ExecutionBackend {
       throw new DOMException("Command aborted", "AbortError");
     }
 
+    const install = kubectlSetupCommand.exec(opts.command.trim());
     const execPromise = this.bridge
       .vmExec(this.sessionId, {
         command: "/bin/sh",
-        args: ["-c", opts.command],
+        args: install
+          ? ["-c", ensureKubectlScript, "navis-ensure-kubectl", install[1], this.rootDir]
+          : ["-c", opts.command],
         cwd: vmCwd,
-        timeoutMs: opts.timeoutMs,
+        timeoutMs: opts.timeoutMs ?? (install ? 200_000 : undefined),
         maxOutputBytes: opts.maxOutputBytes,
       })
       .catch((err) => {

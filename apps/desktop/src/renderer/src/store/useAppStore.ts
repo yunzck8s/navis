@@ -37,10 +37,19 @@ import {
   ThemeMode,
   TimelineEntry,
   TranscriptSearchHit,
+  UploadedFile,
   UsageSummary,
   VmStatus,
 } from "@navis/ipc-contract";
 import { create } from "zustand";
+import { turnExpansionStore } from "../components/turnStatus/turnExpansionStore";
+import {
+  disposeSessionChat,
+  forceSyncSessionChat,
+  getSessionChat,
+  markToolCallDenied,
+  resetAllSessionChats,
+} from "../lib/chat/sessionChatRegistry";
 import {
   formatCompactTokens,
   getConfiguredProfiles,
@@ -67,6 +76,15 @@ export type SettingsTab =
   | "developer";
 export type InspectorTab = "workspace" | "outputs";
 export type ThinkingEffort = "min" | "low" | "med" | "high" | "max";
+
+export interface QueuedDraftItem {
+  id: string;
+  text: string;
+  attachments: string[];
+  thinkingEnabled: boolean;
+  thinkingEffort: ThinkingEffort;
+  steering?: Promise<boolean>;
+}
 
 function readStoredTheme(): ThemeMode {
   try {
@@ -238,6 +256,13 @@ interface AppState {
   selectSession(sessionId: string): Promise<void>;
   createSession(req?: CreateSessionRequest): Promise<CoworkSession | null>;
   deleteSession(sessionId: string): Promise<void>;
+  queuedBySession: Record<string, QueuedDraftItem[]>;
+  updateQueue(sessionId: string, update: (items: QueuedDraftItem[]) => QueuedDraftItem[]): void;
+  sendNextQueued(sessionId: string): void;
+  prepareSessionForSend(
+    text: string,
+    attachments?: string[],
+  ): Promise<CoworkSession | null>;
   sendMessage(text: string, attachments?: string[]): Promise<void>;
   interruptActiveSession(): Promise<void>;
   compactSession(sessionId?: string): Promise<CompactSessionResult | null>;
@@ -246,6 +271,20 @@ interface AppState {
   addFolderMount(hostPath?: string, mode?: MountMode): Promise<void>;
   updateFolderMountMode(mountId: string, mode: MountMode): Promise<void>;
   uploadFiles(filePaths?: string[]): Promise<void>;
+  removeUploadedFile(sessionId: string, filename: string): Promise<boolean>;
+  uploadPastedFile(
+    sessionId: string,
+    name: string,
+    mimeType: string,
+    dataBase64: string,
+  ): Promise<UploadedFile | null>;
+  steerMessage(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    interrupt?: boolean,
+  ): Promise<boolean>;
+  stopSubagent(sessionId: string, taskId: string): Promise<void>;
   openArtifactPreview(relativePath: string, openModal?: boolean): Promise<void>;
   exportArtifact(relativePath: string): Promise<void>;
   revealPath(targetPath: string): Promise<void>;
@@ -256,6 +295,7 @@ interface AppState {
     approvalId: string,
     decision: ApprovalDecision,
     reason?: string,
+    updatedInput?: Record<string, unknown>,
   ): Promise<void>;
   answerDialog(
     dialogId: string,
@@ -525,6 +565,29 @@ function foldTimeline(
           tokens: event.tokens ?? e.tokens,
         };
       });
+    case "user.steered":
+      return [...next, {
+        id: event.entryId,
+        kind: "user",
+        text: event.text,
+        attachments: event.attachments,
+        timestamp: event.timestamp,
+      }];
+    case "source.added":
+      return [
+        ...next,
+        {
+          id: `src-${Date.now()}-${Math.random()}`,
+          kind: "source",
+          sourceId: event.sourceId,
+          sourceType: event.sourceType,
+          url: event.url,
+          title: event.title,
+          mediaType: event.mediaType,
+          filename: event.filename,
+          timestamp: event.timestamp,
+        },
+      ];
     case "turn.done":
       return [
         ...finalizeTimelineStreaming(next, event.timestamp),
@@ -535,6 +598,16 @@ function foldTimeline(
           costUsd: event.costUsd,
           inputTokens: event.inputTokens,
           outputTokens: event.outputTokens,
+          ...(event.reasoningTokens !== undefined
+            ? { reasoningTokens: event.reasoningTokens }
+            : {}),
+          ...(event.cacheReadTokens !== undefined
+            ? { cacheReadTokens: event.cacheReadTokens }
+            : {}),
+          ...(event.contextWindow !== undefined
+            ? { contextWindow: event.contextWindow }
+            : {}),
+          ...(event.model ? { model: event.model } : {}),
           isError: event.isError,
           timestamp: event.timestamp,
         },
@@ -594,6 +667,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   platformInfo: null,
 
   sessions: [],
+  queuedBySession: {},
   activeSessionId: null,
   activeSession: null,
   pendingApprovals: [],
@@ -854,6 +928,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   setPreviewModalOpen: (open) => set({ previewModalOpen: open }),
 
   async bootstrap() {
+    set({ queuedBySession: {} });
+    resetAllSessionChats();
+    turnExpansionStore.reset();
     const api = getNavisApi();
     const state = get();
     const [
@@ -942,6 +1019,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   async selectSession(sessionId) {
     const api = getNavisApi();
     const session = await api.cowork.getSession({ sessionId });
+    if (session) {
+      forceSyncSessionChat(session, get().pendingApprovals);
+    }
     set({
       activeView: "cowork",
       activeSessionId: sessionId,
@@ -991,6 +1071,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   async deleteSession(sessionId) {
     const api = getNavisApi();
     await api.cowork.deleteSession({ sessionId });
+    disposeSessionChat(sessionId);
+    get().updateQueue(sessionId, () => []);
+    turnExpansionStore.clearSession(sessionId);
     const sessions = await api.cowork.listSessions();
     const state = get();
     if (state.activeSessionId === sessionId) {
@@ -1008,6 +1091,117 @@ export const useAppStore = create<AppState>((set, get) => ({
     } else {
       set({ sessions });
     }
+  },
+
+  updateQueue(sessionId, update) {
+    set((s) => {
+      const queuedBySession = { ...s.queuedBySession };
+      const items = update(queuedBySession[sessionId] ?? []);
+      if (items.length) queuedBySession[sessionId] = items;
+      else delete queuedBySession[sessionId];
+      return { queuedBySession };
+    });
+  },
+
+  sendNextQueued(sessionId) {
+    const state = get();
+    const head = state.queuedBySession[sessionId]?.[0];
+    const chat = getSessionChat(sessionId);
+    const session = state.activeSession?.id === sessionId
+      ? state.activeSession
+      : state.sessions.find((s) => s.id === sessionId);
+    if (
+      !head || head.steering || !chat || !session ||
+      (session.status !== "idle" && session.status !== "error") ||
+      state.pendingApprovals.some((a) => a.sessionId === sessionId) ||
+      state.pendingDialogs.some((d) => d.sessionId === sessionId)
+    ) return;
+
+    const { id, text, attachments, thinkingEnabled, thinkingEffort } = head;
+    const timestamp = new Date().toISOString();
+    const entry: TimelineEntry = { id, kind: "user", text, attachments, timestamp };
+    state.updateQueue(sessionId, (items) => items.slice(1));
+    set((s) => ({
+      sessions: s.sessions.map((item) =>
+        item.id === sessionId ? { ...item, status: "running" } : item,
+      ),
+      activeSession: s.activeSession?.id === sessionId
+        ? {
+            ...s.activeSession,
+            status: "running",
+            timeline: [...s.activeSession.timeline, entry],
+          }
+        : s.activeSession,
+    }));
+    void chat.sendMessage(
+      {
+        id,
+        role: "user",
+        parts: [{ type: "text", text }],
+        metadata: { timestamp, timelineEntryId: id, attachments },
+      },
+      { body: { attachments, thinkingEnabled, thinkingEffort } },
+    );
+  },
+
+  async prepareSessionForSend(text, attachments) {
+    const api = getNavisApi();
+    const state = get();
+    const configured = getConfiguredProfiles(state.profiles);
+    if (configured.length === 0) {
+      get().showToast("尚未配置可用模型，请先添加 API 密钥或外部网关。");
+      set({ settingsOpen: true, settingsTab: "models" });
+      return null;
+    }
+
+    let session = get().activeSession;
+    if (!session) {
+      session = await get().createSession();
+      if (!session) return null;
+    }
+
+    const activeProfileValid = configured.some(
+      (p) => p.id === session!.profileId,
+    );
+    if (!activeProfileValid && configured[0]) {
+      try {
+        session = await api.cowork.setModel({
+          sessionId: session.id,
+          profileId: configured[0].id,
+          model: configured[0].model,
+        });
+        set({ activeSession: session });
+      } catch {
+        // continue and let backend handle if needed
+      }
+    }
+
+    const optimisticEntry: TimelineEntry = {
+      id: `user-${crypto.randomUUID()}`,
+      kind: "user",
+      text,
+      attachments,
+      timestamp: new Date().toISOString(),
+    };
+    const trimmedTitle = text.trim().slice(0, 36);
+    set((s) => ({
+      activeSession: s.activeSession
+        ? {
+            ...s.activeSession,
+            title:
+              s.activeSession.timeline.length === 0 &&
+              (s.activeSession.title === "New Cowork Session" ||
+                s.activeSession.title === "新任务") &&
+              trimmedTitle
+                ? trimmedTitle
+                : s.activeSession.title,
+            status: "running",
+            timeline: [...s.activeSession.timeline, optimisticEntry],
+          }
+        : null,
+    }));
+
+    return get().activeSession ?? session;
   },
 
   async sendMessage(text, attachments) {
@@ -1043,7 +1237,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const optimisticEntry: TimelineEntry = {
-      id: `user-${Date.now()}`,
+      id: `user-${crypto.randomUUID()}`,
       kind: "user",
       text,
       attachments,
@@ -1069,6 +1263,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       await api.cowork.sendMessage({
         sessionId: session.id,
+        entryId: optimisticEntry.id,
         text,
         attachments,
         thinkingEnabled: get().thinkingEnabled,
@@ -1120,6 +1315,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().showToast(res.message || "当前上下文较精简，暂无需压缩");
         return res;
       }
+      set((s) => s.activeSession?.id === targetId
+        ? { activeSession: { ...s.activeSession, contextTokens: res.afterTokens } }
+        : s,
+      );
       const beforeLabel =
         formatCompactTokens(res.beforeTokens) || String(res.beforeTokens);
       const afterLabel =
@@ -1331,6 +1530,82 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().showToast(`已上传 ${files.length} 个文件`);
   },
 
+  async removeUploadedFile(sessionId, filename) {
+    try {
+      const { ok } = await getNavisApi().cowork.removeUploadedFile({ sessionId, filename });
+      if (!ok) throw new Error("移除附件失败");
+      set((s) => ({
+        activeSession:
+          s.activeSession && s.activeSession.id === sessionId
+            ? {
+                ...s.activeSession,
+                uploads: s.activeSession.uploads.filter(
+                  (u) => u.name !== filename,
+                ),
+              }
+            : s.activeSession,
+      }));
+      return true;
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  },
+
+  async uploadPastedFile(sessionId, name, mimeType, dataBase64) {
+    try {
+      const uploaded = await getNavisApi().cowork.uploadPastedFile({
+        sessionId,
+        name,
+        mimeType,
+        dataBase64,
+      });
+      set((s) => {
+        if (!s.activeSession || s.activeSession.id !== sessionId) return s;
+        const filtered = s.activeSession.uploads.filter(
+          (u) => u.name !== uploaded.name,
+        );
+        return {
+          activeSession: {
+            ...s.activeSession,
+            uploads: [...filtered, uploaded],
+          },
+        };
+      });
+      return uploaded;
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  },
+
+  async steerMessage(sessionId, text, attachments, interrupt) {
+    try {
+      const res = await getNavisApi().cowork.steerMessage({
+        sessionId,
+        text,
+        attachments,
+        interrupt,
+      });
+      if (!res.ok || !res.delivered) {
+        get().showToast("补充指令未送达，已保留原内容");
+        return false;
+      }
+      return true;
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  },
+
+  async stopSubagent(sessionId, taskId) {
+    try {
+      await getNavisApi().cowork.stopSubagent({ sessionId, taskId });
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
+  },
+
   async openArtifactPreview(relativePath, openModal = false) {
     const sessionId = get().activeSessionId;
     if (!sessionId) return;
@@ -1397,7 +1672,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  async decideApproval(approvalId, decision, reason) {
+  async decideApproval(approvalId, decision, reason, updatedInput) {
     const api = getNavisApi();
     const target = get().pendingApprovals.find((a) => a.id === approvalId);
 
@@ -1440,11 +1715,17 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (matchedIdx !== -1) {
           const matched = nextTimeline[matchedIdx];
           if (matched.kind === "tool") {
+            if (decision === "deny") {
+              markToolCallDenied(nextActive.id, matched.toolId);
+            }
             nextTimeline[matchedIdx] = {
               ...matched,
               status: decision === "deny" ? "denied" : "running",
             };
           }
+        }
+        if (decision === "deny" && target?.toolCallId) {
+          markToolCallDenied(nextActive.id, target.toolCallId);
         }
         const remainingForSession = nextApprovals.filter(
           (a) => a.sessionId === nextActive!.id,
@@ -1466,7 +1747,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
 
     try {
-      await api.approval.decide({ approvalId, decision, reason });
+      await api.approval.decide({
+        approvalId,
+        decision,
+        reason,
+        ...(updatedInput !== undefined ? { updatedInput } : {}),
+      });
       void get().refreshSessions();
     } catch {
       if (target) {
@@ -1482,10 +1768,36 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async answerDialog(dialogId, answer) {
     const api = getNavisApi();
+    const targetDialog = get().pendingDialogs.find((d) => d.id === dialogId);
     await api.approval.answerDialog({ dialogId, ...answer });
-    set((s) => ({
-      pendingDialogs: s.pendingDialogs.filter((d) => d.id !== dialogId),
-    }));
+    set((s) => {
+      const nextDialogs = s.pendingDialogs.filter((d) => d.id !== dialogId);
+      const targetSessionId = targetDialog?.sessionId ?? s.activeSession?.id;
+      const remainingForSession = targetSessionId
+        ? nextDialogs.filter((d) => d.sessionId === targetSessionId).length
+        : 0;
+      const shouldResume = remainingForSession === 0;
+      const nextActive =
+        shouldResume &&
+        s.activeSession &&
+        (!targetDialog || s.activeSession.id === targetDialog.sessionId) &&
+        s.activeSession.status === "waiting_dialog"
+          ? { ...s.activeSession, status: "running" as const }
+          : s.activeSession;
+      const nextSessions =
+        shouldResume && targetSessionId
+          ? s.sessions.map((sess) =>
+              sess.id === targetSessionId && sess.status === "waiting_dialog"
+                ? { ...sess, status: "running" as const }
+                : sess,
+            )
+          : s.sessions;
+      return {
+        pendingDialogs: nextDialogs,
+        activeSession: nextActive,
+        sessions: nextSessions,
+      };
+    });
   },
 
   async refreshModelsAndAuth() {
@@ -1718,6 +2030,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeSession = {
           ...activeSession,
           status: nextStatus,
+          ...(event.type === "turn.done" ? { contextTokens: event.contextTokens } : {}),
           mounts: nextMounts,
           mountCount: nextMounts.filter((m) => m.mode !== "off").length,
           outputs: nextOutputs,
@@ -1769,5 +2082,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         inspectorTab,
       };
     });
+    if (event.type === "turn.done" && get().queuedBySession[event.sessionId]) {
+      // Let the previous transport consume its finish chunk before reusing Chat.
+      setTimeout(async () => {
+        const queue = get().queuedBySession[event.sessionId] ?? [];
+        await Promise.all(queue.map((item) => item.steering));
+        get().sendNextQueued(event.sessionId);
+      }, 0);
+    }
   },
 }));

@@ -15,6 +15,7 @@ import {
   type CoworkSessionSummary,
   type CreateScheduleRequest,
   type CreateSessionRequest,
+  type EditAndResendRequest,
   type ExecutionMode,
   type ExportOutputRequest,
   type FolderMount,
@@ -26,18 +27,23 @@ import {
   type PendingApproval,
   type PendingDialog,
   type ReadOutputPreviewRequest,
+  type RegenerateTurnRequest,
+  type RemoveUploadedFileRequest,
   type ScheduleItem,
   type SendMessageRequest,
   type SetPermissionModeRequest,
   type SetSessionModelRequest,
   type SetThinkingConfigRequest,
   type SshActiveContext,
+  type SteerMessageRequest,
+  type StopSubagentRequest,
   type TimelineEntry,
   type TranscriptSearchHit,
   type TranscriptSearchRequest,
   type UpdateFolderMountModeRequest,
   type UploadedFile,
   type UploadFilesRequest,
+  type UploadPastedFileRequest,
 } from "@navis/ipc-contract";
 import {
   acquireLeasedModelEndpoint,
@@ -66,6 +72,7 @@ import {
 import { searchSessionTranscripts } from "../workers/transcriptSearchWorker.js";
 import type {
   AgentWorkerInboundMessage,
+  TurnHistoryEntry,
   AgentWorkerOutboundMessage,
   McpWorkerInboundMessage,
   McpWorkerOutboundMessage,
@@ -79,6 +86,7 @@ export { isModelProfileConfigured };
 export interface WorkerPortLike<TIn, TOut> {
   postMessage(msg: TIn): void;
   onMessage(handler: (msg: TOut) => void): void;
+  onExit?(handler: () => void): void;
 }
 
 export interface CoworkManagerDeps {
@@ -236,6 +244,11 @@ export class CoworkManager {
   private readonly vmProcessToSession = new Map<string, string>();
   private readonly outputWatchers = new Map<string, fs.FSWatcher>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private readonly pendingSteers = new Map<
+    string,
+    { sessionId: string; resolve: (delivered: boolean) => void }
+  >();
+  private agentExited = false;
   private readonly pendingHostApprovals = new Map<
     string,
     (res: { decision: ApprovalDecision; reason?: string }) => void
@@ -296,7 +309,19 @@ export class CoworkManager {
   }
 
   private bindWorkers(): void {
+    this.deps.agentWorker?.onExit?.(() => {
+      this.agentExited = true;
+      this.cancelPendingSteers();
+    });
     this.deps.agentWorker?.onMessage((msg) => {
+      if (msg.type === "steer_result") {
+        const pending = this.pendingSteers.get(msg.requestId);
+        if (pending?.sessionId === msg.sessionId) {
+          this.pendingSteers.delete(msg.requestId);
+          pending.resolve(msg.delivered);
+        }
+        return;
+      }
       if (msg.type === "event") {
         this.handleIncomingEvent(msg.event);
         return;
@@ -306,6 +331,11 @@ export class CoworkManager {
         if (pending) {
           this.pendingCompactions.delete(msg.requestId);
           clearTimeout(pending.timer);
+          const session = this.sessions.get(msg.sessionId);
+          if (session && msg.ok && msg.compacted) {
+            session.contextTokens = msg.afterTokens;
+            this.persistSession(session);
+          }
           pending.resolve({
             ok: msg.ok,
             compacted: msg.compacted,
@@ -556,6 +586,7 @@ export class CoworkManager {
   }
 
   async deleteSession(sessionId: string): Promise<{ ok: boolean }> {
+    this.cancelPendingSteers(sessionId);
     this.deps.agentWorker?.postMessage({ type: "stop_session", sessionId });
     this.activeAgentSessions.delete(sessionId);
     this.revokeSessionLeases(sessionId);
@@ -600,19 +631,11 @@ export class CoworkManager {
       throw new Error(`未找到会话：${req.sessionId}`);
     }
 
-    const prevThinkingEnabled = session.thinkingEnabled ?? true;
-    const prevThinkingEffort = session.thinkingEffort ?? "med";
-    if (req.thinkingEnabled !== undefined) {
-      session.thinkingEnabled = req.thinkingEnabled;
+    if (req.entryId && session.timeline.some((e) => e.id === req.entryId)) {
+      throw new Error("消息 ID 重复");
     }
-    if (req.thinkingEffort !== undefined) {
-      session.thinkingEffort = req.thinkingEffort;
-    }
-    const thinkingEnabled = session.thinkingEnabled ?? true;
-    const thinkingEffort = session.thinkingEffort ?? "med";
-    const thinkingChanged =
-      thinkingEnabled !== prevThinkingEnabled ||
-      thinkingEffort !== prevThinkingEffort;
+    const { thinkingEnabled, thinkingEffort, thinkingChanged } =
+      this.applyTurnThinking(session, req);
 
     const priorTimeline = session.timeline.slice();
     const now = new Date().toISOString();
@@ -626,7 +649,7 @@ export class CoworkManager {
     }
 
     const userEntry: TimelineEntry = {
-      id: `msg-${randomUUID().slice(0, 8)}`,
+      id: req.entryId ?? `msg-${randomUUID().slice(0, 8)}`,
       kind: "user",
       text: req.text,
       attachments: req.attachments,
@@ -638,7 +661,37 @@ export class CoworkManager {
     this.appendTranscript(session.id, userEntry);
     this.persistSession(session);
 
-    // Ensure session uses a genuinely configured model before launching agent runtime
+    const activeRuntimeMode = await this.ensureAgentReadyForTurn(
+      session,
+      priorTimeline,
+      thinkingChanged,
+    );
+    if (!activeRuntimeMode) {
+      return { ok: false };
+    }
+
+    this.deps.agentWorker?.postMessage({
+      type: "send_message",
+      entryId: userEntry.id,
+      sessionId: session.id,
+      text: req.text,
+      attachments: req.attachments,
+      thinkingEnabled,
+      thinkingEffort,
+      systemPrompt: this.buildCoworkSystemPrompt(session, activeRuntimeMode),
+    });
+
+    return { ok: true };
+  }
+
+  private async ensureAgentReadyForTurn(
+    session: CoworkSession,
+    priorTimeline: TimelineEntry[],
+    thinkingChanged: boolean,
+  ): Promise<ExecutionMode | null> {
+    const thinkingEnabled = session.thinkingEnabled ?? true;
+    const thinkingEffort = session.thinkingEffort ?? "med";
+
     const profiles = await this.deps.opsDaemon.listProfiles();
     const configuredProfiles = profiles.filter((p) =>
       isModelProfileConfigured(p),
@@ -670,7 +723,7 @@ export class CoworkManager {
       });
       session.status = "idle";
       this.persistSession(session);
-      return { ok: false };
+      return null;
     }
 
     if (!this.deps.agentWorker) {
@@ -683,7 +736,7 @@ export class CoworkManager {
       });
       session.status = "idle";
       this.persistSession(session);
-      return { ok: false };
+      return null;
     }
 
     const execMode = this.deps.vmClient.getExecutionMode().mode;
@@ -709,7 +762,7 @@ export class CoworkManager {
         });
         session.status = "idle";
         this.persistSession(session);
-        return { ok: false };
+        return null;
       }
     } else if (thinkingChanged) {
       this.deps.agentWorker.postMessage({
@@ -720,18 +773,148 @@ export class CoworkManager {
       });
     }
 
-    const activeRuntimeMode =
-      this.activeAgentSessions.get(session.id)?.executionMode ?? "local";
-    this.deps.agentWorker.postMessage({
-      type: "send_message",
+    return this.activeAgentSessions.get(session.id)?.executionMode ?? "local";
+  }
+
+  private applyTurnThinking(
+    session: CoworkSession,
+    req: Pick<SendMessageRequest, "thinkingEnabled" | "thinkingEffort">,
+  ) {
+    const prevThinkingEnabled = session.thinkingEnabled ?? true;
+    const prevThinkingEffort = session.thinkingEffort ?? "med";
+    if (req.thinkingEnabled !== undefined) {
+      session.thinkingEnabled = req.thinkingEnabled;
+    }
+    if (req.thinkingEffort !== undefined) {
+      session.thinkingEffort = req.thinkingEffort;
+    }
+    const thinkingEnabled = session.thinkingEnabled ?? true;
+    const thinkingEffort = session.thinkingEffort ?? "med";
+    const thinkingChanged =
+      thinkingEnabled !== prevThinkingEnabled ||
+      thinkingEffort !== prevThinkingEffort;
+
+    return { thinkingEnabled, thinkingEffort, thinkingChanged };
+  }
+
+  async regenerateTurn(req: RegenerateTurnRequest): Promise<{ ok: boolean }> {
+    return this.replayTurn(req, req.fromTimelineEntryId);
+  }
+
+  async editAndResend(req: EditAndResendRequest): Promise<{ ok: boolean }> {
+    return this.replayTurn(req, req.entryId);
+  }
+
+  private async replayTurn(
+    req: RegenerateTurnRequest | EditAndResendRequest,
+    entryId: string | undefined,
+  ): Promise<{ ok: boolean }> {
+    const session = this.sessions.get(req.sessionId);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
+    if (["running", "waiting_approval", "waiting_dialog"].includes(session.status)) {
+      throw new Error("当前轮次尚未结束，无法修改历史消息");
+    }
+    const targetIdx = entryId === undefined
+      ? session.timeline.map((e) => e.kind).lastIndexOf("user")
+      : session.timeline.findIndex((e) => e.id === entryId);
+    const target = session.timeline[targetIdx];
+    if (target?.kind !== "user") throw new Error("未找到指定的用户消息");
+
+    const { thinkingEnabled, thinkingEffort, thinkingChanged } =
+      this.applyTurnThinking(session, req);
+    const priorTimeline = session.timeline.slice(0, targetIdx + 1);
+    session.status = "running";
+    const activeRuntimeMode = await this.ensureAgentReadyForTurn(
+      session,
+      priorTimeline,
+      thinkingChanged,
+    );
+    if (!activeRuntimeMode) return { ok: false };
+
+    const now = new Date().toISOString();
+    if ("text" in req) {
+      const updated = { ...target, text: req.text, attachments: req.attachments, timestamp: now };
+      priorTimeline[targetIdx] = updated;
+      this.appendTranscript(session.id, updated);
+    }
+    session.timeline = priorTimeline;
+    session.updatedAt = now;
+    this.persistSession(session);
+
+    // Legacy and compacted model histories may lack this timeline anchor.
+    const history: TurnHistoryEntry[] = [];
+    for (const e of priorTimeline) {
+      if (e.kind === "user") {
+        history.push({ id: e.id, role: "user", text: e.text, attachments: e.attachments });
+      } else if (e.kind === "text" && e.text.trim()) {
+        history.push({ id: e.id, role: "assistant", text: e.text });
+      }
+    }
+    const common = {
       sessionId: session.id,
-      text: req.text,
-      attachments: req.attachments,
+      entryId: target.id,
+      history,
       thinkingEnabled,
       thinkingEffort,
       systemPrompt: this.buildCoworkSystemPrompt(session, activeRuntimeMode),
-    });
+    };
+    this.deps.agentWorker?.postMessage(
+      "text" in req
+        ? { ...common, type: "edit_and_resend", text: req.text, attachments: req.attachments }
+        : { ...common, type: "regenerate_turn" },
+    );
+    return { ok: true };
+  }
 
+  private cancelPendingSteers(sessionId?: string): void {
+    for (const [id, pending] of this.pendingSteers) {
+      if (sessionId && pending.sessionId !== sessionId) continue;
+      this.pendingSteers.delete(id);
+      pending.resolve(false);
+    }
+  }
+
+  async steerMessage(
+    req: SteerMessageRequest,
+  ): Promise<{ ok: boolean; delivered?: boolean }> {
+    const session = this.sessions.get(req.sessionId);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
+    const worker = this.deps.agentWorker;
+    if (!worker || this.agentExited) {
+      return { ok: false, delivered: false };
+    }
+    const requestId = `msg-${randomUUID()}`;
+    try {
+      const delivered = await new Promise<boolean>((resolve) => {
+        this.pendingSteers.set(requestId, { sessionId: session.id, resolve });
+        worker.postMessage({ ...req, type: "steer_message", requestId });
+      });
+      if (delivered) {
+        this.handleIncomingEvent({
+          type: "user.steered",
+          sessionId: session.id,
+          entryId: requestId,
+          text: req.text,
+          attachments: req.attachments,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return { ok: delivered, delivered };
+    } finally {
+      this.pendingSteers.delete(requestId);
+    }
+  }
+
+  async stopSubagent(req: StopSubagentRequest): Promise<{ ok: boolean }> {
+    const session = this.sessions.get(req.sessionId);
+    if (!session || !this.deps.agentWorker) {
+      return { ok: false };
+    }
+    this.deps.agentWorker.postMessage({
+      type: "stop_subagent",
+      sessionId: session.id,
+      taskId: req.taskId,
+    });
     return { ok: true };
   }
 
@@ -1117,6 +1300,60 @@ export class CoworkManager {
     session.updatedAt = new Date().toISOString();
     this.persistSession(session);
     return added;
+  }
+
+  async removeUploadedFile(
+    req: RemoveUploadedFileRequest,
+  ): Promise<{ ok: boolean }> {
+    const session = this.sessions.get(req.sessionId);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
+
+    const upload = session.uploads.find(
+      (u) => u.name === req.filename && u.relativePath === req.filename,
+    );
+    if (!upload || /[/\\:]/.test(req.filename) || [".", ".."].includes(req.filename)) {
+      throw new Error("未找到已登记的附件");
+    }
+    // Missing files are already removed. Other failures must preserve the record.
+    this.native.safeDeleteFile(session.workspaceDir, path.join("uploads", upload.relativePath));
+    session.uploads = session.uploads.filter((u) => u.id !== upload.id);
+    session.updatedAt = new Date().toISOString();
+    this.persistSession(session);
+    return { ok: true };
+  }
+
+  async uploadPastedFile(req: UploadPastedFileRequest): Promise<UploadedFile> {
+    const session = this.sessions.get(req.sessionId);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
+
+    const cleanBase =
+      path.basename(req.name).replace(/[<>:"/\\|?*]/g, "_").trim() ||
+      `paste-${Date.now()}.png`;
+    const buf = Buffer.from(req.dataBase64, "base64");
+    const MAX_PASTE_BYTES = 20 * 1024 * 1024;
+    if (buf.byteLength === 0 || buf.byteLength > MAX_PASTE_BYTES) {
+      throw new Error("粘贴文件大小超出允许范围（最大 20 MiB）");
+    }
+
+    const uploadsDir = path.join(session.workspaceDir, "uploads");
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    this.native.writeSafeFile(uploadsDir, cleanBase, buf, true);
+
+    const entry: UploadedFile = {
+      id: `up-${randomUUID().slice(0, 8)}`,
+      name: cleanBase,
+      relativePath: cleanBase,
+      sizeBytes: buf.byteLength,
+      mimeType: req.mimeType || guessMimeType(cleanBase),
+      uploadedAt: new Date().toISOString(),
+    };
+    session.uploads = [
+      ...session.uploads.filter((u) => u.relativePath !== cleanBase),
+      entry,
+    ];
+    session.updatedAt = new Date().toISOString();
+    this.persistSession(session);
+    return entry;
   }
 
   listOutputs(sessionId: string): OutputArtifact[] {
@@ -1708,6 +1945,7 @@ export class CoworkManager {
   }
 
   dispose(): void {
+    this.cancelPendingSteers();
     if (this.scheduleTicker) {
       clearInterval(this.scheduleTicker);
       this.scheduleTicker = null;
@@ -1956,12 +2194,41 @@ export class CoworkManager {
         }
         return;
       }
+      case "user.steered": {
+        const entry: TimelineEntry = {
+          id: event.entryId,
+          kind: "user",
+          text: event.text,
+          attachments: event.attachments,
+          timestamp: event.timestamp,
+        };
+        session.timeline.push(entry);
+        this.appendTranscript(session.id, entry);
+        return;
+      }
+      case "source.added": {
+        const entry: TimelineEntry = {
+          id: `src-${randomUUID().slice(0, 8)}`,
+          kind: "source",
+          sourceId: event.sourceId,
+          sourceType: event.sourceType,
+          url: event.url,
+          title: event.title,
+          mediaType: event.mediaType,
+          filename: event.filename,
+          timestamp: event.timestamp,
+        };
+        session.timeline.push(entry);
+        this.appendTranscript(session.id, entry);
+        return;
+      }
       case "output.updated": {
         session.outputs = event.outputs;
         session.outputCount = event.outputs.length;
         return;
       }
       case "turn.done": {
+        session.contextTokens = event.contextTokens;
         this.finalizeStreamingEntries(session, event.timestamp);
         // Append finalized assistant text blocks to transcript
         for (const item of session.timeline.slice(-3)) {
@@ -1976,6 +2243,16 @@ export class CoworkManager {
           costUsd: event.costUsd,
           inputTokens: event.inputTokens,
           outputTokens: event.outputTokens,
+          ...(event.reasoningTokens !== undefined
+            ? { reasoningTokens: event.reasoningTokens }
+            : {}),
+          ...(event.cacheReadTokens !== undefined
+            ? { cacheReadTokens: event.cacheReadTokens }
+            : {}),
+          ...(event.contextWindow !== undefined
+            ? { contextWindow: event.contextWindow }
+            : {}),
+          ...(event.model ? { model: event.model } : {}),
           isError: event.isError,
           timestamp: event.timestamp,
         };

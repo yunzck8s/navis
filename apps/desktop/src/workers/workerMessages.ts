@@ -13,7 +13,7 @@ import type {
 } from "@navis/ipc-contract";
 
 /* -------------------------------------------------------------------------- */
-/*  agentRuntimeWorker messages (Vercel AI SDK v6 core)                       */
+/*  agentRuntimeWorker messages (Vercel AI SDK v7 core)                       */
 /* -------------------------------------------------------------------------- */
 
 export interface LeasedModelEndpoint {
@@ -37,6 +37,13 @@ export interface SessionMcpRuntimeConfig {
   externalMcpServers: string[];
 }
 
+export interface TurnHistoryEntry {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  attachments?: string[];
+}
+
 export type AgentWorkerInboundMessage =
   | {
       type: "start_or_update_session";
@@ -58,6 +65,7 @@ export type AgentWorkerInboundMessage =
     }
   | {
       type: "send_message";
+      entryId?: string;
       sessionId: string;
       text: string;
       attachments?: string[];
@@ -65,6 +73,39 @@ export type AgentWorkerInboundMessage =
       thinkingEffort?: ThinkingEffortLevel;
       /** 若本轮前动态更新了系统提示/上下文（如 K8s/SSH 活跃上下文变化） */
       systemPrompt?: string;
+    }
+  | {
+      type: "steer_message";
+      requestId: string;
+      sessionId: string;
+      text: string;
+      attachments?: string[];
+      interrupt?: boolean;
+    }
+  | {
+      type: "regenerate_turn";
+      entryId: string;
+      history: TurnHistoryEntry[];
+      sessionId: string;
+      thinkingEnabled?: boolean;
+      thinkingEffort?: ThinkingEffortLevel;
+      systemPrompt?: string;
+    }
+  | {
+      type: "edit_and_resend";
+      sessionId: string;
+      text: string;
+      attachments?: string[];
+      entryId: string;
+      history: TurnHistoryEntry[];
+      thinkingEnabled?: boolean;
+      thinkingEffort?: ThinkingEffortLevel;
+      systemPrompt?: string;
+    }
+  | {
+      type: "stop_subagent";
+      sessionId: string;
+      taskId: string;
     }
   | { type: "interrupt"; sessionId: string }
   | { type: "stop_session"; sessionId: string }
@@ -136,6 +177,12 @@ export type AgentWorkerInboundMessage =
     };
 
 export type AgentWorkerOutboundMessage =
+  | {
+      type: "steer_result";
+      requestId: string;
+      sessionId: string;
+      delivered: boolean;
+    }
   | { type: "ready" }
   | { type: "event"; event: CoworkEvent }
   | {

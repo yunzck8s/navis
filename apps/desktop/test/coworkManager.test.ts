@@ -96,6 +96,30 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
       expect(uploaded).toHaveLength(1);
       expect(uploaded[0].name).toBe("notes.txt");
 
+      const removal = { sessionId: session.id, filename: "notes.txt" };
+      const target = path.join(session.workspaceDir, "uploads", removal.filename);
+      await expect(
+        mgr.removeUploadedFile({ ...removal, filename: "../notes.txt" }),
+      ).rejects.toThrow();
+      expect(fs.existsSync(target)).toBe(true);
+      await mgr.removeUploadedFile(removal);
+      expect(fs.existsSync(target)).toBe(false);
+      expect(mgr.getSession(session.id)?.uploads).toEqual([]);
+
+      // Replacing a registered file with a directory must never enable recursion.
+      await mgr.uploadFiles({ sessionId: session.id, filePaths: [uploadSrc] });
+      fs.unlinkSync(target);
+      fs.mkdirSync(target);
+      const child = path.join(target, "keep.txt");
+      fs.writeFileSync(child, "keep");
+      await expect(mgr.removeUploadedFile(removal)).rejects.toThrow();
+      expect(fs.readFileSync(child, "utf8")).toBe("keep");
+      expect(mgr.getSession(session.id)?.uploads).toHaveLength(1);
+      fs.unlinkSync(child);
+      fs.rmdirSync(target);
+      await mgr.removeUploadedFile(removal);
+      expect(mgr.getSession(session.id)?.uploads).toEqual([]);
+
       // Outputs preview + path traversal rejection + export
       const outputFile = path.join(session.workspaceDir, "outputs", "report.md");
       fs.writeFileSync(outputFile, "# Summary\nAll checks passed.");
@@ -314,6 +338,28 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
         text: "Inspect VM repo",
       });
       expect(sendRes.ok).toBe(true);
+
+      for (const delivered of [false, true]) {
+        const pending = mgr.steerMessage({ sessionId: session.id, text: "adjust" });
+        const sent = workerSent.at(-1);
+        if (sent?.type !== "steer_message") throw new Error("Missing steering request");
+        const findEntry = () => mgr.getSession(session.id)?.timeline.find(
+          (entry) => entry.id === sent.requestId,
+        );
+        expect(findEntry()).toBeUndefined();
+        workerListener?.({
+          type: "steer_result",
+          sessionId: session.id,
+          requestId: sent.requestId,
+          delivered,
+        });
+        expect(await pending).toEqual({ ok: delivered, delivered });
+        if (delivered) {
+          expect(findEntry()).toMatchObject({ kind: "user", text: "adjust" });
+        } else {
+          expect(findEntry()).toBeUndefined();
+        }
+      }
 
       // 1. start_or_update_session uses VM mode + 256-bit Lease Token (ZERO raw API keys!)
       const startMsg = workerSent.find(
@@ -728,6 +774,7 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
 
       // compactSession EIPC round-trip works cleanly
       const compactRes = await mgr.compactSession("cw-legacy-1");
+      expect(mgr.getSession("cw-legacy-1")?.contextTokens).toBe(9000);
       expect(compactRes).toEqual({
         ok: true,
         compacted: true,

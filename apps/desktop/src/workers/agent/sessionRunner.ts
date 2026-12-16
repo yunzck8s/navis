@@ -1,3 +1,4 @@
+import path from "node:path";
 import type {
   AgentModelConfig,
   ApprovalDecision,
@@ -6,7 +7,17 @@ import type {
   PermissionMode,
   ThinkingEffortLevel,
 } from "@navis/ipc-contract";
-import { type ModelMessage, stepCountIs, streamText, type ToolSet } from "ai";
+import {
+  experimental_createSteering,
+  type Experimental_Steering,
+  type FilePart,
+  isStepCount,
+  type ModelMessage,
+  streamText,
+  type TextPart,
+  type ToolSet,
+} from "ai";
+import { getNativeBridge } from "../../main/nativeBridge.js";
 import type {
   AgentWorkerInboundMessage,
   LeasedModelEndpoint,
@@ -14,6 +25,7 @@ import type {
 } from "../workerMessages.js";
 import {
   applyUpdatedToolCallInput,
+  createStreamToolApproval,
   type DialogAnswer,
   SessionApprovalGate,
 } from "./approvalGate.js";
@@ -31,6 +43,7 @@ import {
   extractToolOutputSummary,
   McpToolAggregator,
 } from "./mcpToolAggregator.js";
+import { projectLegacyMcpResults } from "./mcpModelOutput.js";
 import {
   buildSystemMessage,
   estimateTurnCostUsd,
@@ -52,10 +65,75 @@ import type {
 } from "./types.js";
 
 const DEFAULT_MAX_STEPS = 50;
+const MAX_MULTIMODAL_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MiB
+
+const IMAGE_MEDIA_TYPES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+function buildUserMessageContent(
+  workspaceDir: string,
+  text: string,
+  attachments?: string[],
+): string | Array<TextPart | FilePart> {
+  if (!attachments || attachments.length === 0) {
+    return text;
+  }
+
+  const mediaParts: Array<FilePart> = [];
+  const textAttachments: string[] = [];
+
+  for (const name of attachments) {
+    const baseName = path.basename(name);
+    const ext = path.extname(baseName).toLowerCase();
+    const imageMime = IMAGE_MEDIA_TYPES[ext];
+    const isPdf = ext === ".pdf";
+
+    if ((imageMime || isPdf) && !/[/\\:]/.test(name)) {
+      try {
+        const data = getNativeBridge().readSafeFile(
+          workspaceDir,
+          path.join("uploads", baseName),
+          MAX_MULTIMODAL_ATTACHMENT_BYTES,
+        );
+        if (data.byteLength > 0) {
+          const base64 = data.toString("base64");
+          mediaParts.push({
+            type: "file",
+            data: base64,
+            mediaType: imageMime ?? "application/pdf",
+            filename: baseName,
+          });
+          textAttachments.push(`${baseName} (attached)`);
+          continue;
+        }
+      } catch {
+        // Fall through to text reference on read failure
+      }
+    }
+    textAttachments.push(name);
+  }
+
+  const attachmentNote =
+    textAttachments.length > 0
+      ? `\n\n[Attached files in session uploads/: ${textAttachments.join(", ")}]`
+      : "";
+  const fullText = `${text}${attachmentNote}`;
+
+  if (mediaParts.length === 0) {
+    return fullText;
+  }
+
+  return [{ type: "text", text: fullText }, ...mediaParts];
+}
 
 export interface SessionRunnerOptions {
   bridge: AgentHostBridge;
-  /** Optional model binding factory for testing with `MockLanguageModelV3`. */
+  /** Optional model binding factory for testing with `MockLanguageModelV4`. */
   modelFactory?: ModelBindingFactory;
   /** Optional execution backend override for testing. */
   backend?: ExecutionBackend;
@@ -65,6 +143,8 @@ export interface SessionRunnerOptions {
   maxSteps?: number;
   /** Optional max concurrent subagents (defaults to 4). */
   maxConcurrentSubagents?: number;
+  /** Optional AI SDK v7 `streamRetries` for mid-stream provider recovery (defaults to 0). */
+  streamRetries?: number;
 }
 
 export interface CompactSessionOutcome {
@@ -148,14 +228,16 @@ function closeOrphanApprovalRequests(
 }
 
 /**
- * Core Vercel AI SDK v6 session runner for a single Cowork session.
+ * Core Vercel AI SDK v7 session runner for a single Cowork session.
  *
  * Orchestrates:
  * - Four-protocol `LanguageModel` resolution via `providerFactory`
  * - Built-in tools (`Read`/`Write`/`Edit`/`Glob`/`Grep`/`Bash`/`ask_user`/`Task`/`stop_task`)
  *   + in-process Cowork host tools + `@ai-sdk/mcp` (`ops-daemon /mcp`) + external MCP
- * - Multi-step `streamText` with AI SDK v6 native `needsApproval` pause/resume
+ * - Multi-step `streamText` with AI SDK v7 centralized `toolApproval` pause/resume
  *   (including parallel mixed auto/approval tools, `updatedInput`, and `denied` preservation)
+ * - Mid-turn steering (`experimental_createSteering`), `streamRetries`, `source` citations,
+ *   multimodal image/PDF `UserContent`, and `reasoningTokens` accounting
  * - Cross-provider subagents with concurrency & depth caps + `stop_task`
  * - `prepareStep` 70% soft pruning + 82% LLM summary compaction + manual `/compact`
  * - Dual-file JSONL persistence (`agent-messages.jsonl`) with legacy timeline seed support
@@ -165,6 +247,7 @@ export class AgentSessionRunner {
   private readonly modelFactory: ModelBindingFactory;
   private readonly maxSteps: number;
   private readonly maxConcurrentSubagents?: number;
+  private readonly streamRetries: number;
   private readonly injectedBackend?: ExecutionBackend;
   private readonly injectedMcpAggregator?: McpToolAggregator;
 
@@ -180,6 +263,8 @@ export class AgentSessionRunner {
   private sessionInitEmitted = false;
   private isRunning = false;
   private currentTurnAbort: AbortController | null = null;
+  private activeSteering: Experimental_Steering | null = null;
+  private readonly queuedSteers: Array<(steering: Experimental_Steering | null) => void> = [];
   private lastStepInputTokens = 0;
   private readonly resumingApprovedToolCallIds = new Set<string>();
   private readyPromise: Promise<void> = Promise.resolve();
@@ -197,6 +282,7 @@ export class AgentSessionRunner {
     this.modelFactory = options.modelFactory ?? resolveModelBinding;
     this.maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
     this.maxConcurrentSubagents = options.maxConcurrentSubagents;
+    this.streamRetries = options.streamRetries ?? 0;
     this.injectedBackend = options.backend;
     this.injectedMcpAggregator = options.mcpAggregator;
   }
@@ -330,6 +416,7 @@ export class AgentSessionRunner {
     if (!this.historyLoaded) {
       const loaded = this.transcriptStore.loadHistory(msg.legacyTimelineSeed);
       this.messages = loaded.messages;
+      projectLegacyMcpResults(this.messages);
       this.historyLoaded = true;
     }
 
@@ -418,14 +505,46 @@ export class AgentSessionRunner {
 
   /**
    * Aborts the currently running turn cleanly using parameterless `abort()`
-   * (strictly obeying AI SDK v6 Pitfall #1).
+   * (strictly obeying AI SDK AbortError invariants).
    */
   interrupt(): void {
+    for (const resume of this.queuedSteers.splice(0)) resume(null);
+    this.activeSteering = null;
     if (this.currentTurnAbort && !this.currentTurnAbort.signal.aborted) {
       this.currentTurnAbort.abort();
     }
     this.approvalGate?.cancelAll("Turn interrupted by user");
     this.subagentOrchestrator?.stopAll();
+  }
+
+  stopSubagent(taskId: string): { stopped: boolean; taskId: string } {
+    if (!this.subagentOrchestrator) {
+      return { stopped: false, taskId };
+    }
+    return this.subagentOrchestrator.stopTask(taskId);
+  }
+
+  async steerMessage(
+    msg: Extract<AgentWorkerInboundMessage, { type: "steer_message" }>,
+  ): Promise<{ delivered: boolean }> {
+    if (!this.state || !this.isRunning || this.currentTurnAbort?.signal.aborted) {
+      return { delivered: false };
+    }
+    // During HITL there is no active stream. Wait for the next one or cancellation.
+    const steering = this.activeSteering ?? await new Promise<Experimental_Steering | null>(
+      (resolve) => this.queuedSteers.push(resolve),
+    );
+    if (!steering) return { delivered: false };
+    const content = buildUserMessageContent(
+      this.state.workspaceDir,
+      msg.text,
+      msg.attachments,
+    );
+    const outcome = await steering.steer(
+      { role: "user", content, ...{ timelineEntryId: msg.requestId } },
+      { id: msg.requestId, interrupt: msg.interrupt ?? false },
+    );
+    return { delivered: outcome.type === "delivered" };
   }
 
   async stop(): Promise<void> {
@@ -535,8 +654,6 @@ export class AgentSessionRunner {
   async sendMessage(
     msg: Extract<AgentWorkerInboundMessage, { type: "send_message" }>,
   ): Promise<void> {
-    // Wait for any in-flight `startOrUpdate` or `updateMcpConfig` to finish
-    // refreshing MCP tools and emitting `session.init` before starting the turn.
     if (this.isRunning) {
       this.interrupt();
     }
@@ -567,10 +684,93 @@ export class AgentSessionRunner {
       this.state.systemPrompt = msg.systemPrompt;
     }
 
+    if (!ac.signal.aborted) {
+      const userContent = buildUserMessageContent(
+        this.state.workspaceDir,
+        msg.text,
+        msg.attachments,
+      );
+
+      closeOrphanApprovalRequests(this.messages, this.transcriptStore);
+
+      const userMessage: ModelMessage = {
+        role: "user",
+        content: userContent,
+        ...(msg.entryId ? { timelineEntryId: msg.entryId } : {}),
+      };
+      this.messages.push(userMessage);
+      this.transcriptStore.appendMessages([userMessage]);
+    }
+
+    await this.runTurnLoop(ac, turnStartMs);
+  }
+
+  async regenerateTurn(
+    msg: Extract<AgentWorkerInboundMessage, { type: "regenerate_turn" }>,
+  ): Promise<void> {
+    await this.replayTurn(msg);
+  }
+
+  async editAndResend(
+    msg: Extract<AgentWorkerInboundMessage, { type: "edit_and_resend" }>,
+  ): Promise<void> {
+    await this.replayTurn(msg);
+  }
+
+  private async replayTurn(
+    msg: Extract<AgentWorkerInboundMessage, { type: "regenerate_turn" | "edit_and_resend" }>,
+  ): Promise<void> {
+    const target = msg.history.at(-1);
+    if (!msg.entryId || target?.role !== "user" || target.id !== msg.entryId) {
+      throw new Error("Invalid turn history anchor");
+    }
+    const ac = new AbortController();
+    await this.waitForReady(ac.signal);
+    if (!this.state || this.isRunning) throw new Error("Session unavailable for replay");
+    const workspaceDir = this.state.workspaceDir;
+    const targetIdx = this.messages.findIndex(
+      (m) => m.role === "user" && "timelineEntryId" in m && m.timelineEntryId === msg.entryId,
+    );
+    const next = targetIdx >= 0
+      ? this.messages.slice(0, targetIdx + 1)
+      : msg.history.map((entry): ModelMessage =>
+          entry.role === "assistant"
+            ? { role: "assistant", content: entry.text }
+            : {
+                role: "user",
+                ...{ timelineEntryId: entry.id },
+                content: buildUserMessageContent(workspaceDir, entry.text, entry.attachments),
+              },
+        );
+    if (msg.type === "edit_and_resend") {
+      next[next.length - 1] = {
+        role: "user",
+        ...{ timelineEntryId: msg.entryId },
+        content: buildUserMessageContent(workspaceDir, msg.text, msg.attachments),
+      };
+    }
+    this.transcriptStore.rewriteMessages(next);
+    this.messages = next;
+    if (msg.thinkingEnabled !== undefined) this.state.thinkingEnabled = msg.thinkingEnabled;
+    if (msg.thinkingEffort !== undefined) this.state.thinkingEffort = msg.thinkingEffort;
+    if (msg.systemPrompt !== undefined) this.state.systemPrompt = msg.systemPrompt;
+    this.currentTurnAbort = ac;
+    this.isRunning = true;
+    await this.runTurnLoop(ac, Date.now());
+  }
+
+  private async runTurnLoop(
+    ac: AbortController,
+    turnStartMs: number,
+  ): Promise<void> {
     let turnResultText = "";
     let turnInputTokens = 0;
     let turnOutputTokens = 0;
+    let turnReasoningTokens = 0;
     let turnCacheReadTokens = 0;
+    let turnContextWindow: number | undefined;
+    let contextTokens: number | undefined;
+    let turnModel: string | undefined;
     let turnIsError = false;
     const activeTurnResumingIds = new Set<string>();
     const clearTurnResumingIds = () => {
@@ -581,25 +781,10 @@ export class AgentSessionRunner {
     };
 
     try {
-      if (!ac.signal.aborted) {
-        const attachmentNote =
-          msg.attachments && msg.attachments.length > 0
-            ? `\n\n[Attached files in session uploads/: ${msg.attachments.join(", ")}]`
-            : "";
-        const userContent = `${msg.text}${attachmentNote}`;
-
-        closeOrphanApprovalRequests(this.messages, this.transcriptStore);
-
-        const userMessage: ModelMessage = {
-          role: "user",
-          content: userContent,
-        };
-        this.messages.push(userMessage);
-        this.transcriptStore.appendMessages([userMessage]);
-      }
-
       while (!ac.signal.aborted) {
         const binding = this.resolveCurrentModel();
+        turnContextWindow = binding.maxContextSize;
+        turnModel = binding.endpoint.model;
         const tools = this.buildSessionTools();
         const systemMsg = buildSystemMessage(
           this.state.systemPrompt,
@@ -612,13 +797,25 @@ export class AgentSessionRunner {
         let latestCompactedMessages: ModelMessage[] | null = null;
         let compactedAtStep: number | null = null;
 
+        const steering = experimental_createSteering();
+        this.activeSteering = steering;
+        for (const resume of this.queuedSteers.splice(0)) resume(steering);
+
         const streamResult = streamText({
           model: binding.model,
-          ...(systemMsg ? { system: systemMsg } : {}),
+          ...(systemMsg ? { instructions: systemMsg } : {}),
           messages: [...this.messages],
           tools,
-          stopWhen: stepCountIs(this.maxSteps),
+          toolApproval: createStreamToolApproval({
+            getPolicyContext: (toolName) =>
+              this.getPolicyContext(this.mcpAggregator.getToolAnnotations(toolName)),
+          }),
+          stopWhen: isStepCount(this.maxSteps),
           abortSignal: ac.signal,
+          experimental_steering: steering,
+          ...(this.streamRetries > 0
+            ? { streamRetries: this.streamRetries }
+            : {}),
           ...(binding.maxOutputTokens !== undefined
             ? { maxOutputTokens: binding.maxOutputTokens }
             : {}),
@@ -675,7 +872,6 @@ export class AgentSessionRunner {
         for await (const chunk of streamResult.fullStream) {
           switch (chunk.type) {
             case "text-delta":
-              // AI SDK v6 Pitfall #2: text field is `chunk.text`
               if (chunk.text) {
                 turnResultText += chunk.text;
                 this.emit({
@@ -688,7 +884,6 @@ export class AgentSessionRunner {
               break;
 
             case "reasoning-delta":
-              // AI SDK v6 Pitfall #2: reasoning text field is `chunk.text`
               if (chunk.text) {
                 this.emit({
                   type: "thinking.delta",
@@ -697,6 +892,26 @@ export class AgentSessionRunner {
                   delta: chunk.text,
                 });
               }
+              break;
+
+            case "source":
+              this.emit({
+                type: "source.added",
+                sessionId: this.state.sessionId,
+                timestamp: nowIso(),
+                sourceId: chunk.id,
+                sourceType: chunk.sourceType,
+                ...(chunk.sourceType === "url"
+                  ? {
+                      url: chunk.url,
+                      ...(chunk.title ? { title: chunk.title } : {}),
+                    }
+                  : {
+                      mediaType: chunk.mediaType,
+                      title: chunk.title,
+                      ...(chunk.filename ? { filename: chunk.filename } : {}),
+                    }),
+              });
               break;
 
             case "tool-call":
@@ -774,13 +989,20 @@ export class AgentSessionRunner {
 
             case "finish-step": {
               const u = chunk.usage;
+              // Replayed history counts for billing on each step, but only once
+              // in the window. Cache reads and reasoning are already included.
+              contextTokens = u?.inputTokens
+                ? u.inputTokens + (u.outputTokens ?? 0)
+                : undefined;
               if (u) {
                 const stepIn = u.inputTokens ?? 0;
                 const stepOut = u.outputTokens ?? 0;
+                const stepReasoning = u.outputTokenDetails?.reasoningTokens ?? 0;
                 const stepCacheRead = u.inputTokenDetails?.cacheReadTokens ?? 0;
                 this.lastStepInputTokens = stepIn;
                 turnInputTokens += stepIn;
                 turnOutputTokens += stepOut;
+                turnReasoningTokens += stepReasoning;
                 turnCacheReadTokens += stepCacheRead;
               }
               break;
@@ -796,16 +1018,18 @@ export class AgentSessionRunner {
           }
         }
 
-        // Reconcile response messages with in-memory history & JSONL store
+        this.activeSteering = null;
+
+        // Reconcile steering + response messages with in-memory history & JSONL store
         try {
-          const [response, steps] = await Promise.all([
-            streamResult.response,
-            streamResult.steps,
-          ]);
+          const steps = await streamResult.steps;
           if (latestCompactedMessages !== null && compactedAtStep !== null) {
             const postCompactionMsgs = steps
               .slice(compactedAtStep)
-              .flatMap((step) => step.response.messages);
+              .flatMap((step) => [
+                ...(step.experimental_steeringMessages ?? []),
+                ...step.response.messages,
+              ]);
             this.messages = [
               ...latestCompactedMessages,
               ...postCompactionMsgs,
@@ -813,9 +1037,15 @@ export class AgentSessionRunner {
             if (postCompactionMsgs.length > 0) {
               this.transcriptStore.appendMessages(postCompactionMsgs);
             }
-          } else if (response?.messages?.length) {
-            this.messages.push(...response.messages);
-            this.transcriptStore.appendMessages(response.messages);
+          } else {
+            const stepMsgs = steps.flatMap((step) => [
+              ...(step.experimental_steeringMessages ?? []),
+              ...step.response.messages,
+            ]);
+            if (stepMsgs.length > 0) {
+              this.messages.push(...stepMsgs);
+              this.transcriptStore.appendMessages(stepMsgs);
+            }
           }
         } catch (respErr) {
           if (!wasAborted && !ac.signal.aborted && !streamError) {
@@ -850,7 +1080,7 @@ export class AgentSessionRunner {
         );
 
         // Apply any updatedInput directly onto the last assistant message's matching tool-call
-        // and mark approved toolCallIds for AI SDK v6's resume-time revalidation.
+        // and mark approved toolCallIds for AI SDK v7's resume-time revalidation.
         for (const item of pendingApprovalsInStep) {
           const res = resolutions.get(item.approvalId);
           if (res?.approved) {
@@ -893,6 +1123,8 @@ export class AgentSessionRunner {
         });
       }
     } finally {
+      this.activeSteering = null;
+      for (const resume of this.queuedSteers.splice(0)) resume(null);
       clearTurnResumingIds();
       if (this.currentTurnAbort === ac) {
         this.currentTurnAbort = null;
@@ -918,6 +1150,15 @@ export class AgentSessionRunner {
         costUsd,
         inputTokens: turnInputTokens,
         outputTokens: turnOutputTokens,
+        contextTokens,
+        ...(turnReasoningTokens > 0
+          ? { reasoningTokens: turnReasoningTokens }
+          : {}),
+        ...(turnCacheReadTokens > 0
+          ? { cacheReadTokens: turnCacheReadTokens }
+          : {}),
+        ...(turnContextWindow ? { contextWindow: turnContextWindow } : {}),
+        ...(turnModel ? { model: turnModel } : {}),
         isError: turnIsError,
       });
     }

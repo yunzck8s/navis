@@ -6,10 +6,11 @@ import type {
   SubagentRole,
   ThinkingEffortLevel,
 } from "@navis/ipc-contract";
-import { type ModelMessage, stepCountIs, streamText, type ToolSet } from "ai";
+import { isStepCount, type ModelMessage, streamText, type ToolSet } from "ai";
 import type { LeasedModelEndpoint } from "../workerMessages.js";
 import {
   applyUpdatedToolCallInput,
+  createStreamToolApproval,
   type SessionApprovalGate,
 } from "./approvalGate.js";
 import { createBuiltinTools } from "./builtinTools.js";
@@ -366,10 +367,24 @@ export class SubagentOrchestrator {
       while (!childAc.signal.aborted && remainingSteps > 0) {
         const streamResult = streamText({
           model: binding.model,
-          ...(systemMsg ? { system: systemMsg } : {}),
+          ...(systemMsg ? { instructions: systemMsg } : {}),
           messages: [...messages],
           tools,
-          stopWhen: stepCountIs(remainingSteps),
+          toolApproval: createStreamToolApproval({
+            readOnlyOnly: readOnly,
+            getPolicyContext: (toolName) => {
+              const annotations = this.opts
+                .getMcpAggregator()
+                .getToolAnnotations(toolName);
+              const baseCtx = this.opts.getPolicyContext();
+              return {
+                ...baseCtx,
+                resumingApprovedToolCallIds: sharedResumingIds,
+                ...(annotations ? { mcpAnnotations: annotations } : {}),
+              };
+            },
+          }),
+          stopWhen: isStepCount(remainingSteps),
           abortSignal: childAc.signal,
           ...(binding.maxOutputTokens !== undefined
             ? { maxOutputTokens: binding.maxOutputTokens }

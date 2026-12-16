@@ -7,7 +7,7 @@ import type {
   PendingDialog,
 } from "@navis/ipc-contract";
 import type { ModelMessage } from "ai";
-import { canAllowAlways } from "./toolRiskPolicy.js";
+import { canAllowAlways, evaluateToolRisk, type ToolPolicyContext } from "./toolRiskPolicy.js";
 import type { PendingApprovalEntry, ToolRiskDecision } from "./types.js";
 
 export interface ApprovalResolution {
@@ -49,10 +49,44 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+export function createStreamToolApproval(params: {
+  getPolicyContext: (toolName: string) => ToolPolicyContext;
+  readOnlyOnly?: boolean;
+}) {
+  return ({
+    toolCall,
+  }: {
+    toolCall: { toolCallId: string; toolName: string; input: unknown };
+  }) => {
+    if (
+      params.readOnlyOnly &&
+      (toolCall.toolName === "Read" ||
+        toolCall.toolName === "Glob" ||
+        toolCall.toolName === "Grep" ||
+        toolCall.toolName === "Bash")
+    ) {
+      return "not-applicable" as const;
+    }
+    const ctx = params.getPolicyContext(toolCall.toolName);
+    if (ctx.resumingApprovedToolCallIds?.has(toolCall.toolCallId)) {
+      return "approved" as const;
+    }
+    const inputObj =
+      toolCall.input &&
+      typeof toolCall.input === "object" &&
+      !Array.isArray(toolCall.input)
+        ? (toolCall.input as Record<string, unknown>)
+        : {};
+    return evaluateToolRisk(toolCall.toolName, inputObj, ctx).needsApproval
+      ? ("user-approval" as const)
+      : ("not-applicable" as const);
+  };
+}
+
 /**
  * Replaces the `input` on the matching `tool-call` part in the most recent
  * `assistant` message before resuming `streamText` with `tool-approval-response`.
- * AI SDK v6's `collectToolApprovals` reads `toolCall.input` directly from this
+ * AI SDK v7's `collectToolApprovals` reads `toolCall.input` directly from this
  * assistant message part when executing the approved tool.
  */
 export function applyUpdatedToolCallInput(

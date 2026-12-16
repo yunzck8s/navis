@@ -12,6 +12,7 @@ import {
   CreateScheduleRequestSchema,
   CreateSessionRequestSchema,
   DeleteModelProfileRequestSchema,
+  EditAndResendRequestSchema,
   EIPC_CHANNELS,
   ExportOutputRequestSchema,
   FetchProfileModelsRequestSchema,
@@ -46,12 +47,15 @@ import {
   K8sStartPortForwardRequestSchema,
   K8sStopPortForwardRequestSchema,
   OpenConfigFileRequestSchema,
+  OpenExternalUrlRequestSchema,
   OpenPathRequestSchema,
   type PlatformInfo,
   PruneInactiveSessionsRequestSchema,
   ReadOutputPreviewRequestSchema,
+  RegenerateTurnRequestSchema,
   ReloadMcpServerRequestSchema,
   RemoveMcpServerRequestSchema,
+  RemoveUploadedFileRequestSchema,
   SaveModelProfileRequestSchema,
   ScheduleIdRequestSchema,
   SelectFilesRequestSchema,
@@ -62,6 +66,8 @@ import {
   SetPermissionModeRequestSchema,
   SetSessionModelRequestSchema,
   SetThinkingConfigRequestSchema,
+  SteerMessageRequestSchema,
+  StopSubagentRequestSchema,
   SshActiveContextSchema,
   SshBookmarkIdRequestSchema,
   SshBookmarkSaveInputSchema,
@@ -118,6 +124,7 @@ import {
   TranscriptSearchRequestSchema,
   UpdateFolderMountModeRequestSchema,
   UploadFilesRequestSchema,
+  UploadPastedFileRequestSchema,
   VmConfigureRequestSchema,
   VmRefreshProxyRequestSchema,
 } from "@navis/ipc-contract";
@@ -140,6 +147,16 @@ import type { SkillLoader } from "./skillLoader.js";
 import type { SshBridge } from "./sshBridge.js";
 import type { StorageManager } from "./storageManager.js";
 import type { VmClient } from "./vmClient.js";
+
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["https:", "http:", "mailto:"]);
+
+export function validateExternalUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl.trim());
+  if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) {
+    throw new Error(`不允许打开该协议的外部链接：${parsed.protocol}`);
+  }
+  return parsed.toString();
+}
 
 export interface IpcHandlerDeps {
   getMainWindow: () => BrowserWindow | null;
@@ -254,6 +271,20 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     return err ? { ok: false, error: err } : { ok: true };
   });
 
+  registerHandler(EIPC_CHANNELS.window.openExternal, async (_evt, raw) => {
+    const req = OpenExternalUrlRequestSchema.parse(raw);
+    try {
+      const safeUrl = validateExternalUrl(req.url);
+      await shell.openExternal(safeUrl);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+
   registerHandler(EIPC_CHANNELS.window.selectFolder, async (_evt, raw) => {
     const req = SelectFolderRequestSchema.optional().parse(raw);
     const win = getMainWindow();
@@ -355,6 +386,36 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   registerHandler(EIPC_CHANNELS.cowork.uploadFiles, (_evt, raw) => {
     const req = UploadFilesRequestSchema.parse(raw);
     return cowork.uploadFiles(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.removeUploadedFile, (_evt, raw) => {
+    const req = RemoveUploadedFileRequestSchema.parse(raw);
+    return cowork.removeUploadedFile(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.uploadPastedFile, (_evt, raw) => {
+    const req = UploadPastedFileRequestSchema.parse(raw);
+    return cowork.uploadPastedFile(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.regenerateTurn, (_evt, raw) => {
+    const req = RegenerateTurnRequestSchema.parse(raw);
+    return cowork.regenerateTurn(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.editAndResend, (_evt, raw) => {
+    const req = EditAndResendRequestSchema.parse(raw);
+    return cowork.editAndResend(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.steerMessage, (_evt, raw) => {
+    const req = SteerMessageRequestSchema.parse(raw);
+    return cowork.steerMessage(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.stopSubagent, (_evt, raw) => {
+    const req = StopSubagentRequestSchema.parse(raw);
+    return cowork.stopSubagent(req);
   });
 
   registerHandler(EIPC_CHANNELS.cowork.listOutputs, (_evt, raw) => {

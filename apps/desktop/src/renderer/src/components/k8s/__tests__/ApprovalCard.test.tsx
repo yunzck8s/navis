@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import type { PendingApproval } from "@navis/ipc-contract";
 import {
   cleanup,
   fireEvent,
@@ -8,7 +9,6 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PendingApproval } from "@navis/ipc-contract";
 
 vi.mock("../YamlEditorTab", () => ({
   MonacoDiffModal: ({
@@ -86,7 +86,7 @@ describe("ApprovalCard", () => {
       screen.queryByTestId("mock-monaco-diff-modal"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByText("View Full Diff (Monaco)"));
+    fireEvent.click(screen.getByText("查看完整对比 (Monaco)"));
 
     const modal = await screen.findByTestId("mock-monaco-diff-modal");
     expect(modal).toBeInTheDocument();

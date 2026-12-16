@@ -23,6 +23,21 @@ export function formatMcpStatus(status: string): string {
   }
 }
 
+const readOnlyPresets = [
+  {
+    label: "Grafana",
+    command: "mcp-grafana",
+    args: "-t stdio --disable-write --enabled-tools search,datasource,prometheus,loki --max-loki-log-limit 50",
+    env: "GRAFANA_URL=\nGRAFANA_SERVICE_ACCOUNT_TOKEN=",
+  },
+  {
+    label: "GitHub",
+    command: "github-mcp-server",
+    args: "stdio --read-only --toolsets repos,issues,pull_requests",
+    env: "GITHUB_PERSONAL_ACCESS_TOKEN=",
+  },
+];
+
 function parseEnvText(raw: string): Record<string, string> | undefined {
   const out: Record<string, string> = {};
   for (const line of raw.split(/\r?\n/)) {
@@ -363,6 +378,28 @@ export function McpServersSection({
             </div>
           )}
 
+          {transport === "stdio" && (
+            <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
+              <span>只读模板</span>
+              {readOnlyPresets.map((preset) => (
+                <button
+                  key={preset.command}
+                  type="button"
+                  disabled={Boolean(envText.trim())}
+                  className="navis-row-hover rounded-md border border-[var(--border-default)] px-2 py-1 disabled:opacity-50"
+                  onClick={() => {
+                    setName(preset.label.toLowerCase());
+                    setCommand(preset.command);
+                    setArgsText(preset.args);
+                    setShowEnvInput(true);
+                  }}
+                >
+                  {preset.label}
+                </button>
+              ))}
+              <span>需预装对应程序并配置只读凭据，确认添加后才会启动</span>
+            </div>
+          )}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
             <input
               type="text"
@@ -399,19 +436,20 @@ export function McpServersSection({
                   value={command}
                   onChange={(e) => setCommand(e.target.value)}
                   placeholder="启动命令（如 npx）"
-                  className="rounded-lg border px-3 py-1.5 font-mono text-[12px] outline-none select-text"
+                  className="min-w-0 rounded-lg border px-3 py-1.5 font-mono text-[12px] outline-none select-text md:col-span-2"
                   style={{
                     backgroundColor: "var(--bg-canvas)",
                     borderColor: "var(--border-default)",
                     color: "var(--text-primary)",
                   }}
                 />
-                <input
-                  type="text"
+                <textarea
+                  rows={2}
                   value={argsText}
                   onChange={(e) => setArgsText(e.target.value)}
+                  aria-label="启动参数"
                   placeholder="启动参数（空格分隔）"
-                  className="rounded-lg border px-3 py-1.5 font-mono text-[12px] outline-none select-text"
+                  className="min-w-0 resize-y rounded-lg border px-3 py-1.5 font-mono text-[12px] outline-none select-text md:col-span-4"
                   style={{
                     backgroundColor: "var(--bg-canvas)",
                     borderColor: "var(--border-default)",
@@ -456,7 +494,7 @@ export function McpServersSection({
                 onChange={(e) => setEnvText(e.target.value)}
                 placeholder={
                   transport === "stdio"
-                    ? "GITHUB_PERSONAL_ACCESS_TOKEN=ghp_xxx"
+                    ? readOnlyPresets.find((p) => p.command === command)?.env ?? "KEY=VALUE"
                     : "AUTHORIZATION=Bearer xxx"
                 }
                 className="mt-2 w-full rounded-lg border px-3 py-2 font-mono text-[11.5px] outline-none select-text"
@@ -483,6 +521,7 @@ export function McpServersSection({
               type="button"
               onClick={() => {
                 setAddError(null);
+                setEnvText("");
                 setShowAddMcp(false);
               }}
               className="navis-row-hover rounded-lg border px-3 py-1.5 text-[12.5px]"

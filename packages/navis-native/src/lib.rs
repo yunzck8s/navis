@@ -9,7 +9,7 @@ pub use credentials::{decrypt_secret, encrypt_secret};
 pub use process_job::{
   close_process_job, create_process_job, is_process_alive, terminate_process_job,
 };
-pub use safe_fs::{read_safe_file, safe_delete_path, validate_path_within_root, write_safe_file};
+pub use safe_fs::{read_safe_file, safe_delete_file, safe_delete_path, validate_path_within_root, write_safe_file};
 pub use system_net::{get_system_proxy, get_trusted_root_cas, SystemProxyConfig};
 
 #[napi(object)]

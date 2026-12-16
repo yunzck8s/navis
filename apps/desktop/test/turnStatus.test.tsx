@@ -2,12 +2,13 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SubagentTreeCard } from "../src/renderer/src/components/SubagentTreeCard";
 import {
-  TurnStatusGroup,
   extractThinkingSummary,
   formatElapsedCompact,
   formatSettledGroupCaption,
   formatThoughtDuration,
+  TurnStatusGroup,
   turnExpansionStore,
   useElapsedSeconds,
   useRestoreFocusOnClose,
@@ -862,5 +863,109 @@ describe("Claude Desktop TurnStatus live labels, categories & folded narration",
     const group = screen.getByTestId("turn-status-group");
     expect(group).toHaveTextContent("向用户追问");
     expect(group).toHaveTextContent("停止子任务");
+  });
+
+  it("shows blocked state when isWaitingDialog is true", () => {
+    render(
+      <TurnStatusGroup
+        blockId="blk-dlg"
+        sessionId="s-dlg"
+        isTurnRunning={true}
+        isLastBlock={true}
+        isWaitingDialog={true}
+        entries={[
+          {
+            id: "t-dlg",
+            kind: "tool",
+            toolId: "t-dlg",
+            toolName: "ask_user",
+            input: { title: "确认发布环境" },
+            output: "ok",
+            status: "done",
+            timestamp: "2026-12-16T10:00:00.000Z",
+          },
+        ]}
+      />,
+    );
+
+    const group = screen.getByTestId("turn-status-group");
+    expect(group).toHaveAttribute("data-state", "blocked");
+    expect(screen.getByTestId("turn-status-toggle")).toHaveTextContent(
+      "等待您的确认…",
+    );
+  });
+
+  it("persists TurnStatusGroup open state across unmount and remount via turnExpansionStore", () => {
+    const entries = [
+      {
+        id: "t-persist",
+        kind: "tool" as const,
+        toolId: "t-persist",
+        toolName: "Read",
+        input: { file_path: "README.md" },
+        output: "# Readme",
+        status: "done" as const,
+        timestamp: "2026-12-16T10:00:00.000Z",
+      },
+    ];
+
+    const first = render(
+      <TurnStatusGroup
+        blockId="blk-persist"
+        sessionId="s-persist"
+        isTurnRunning={false}
+        isLastBlock={true}
+        entries={entries}
+      />,
+    );
+    const firstToggle = screen.getByTestId("turn-status-toggle");
+    expect(firstToggle).toHaveAttribute("data-expanded", "false");
+    fireEvent.click(firstToggle);
+    expect(firstToggle).toHaveAttribute("data-expanded", "true");
+    first.unmount();
+
+    render(
+      <TurnStatusGroup
+        blockId="blk-persist"
+        sessionId="s-persist"
+        isTurnRunning={false}
+        isLastBlock={true}
+        entries={entries}
+      />,
+    );
+    expect(screen.getByTestId("turn-status-toggle")).toHaveAttribute(
+      "data-expanded",
+      "true",
+    );
+  });
+
+  it("dispatches cowork.stopSubagent when clicking the inline stop button on SubagentTreeCard", () => {
+    const stopSpy = vi.fn(async () => ({ ok: true }));
+    (window as unknown as { navis: unknown }).navis = {
+      cowork: {
+        stopSubagent: stopSpy,
+      },
+    };
+
+    render(
+      <SubagentTreeCard
+        sessionId="sess-sub-stop"
+        entry={{
+          id: "sub-stop-1",
+          kind: "subagent",
+          taskId: "task-stop-99",
+          title: "Analyze workloads",
+          status: "running",
+          progress: [],
+          timestamp: "2026-12-16T10:00:00.000Z",
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "停止子 Agent" }));
+    expect(stopSpy).toHaveBeenCalledWith({
+      sessionId: "sess-sub-stop",
+      taskId: "task-stop-99",
+    });
   });
 });

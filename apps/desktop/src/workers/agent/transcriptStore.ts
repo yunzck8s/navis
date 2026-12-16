@@ -63,7 +63,7 @@ export function buildMessagesFromLegacySeed(
 }
 
 /**
- * Append-only JSONL persistence store for AI SDK v6 `ModelMessage[]`,
+ * Append-only JSONL persistence store for AI SDK v7 `ModelMessage[]`,
  * compaction anchors, and HITL approval checkpoints under
  * `<workspaceDir>/agent-messages.jsonl`.
  *
@@ -131,6 +131,29 @@ export class AgentTranscriptStore {
     });
   }
 
+  /**
+   * Atomically rewrites `agent-messages.jsonl` with the provided message history
+   * (used when the user explicitly regenerates a turn or edits a previous message).
+   */
+  rewriteMessages(messages: readonly ModelMessage[]): void {
+    fs.mkdirSync(this.workspaceDir, { recursive: true });
+    const ts = nowIso();
+    const lines = messages
+      .filter((msg) => msg.role !== "system")
+      .map((message) =>
+        JSON.stringify({
+          v: 1,
+          type: "message",
+          timestamp: ts,
+          message,
+        } satisfies TranscriptRecord),
+      )
+      .join("\n");
+    const tmpPath = `${this.filePath}.tmp`;
+    fs.writeFileSync(tmpPath, lines ? `${lines}\n` : "", "utf8");
+    fs.renameSync(tmpPath, this.filePath);
+  }
+
   loadHistory(
     legacyTimelineSeed?: readonly LegacyTimelineSeedItem[],
   ): LoadedTranscriptState {
@@ -186,7 +209,10 @@ export class AgentTranscriptStore {
     for (let i = startIdx; i < records.length; i++) {
       const rec = records[i];
       if (rec.type === "message" && rec.message) {
-        messages.push(rec.message);
+        // AI SDK v7 disallows `role: "system"` inside `messages` unless `allowSystemInMessages` is set.
+        if (rec.message.role !== "system") {
+          messages.push(rec.message);
+        }
         if (hasToolApprovalResponse(rec.message)) {
           pendingApprovalIds = [];
         }

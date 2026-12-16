@@ -32,6 +32,7 @@ export interface NavisNativeAddon {
     allowOverwrite?: boolean,
   ): string;
   safeDeletePath(root: string, relativePath: string): boolean;
+  safeDeleteFile(root: string, relativePath: string): boolean;
   createProcessJob(pid: number, killOnClose: boolean): string;
   terminateProcessJob(jobId: string, exitCode?: number): boolean;
   closeProcessJob(jobId: string): boolean;
@@ -154,6 +155,19 @@ const pureNodeFallback: NavisNativeAddon = {
     return safePath;
   },
 
+  safeDeleteFile(root: string, relativePath: string): boolean {
+    const realRoot = fs.realpathSync(root);
+    const safePath = fallbackValidatePathWithinRoot(realRoot, relativePath);
+    if (normalizeForComparison(safePath) !== normalizeForComparison(path.resolve(realRoot, relativePath))) {
+      throw new Error("Refusing to delete a linked file");
+    }
+    const stat = fs.lstatSync(safePath, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (!stat.isFile()) throw new Error("Expected a regular file for deletion");
+    fs.unlinkSync(safePath);
+    return true;
+  },
+
   safeDeletePath(root: string, relativePath: string): boolean {
     const realRoot = fs.realpathSync(path.resolve(root));
     const safePath = fallbackValidatePathWithinRoot(realRoot, relativePath);
@@ -272,6 +286,7 @@ function wrapRawNativeModule(raw: Record<string, unknown>): NavisNativeAddon | n
   const readSafe = fn("readSafeFile", "read_safe_file");
   const writeSafe = fn("writeSafeFile", "write_safe_file");
   const safeDel = fn("safeDeletePath", "safe_delete_path");
+  const safeDelFile = fn("safeDeleteFile", "safe_delete_file");
   const createJob = fn("createProcessJob", "create_process_job");
   const terminateJob = fn("terminateProcessJob", "terminate_process_job");
   const closeJob = fn("closeProcessJob", "close_process_job");
@@ -296,6 +311,10 @@ function wrapRawNativeModule(raw: Record<string, unknown>): NavisNativeAddon | n
       writeSafe
         ? String(writeSafe(r, rel, content, allow))
         : pureNodeFallback.writeSafeFile(r, rel, content, allow),
+    safeDeleteFile: (r, rel) =>
+      safeDelFile
+        ? Boolean(safeDelFile(r, rel))
+        : pureNodeFallback.safeDeleteFile(r, rel),
     safeDeletePath: (r, rel) =>
       safeDel
         ? Boolean(safeDel(r, rel))

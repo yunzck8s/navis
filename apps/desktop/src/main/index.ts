@@ -85,6 +85,7 @@ function wrapUtilityProcess<TIn, TOut>(
   spawnedWorkers.push(proc);
   return {
     postMessage: (msg) => proc.postMessage(msg),
+    onExit: (handler) => proc.once("exit", handler),
     onMessage: (handler) => {
       proc.on("message", (data) => handler(data as TOut));
     },

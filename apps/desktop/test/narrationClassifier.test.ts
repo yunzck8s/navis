@@ -131,6 +131,22 @@ describe("Claude Desktop narrationClassifier (1:1 port of EVF / q42 / xZ)", () =
     expect(res.foldableIds.has("txt-lead")).toBe(false);
   });
 
+  it("compacts opening progress only once an answer is available, preserving questions", () => {
+    const lead = [
+      makeThinking("th", "Inspect"),
+      makeText("lead", "我先查看当前的集群和主机配置。"),
+      makeTool("nodes"),
+    ];
+    const settled = { isStreaming: false, compactLead: true };
+    const answered = [...lead, makeText("answer", "## k6 集群主机列表")];
+    expect(classifyTurnNarration(lead, settled).foldableIds.size).toBe(0);
+    expect(classifyTurnNarration(answered, { ...settled, isStreaming: true }).foldableIds.size).toBe(0);
+    expect(classifyTurnNarration(answered, settled).foldableIds).toEqual(new Set(["lead"]));
+    expect(classifyTurnNarration([
+      makeText("question", "你要查看哪个集群？"), ...answered.slice(2),
+    ], settled).foldableIds.size).toBe(0);
+  });
+
   it("holds short tentative streaming tail in pendingIds and promotes rich tail via earlyShownTail", () => {
     const tentative = classifyTurnNarration(
       [makeTool("t1"), makeText("txt-tent", "接下来", true)],

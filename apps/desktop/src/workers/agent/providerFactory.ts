@@ -245,7 +245,7 @@ export function resolveDefaultMaxContextSize(
 }
 
 /**
- * Builds the system message payload for `streamText({ system })`.
+ * Builds the system instructions payload for `streamText({ instructions })`.
  * For native Anthropic endpoints, attaches an ephemeral prompt cache breakpoint.
  */
 export function buildSystemMessage(
@@ -279,7 +279,7 @@ export function buildSystemMessage(
 }
 
 /**
- * Resolves a leased model endpoint into a Vercel AI SDK v6 `LanguageModel`
+ * Resolves a leased model endpoint into a Vercel AI SDK v7 `LanguageModel`
  * and protocol-specific `providerOptions`, strictly obeying all runtime
  * invariants:
  * - Never passes raw API keys (only 256-bit Lease Token or local sentinel).

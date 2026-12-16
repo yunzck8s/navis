@@ -9,6 +9,8 @@
 ## 已完成
 
 ### 2026-12
+- [x] 升级至 Vercel AI SDK v7.1.7 + Renderer `@ai-sdk/react` + `shadcn/ui` & `ai-elements` + Streamdown 2.x 全栈聊天架构与交互优化
+  - 计划详情：[2026-12-16-ai-sdk-v7-and-chat-ui.md](plan/2026-12-16-ai-sdk-v7-and-chat-ui.md)
 - [x] 彻底去除外部黑盒 CLI，全面迁移至 Vercel AI SDK v6 自控多模型内核（Electron Utility Process + 四协议原生网关 + 零退化安全护栏）
   - 计划详情：[2026-12-16-vercel-ai-sdk-v6-core.md](plan/2026-12-16-vercel-ai-sdk-v6-core.md)
 - [x] Navis Linux SSH / SFTP 运维工作台全栈架构与 M1–M4 落地（对标 terminal.icu × Cowork 视觉统一 + Go SSH/SFTP/XTMON/Tunnel/MCP + Rust DPAPI/Keychain + 轻量本机终端）
