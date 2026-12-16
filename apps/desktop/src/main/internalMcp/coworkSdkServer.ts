@@ -150,8 +150,8 @@ function resolveSessionFilePath(
 }
 
 /**
- * Builds Navis's modular in-process Cowork SDK MCP servers (`cowork`,
- * `scheduled-tasks`, `skills`) following Claude Desktop's control-channel model.
+ * Builds Navis's modular in-process Cowork host tool servers (`cowork`,
+ * `scheduled-tasks`, `skills`) bridged to `agentRuntimeWorker` over `mcp_rpc`.
  */
 export function createCoworkInternalServers(
   host: CoworkInternalMcpHost,
@@ -618,8 +618,8 @@ export function createCoworkInternalServers(
             name,
             cron,
             prompt,
-            profileId: session?.profileId || "claude-subscription",
-            harness: session?.harness ?? "claude",
+            profileId: session?.profileId || undefined,
+            model: session?.model || undefined,
             readOnly: args.readOnly !== false,
           });
           return textResult(JSON.stringify(created));

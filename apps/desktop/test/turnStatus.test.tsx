@@ -824,4 +824,43 @@ describe("Claude Desktop TurnStatus live labels, categories & folded narration",
     );
     expect(group).toHaveAttribute("data-state", "done");
   });
+
+  it("renders ask_user and stop_task steps with localized labels inside TurnStatusGroup", () => {
+    render(
+      <TurnStatusGroup
+        blockId="blk-new-tools"
+        sessionId="s-new-tools"
+        isTurnRunning={false}
+        isLastBlock={true}
+        entries={[
+          {
+            id: "ask-1",
+            kind: "tool",
+            toolId: "ask-1",
+            toolName: "ask_user",
+            input: { title: "选择目标命名空间" },
+            output: "production",
+            status: "done",
+            timestamp: "2026-12-16T10:00:00.000Z",
+          },
+          {
+            id: "stop-1",
+            kind: "tool",
+            toolId: "stop-1",
+            toolName: "stop_task",
+            input: { taskId: "sub-2" },
+            output: "stopped",
+            status: "done",
+            timestamp: "2026-12-16T10:00:01.000Z",
+          },
+        ]}
+      />,
+    );
+
+    const toggle = screen.getByTestId("turn-status-toggle");
+    fireEvent.click(toggle);
+    const group = screen.getByTestId("turn-status-group");
+    expect(group).toHaveTextContent("向用户追问");
+    expect(group).toHaveTextContent("停止子任务");
+  });
 });

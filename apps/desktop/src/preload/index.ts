@@ -82,6 +82,8 @@ const navisApi: NavisPreloadApi = {
     exportOutput: (req) => invokeTyped(EIPC_CHANNELS.cowork.exportOutput, req),
     searchTranscripts: (req) =>
       invokeTyped(EIPC_CHANNELS.cowork.searchTranscripts, req),
+    compactSession: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.compactSession, req),
     onEvent: (listener: (event: CoworkEvent) => void) => {
       const handler = (_evt: Electron.IpcRendererEvent, payload: CoworkEvent) => {
         listener(payload);
@@ -106,9 +108,7 @@ const navisApi: NavisPreloadApi = {
     getAgentConfig: () => invokeTyped(EIPC_CHANNELS.models.getAgentConfig),
     saveAgentConfig: (config) =>
       invokeTyped(EIPC_CHANNELS.models.saveAgentConfig, config),
-    getAuthStatus: () => invokeTyped(EIPC_CHANNELS.models.getAuthStatus),
-    triggerOfficialLogin: (req) =>
-      invokeTyped(EIPC_CHANNELS.models.triggerOfficialLogin, req),
+    getGatewayStatus: () => invokeTyped(EIPC_CHANNELS.models.getGatewayStatus),
     getUsageSummary: () => invokeTyped(EIPC_CHANNELS.models.getUsageSummary),
   },
   vm: {

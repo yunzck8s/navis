@@ -9,6 +9,8 @@
 ## 已完成
 
 ### 2026-12
+- [x] 彻底去除外部黑盒 CLI，全面迁移至 Vercel AI SDK v6 自控多模型内核（Electron Utility Process + 四协议原生网关 + 零退化安全护栏）
+  - 计划详情：[2026-12-16-vercel-ai-sdk-v6-core.md](plan/2026-12-16-vercel-ai-sdk-v6-core.md)
 - [x] Navis Linux SSH / SFTP 运维工作台全栈架构与 M1–M4 落地（对标 terminal.icu × Cowork 视觉统一 + Go SSH/SFTP/XTMON/Tunnel/MCP + Rust DPAPI/Keychain + 轻量本机终端）
   - 计划详情：[2026-12-15-ssh-terminal-icu-architecture.md](plan/2026-12-15-ssh-terminal-icu-architecture.md)
 - [x] Navis K8s × Cowork 统一设计标准、安全确认/消息通知系统与完整功能升级（Phase 1–3）

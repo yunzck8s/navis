@@ -92,9 +92,12 @@ func New(version, token, defaultWorkspace string, st *store.Store, gate *policy.
 		s.registerSSHTools(srv)
 	}
 
+	// JSONResponse: false uses Streamable HTTP SSE with go-sdk's DefaultStreamKeepAlive (30s)
+	// so long-running HITL approvals (up to 5m) emit SSE keep-alive comments and never hit
+	// Node undici headersTimeout.
 	s.httpHandler = sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return srv },
-		&sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: true},
+		&sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: false},
 	)
 	return s
 }

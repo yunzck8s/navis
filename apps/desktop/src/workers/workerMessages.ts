@@ -1,39 +1,60 @@
 import type {
+  AgentModelConfig,
   ApprovalDecision,
   CoworkEvent,
-  HarnessKind,
+  ExecutionMode,
+  FolderMount,
   McpToolInfo,
+  ModelCapabilitySpec,
+  ModelProtocol,
   PermissionMode,
   ThinkingEffortLevel,
   TranscriptSearchHit,
 } from "@navis/ipc-contract";
 
 /* -------------------------------------------------------------------------- */
-/*  cliSpawnHostWorker messages                                               */
+/*  agentRuntimeWorker messages (Vercel AI SDK v6 core)                       */
 /* -------------------------------------------------------------------------- */
 
-export type CliWorkerInboundMessage =
+export interface LeasedModelEndpoint {
+  profileId: string;
+  provider: string;
+  protocol: ModelProtocol;
+  model: string;
+  /** 形如 http://127.0.0.1:<port>/proxy/<profileId>（或无密本地 Ollama baseUrl） */
+  proxyBaseUrl: string;
+  /** 仅 256-bit 临时租约令牌或 "navis-local-no-key"，绝不允许原始 API Key */
+  leaseToken: string;
+  modelSpec?: ModelCapabilitySpec;
+}
+
+export interface SessionMcpRuntimeConfig {
+  /** ops-daemon /mcp Streamable HTTP（使用会话 Lease Token） */
+  navisMcp?: { url: string; token: string };
+  /** 进程内 Cowork 宿主工具元数据（cowork / scheduled-tasks / skills） */
+  internalHostServers: string[];
+  /** 已启用且由 mcpRuntimeWorker 托管的第三方外部 MCP 服务名列表 */
+  externalMcpServers: string[];
+}
+
+export type AgentWorkerInboundMessage =
   | {
-      type: "start_session";
+      type: "start_or_update_session";
       sessionId: string;
-      harness: HarnessKind;
-      cwd: string;
-      model?: string;
+      workspaceDir: string;
+      executionMode: ExecutionMode;
+      mounts: FolderMount[];
+      hideGlobs: string[];
       permissionMode: PermissionMode;
-      resumeSessionId?: string;
-      env: Record<string, string>;
-      unsetKeys?: string[];
-      mcpServers?: Record<string, unknown>;
-      sdkMcpServers?: string[];
-      sdkMcpServerManifests?: Record<string, unknown>;
-      mcpUrl?: string;
-      mcpBearerEnvVar?: string;
-      appendSystemPrompt?: string;
-      skillsPrompt?: string;
-      thinkingEnabled?: boolean;
-      thinkingEffort?: ThinkingEffortLevel;
-      claudeBinPath?: string;
-      codexBinPath?: string;
+      thinkingEnabled: boolean;
+      thinkingEffort: ThinkingEffortLevel;
+      systemPrompt: string;
+      skillsPrompt: string;
+      endpoint: LeasedModelEndpoint;
+      agentModelConfig: AgentModelConfig;
+      mcpConfig: SessionMcpRuntimeConfig;
+      /** 当无 agent-messages.jsonl 时，用于老会话无缝续聊的历史摘要 */
+      legacyTimelineSeed?: Array<{ role: "user" | "assistant"; text: string }>;
     }
   | {
       type: "send_message";
@@ -42,15 +63,42 @@ export type CliWorkerInboundMessage =
       attachments?: string[];
       thinkingEnabled?: boolean;
       thinkingEffort?: ThinkingEffortLevel;
+      /** 若本轮前动态更新了系统提示/上下文（如 K8s/SSH 活跃上下文变化） */
+      systemPrompt?: string;
     }
   | { type: "interrupt"; sessionId: string }
-  | { type: "set_model"; sessionId: string; model: string }
-  | { type: "set_permission_mode"; sessionId: string; mode: PermissionMode }
+  | { type: "stop_session"; sessionId: string }
   | {
-      type: "set_thinking_config";
+      type: "update_model";
+      sessionId: string;
+      endpoint: LeasedModelEndpoint;
+    }
+  | {
+      type: "update_permission_mode";
+      sessionId: string;
+      mode: PermissionMode;
+    }
+  | {
+      type: "update_thinking_config";
       sessionId: string;
       thinkingEnabled: boolean;
       thinkingEffort: ThinkingEffortLevel;
+    }
+  | {
+      type: "update_mounts";
+      sessionId: string;
+      mounts: FolderMount[];
+      hideGlobs?: string[];
+    }
+  | {
+      type: "update_agent_model_config";
+      sessionId: string;
+      agentModelConfig: AgentModelConfig;
+    }
+  | {
+      type: "update_mcp_config";
+      sessionId: string;
+      mcpConfig: SessionMcpRuntimeConfig;
     }
   | {
       type: "approval_decision";
@@ -69,30 +117,57 @@ export type CliWorkerInboundMessage =
       cancelled?: boolean;
     }
   | {
-      type: "mcp_response";
+      type: "compact_session";
       requestId: string;
       sessionId: string;
-      response?: unknown;
+    }
+  | {
+      type: "host_rpc_response";
+      requestId: string;
+      result?: unknown;
       error?: string;
     }
   | {
-      type: "mcp_set_servers";
-      sessionId: string;
-      servers: Record<string, unknown>;
-    }
-  | { type: "stop_session"; sessionId: string };
+      type: "vm_proc_event";
+      processId: string;
+      kind: "stdout" | "stderr" | "exit";
+      data?: string;
+      exitCode?: number;
+    };
 
-export type CliWorkerOutboundMessage =
+export type AgentWorkerOutboundMessage =
   | { type: "ready" }
   | { type: "event"; event: CoworkEvent }
   | {
-      type: "mcp_request";
+      type: "compact_result";
       requestId: string;
       sessionId: string;
-      serverName: string;
-      message: unknown;
+      ok: boolean;
+      compacted: boolean;
+      beforeTokens: number;
+      afterTokens: number;
+      summary?: string;
+      message?: string;
     }
-  | { type: "session_exited"; sessionId: string; code: number | null; stderr: string };
+  | {
+      /** Worker -> Main 单向请求（由 host_rpc_response 回复）：
+       *  - acquire_model_lease: 为跨供应商子 Agent 申请独立 256-bit Lease Token
+       *  - mcp_rpc: 转发给内部 CoworkHostTools 或 mcpRuntimeWorker 外部 MCP
+       *  - vm_exec / vm_fs_read / vm_fs_write / vm_spawn / vm_kill: 经 Main VmClient 路由至 guestd -> fsguard
+       */
+      type: "host_rpc_request";
+      requestId: string;
+      sessionId: string;
+      method:
+        | "acquire_model_lease"
+        | "mcp_rpc"
+        | "vm_exec"
+        | "vm_fs_read"
+        | "vm_fs_write"
+        | "vm_spawn"
+        | "vm_kill";
+      params: Record<string, unknown>;
+    };
 
 /* -------------------------------------------------------------------------- */
 /*  mcpRuntimeWorker messages                                                 */

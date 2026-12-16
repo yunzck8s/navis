@@ -3,20 +3,18 @@ import {
   Activity,
   CheckCircle2,
   Download,
-  ExternalLink,
   KeyRound,
   Pencil,
   Plus,
   Router,
   ShieldCheck,
-  Sparkles,
   Table2,
   Trash2,
   X,
   XCircle,
 } from "lucide-react";
 import type {
-  CliAuthState,
+  AuthHeaderMode,
   FetchProfileModelsResult,
   ModelCapabilitySpec,
   ModelProfile,
@@ -46,32 +44,20 @@ const EDITABLE_PROTOCOL_OPTIONS: Array<{
   { value: "anthropic", label: "Anthropic 协议" },
   { value: "openai-chat", label: "OpenAI Chat 兼容" },
   { value: "openai-responses", label: "OpenAI Responses" },
+  { value: "google", label: "Google Gemini" },
 ];
 
-function toEditableProtocol(
-  protocol: ModelProfile["protocol"],
-): EditableProtocol {
-  return protocol === "cli-native" ? "anthropic" : protocol;
-}
-
-function localizeCliNote(
-  provider: "claude" | "codex",
-  state?: CliAuthState,
-): string {
-  if (!state) return "正在检测本机 CLI 登录状态…";
-  if (state.authenticated) {
-    return provider === "claude"
-      ? "已检测到本机 Claude Code CLI 有效登录态，可直接用于对话。"
-      : "已检测到本机 Codex CLI 有效登录态，可直接用于对话。";
+function resolveAuthHeaderForProtocol(
+  protocol: EditableProtocol,
+  current: AuthHeaderMode,
+  hasKey: boolean,
+): AuthHeaderMode {
+  if (current === "none" && !hasKey) return "none";
+  if (protocol === "google") return "x-goog-api-key";
+  if (current === "x-goog-api-key") {
+    return protocol === "anthropic" ? "x-api-key" : "bearer";
   }
-  if (state.installed) {
-    return provider === "claude"
-      ? "已安装 Claude Code CLI，请在终端执行 `claude /login` 完成官方订阅授权。"
-      : "已安装 Codex CLI，请在终端执行 `codex login` 完成 ChatGPT 官方授权。";
-  }
-  return provider === "claude"
-    ? "尚未检测到 Claude Code CLI，可通过 `npm install -g @anthropic-ai/claude-code` 安装。"
-    : "尚未检测到 OpenAI Codex CLI，可通过 `npm install -g @openai/codex` 安装。";
+  return current;
 }
 
 export function ModelsTab({
@@ -84,12 +70,11 @@ export function ModelsTab({
   highlightedAnchor: string | null;
 }) {
   const profiles = useAppStore((s) => s.profiles);
-  const authStatus = useAppStore((s) => s.authStatus);
+  const gatewayStatus = useAppStore((s) => s.gatewayStatus);
   const saveModelProfile = useAppStore((s) => s.saveModelProfile);
   const deleteModelProfile = useAppStore((s) => s.deleteModelProfile);
   const testModelProfile = useAppStore((s) => s.testModelProfile);
   const fetchProfileModels = useAppStore((s) => s.fetchProfileModels);
-  const triggerOfficialLogin = useAppStore((s) => s.triggerOfficialLogin);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBaseUrl, setEditBaseUrl] = useState("");
@@ -132,15 +117,13 @@ export function ModelsTab({
   const [gwName, setGwName] = useState("");
   const [gwUrl, setGwUrl] = useState("http://127.0.0.1:4000");
   const [gwModel, setGwModel] = useState("claude-sonnet-4-5");
-  const [gwProtocol, setGwProtocol] = useState<
-    "anthropic" | "openai-chat" | "openai-responses"
-  >("anthropic");
+  const [gwProtocol, setGwProtocol] = useState<EditableProtocol>("anthropic");
   const [gwKey, setGwKey] = useState("");
   const [gwSaving, setGwSaving] = useState(false);
 
   const configuredProfiles = useMemo(
-    () => getConfiguredProfiles(profiles, authStatus),
-    [profiles, authStatus],
+    () => getConfiguredProfiles(profiles),
+    [profiles],
   );
   const configuredIds = useMemo(
     () => new Set(configuredProfiles.map((p) => p.id)),
@@ -159,11 +142,6 @@ export function ModelsTab({
     [unconfiguredApiTemplates, selectedTemplateId],
   );
 
-  const claudeSubProfile = profiles.find((p) => p.id === "claude-subscription");
-  const codexSubProfile = profiles.find(
-    (p) => p.id === "chatgpt-codex-subscription",
-  );
-
   const resolveInitialSpecs = (p: ModelProfile): ModelCapabilitySpec[] => {
     if (p.modelSpecs && p.modelSpecs.length > 0) return p.modelSpecs;
     return getEnabledModelsForProfile(p).map((m) =>
@@ -174,7 +152,7 @@ export function ModelsTab({
   const openEditForm = (p: ModelProfile) => {
     setEditingId(p.id);
     setEditBaseUrl(p.baseUrl);
-    setEditProtocol(toEditableProtocol(p.protocol));
+    setEditProtocol(p.protocol);
     setEditModel(p.model);
     setEditApiKey("");
     setEditSpecs(resolveInitialSpecs(p));
@@ -189,19 +167,23 @@ export function ModelsTab({
         ?.filter((s) => s.enabled !== false)
         .map((s) => s.id);
       const nextModel = editModel.trim() || p.model;
+      const nextAuthHeader = resolveAuthHeaderForProtocol(
+        editProtocol,
+        p.authHeader,
+        Boolean(editApiKey.trim() || p.hasApiKey),
+      );
       await saveModelProfile({
         id: p.id,
         name: p.name,
         track: p.track,
         provider: p.provider,
-        harness: p.harness,
         protocol: editProtocol,
         baseUrl: editBaseUrl.trim(),
         model: nextModel,
         availableModels:
           enabledIds && enabledIds.length > 0 ? enabledIds : p.availableModels,
         modelSpecs: nextSpecs,
-        authHeader: p.authHeader,
+        authHeader: nextAuthHeader,
         apiKey: editApiKey.trim() || undefined,
         description: p.description,
         codingPlanTag: p.codingPlanTag,
@@ -227,13 +209,19 @@ export function ModelsTab({
   const handleFetchModels = async (p: ModelProfile) => {
     setFetchingId(p.id);
     try {
+      const activeProtocol = editingId === p.id ? editProtocol : p.protocol;
       const res = await fetchProfileModels({
         id: p.id,
         track: p.track,
-        harness: p.harness,
         provider: p.provider,
-        protocol: editingId === p.id ? editProtocol : p.protocol,
-        authHeader: p.authHeader,
+        protocol: activeProtocol,
+        authHeader: resolveAuthHeaderForProtocol(
+          activeProtocol,
+          p.authHeader,
+          Boolean(
+            (editingId === p.id ? editApiKey.trim() : "") || p.hasApiKey,
+          ),
+        ),
         ...(editingId === p.id && editBaseUrl.trim()
           ? { baseUrl: editBaseUrl.trim() }
           : {}),
@@ -265,7 +253,7 @@ export function ModelsTab({
     }
     setSelectedTemplateId(p.id);
     setTplBaseUrl(p.baseUrl);
-    setTplProtocol(toEditableProtocol(p.protocol));
+    setTplProtocol(p.protocol);
     setTplModel(p.model);
     setTplApiKey("");
     setTplFetchedSpecs(resolveInitialSpecs(p));
@@ -279,10 +267,13 @@ export function ModelsTab({
       const res = await fetchProfileModels({
         id: selectedTemplate.id,
         track: selectedTemplate.track,
-        harness: selectedTemplate.harness,
         provider: selectedTemplate.provider,
         protocol: tplProtocol,
-        authHeader: selectedTemplate.authHeader,
+        authHeader: resolveAuthHeaderForProtocol(
+          tplProtocol,
+          selectedTemplate.authHeader,
+          Boolean(tplApiKey.trim()),
+        ),
         baseUrl: tplBaseUrl.trim() || selectedTemplate.baseUrl,
         apiKey: tplApiKey.trim() || undefined,
         persist: false,
@@ -313,7 +304,6 @@ export function ModelsTab({
         name: selectedTemplate.name,
         track: selectedTemplate.track,
         provider: selectedTemplate.provider,
-        harness: selectedTemplate.harness,
         protocol: tplProtocol,
         baseUrl: tplBaseUrl.trim() || selectedTemplate.baseUrl,
         model: tplModel.trim() || selectedTemplate.model,
@@ -323,7 +313,11 @@ export function ModelsTab({
             : selectedTemplate.availableModels,
         modelSpecs: specs,
         syncedAt: tplFetchResult?.syncedAt,
-        authHeader: selectedTemplate.authHeader,
+        authHeader: resolveAuthHeaderForProtocol(
+          tplProtocol,
+          selectedTemplate.authHeader,
+          Boolean(tplApiKey.trim()),
+        ),
         apiKey: tplApiKey.trim() || undefined,
         description: selectedTemplate.description,
         codingPlanTag: selectedTemplate.codingPlanTag,
@@ -338,41 +332,23 @@ export function ModelsTab({
     }
   };
 
-  const handleReenableSubscription = async (p: ModelProfile) => {
-    setSavingId(p.id);
-    try {
-      await saveModelProfile({
-        id: p.id,
-        name: p.name,
-        track: "subscription",
-        provider: p.provider,
-        harness: p.harness,
-        protocol: p.protocol,
-        baseUrl: p.baseUrl,
-        model: p.model,
-        availableModels: p.availableModels,
-        authHeader: p.authHeader,
-        description: p.description,
-      });
-      setShowAddProvider(false);
-    } finally {
-      setSavingId(null);
-    }
-  };
-
   const handleAddGateway = async () => {
     if (!gwName.trim() || !gwUrl.trim()) return;
     setGwSaving(true);
     try {
+      const gwAuthHeader: AuthHeaderMode = gwKey.trim()
+        ? gwProtocol === "google"
+          ? "x-goog-api-key"
+          : "bearer"
+        : "none";
       await saveModelProfile({
         name: gwName.trim(),
         track: "external-gateway",
         provider: "custom-gateway",
-        harness: gwProtocol === "anthropic" ? "claude" : "codex",
         protocol: gwProtocol,
         baseUrl: gwUrl.trim(),
         model: gwModel.trim() || "claude-sonnet-4-5",
-        authHeader: gwKey.trim() ? "bearer" : "none",
+        authHeader: gwAuthHeader,
         apiKey: gwKey.trim() || undefined,
         description: "自定义外部聚合网关",
       });
@@ -406,7 +382,7 @@ export function ModelsTab({
                 尚未启用任何模型。
               </p>
               <p className="text-[12px]" style={{ color: "var(--text-muted)" }}>
-                点击右上角或下方按钮添加官方订阅、API 密钥、编程套餐或聚合网关。
+                点击右上角或下方按钮添加 API 密钥、编程套餐或外部聚合网关。
               </p>
               <button
                 type="button"
@@ -420,7 +396,6 @@ export function ModelsTab({
           ) : (
             <div className="space-y-3">
               {configuredProfiles.map((p) => {
-                const isSub = p.track === "subscription";
                 const isEditing = editingId === p.id;
                 const isExpandedSpecs = expandedSpecsId === p.id;
                 const testRes = testResults[p.id];
@@ -453,12 +428,8 @@ export function ModelsTab({
                         <span
                           className="shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap"
                           style={{
-                            backgroundColor: isSub
-                              ? "var(--accent-soft)"
-                              : "var(--bg-hover)",
-                            color: isSub
-                              ? "var(--accent)"
-                              : "var(--text-secondary)",
+                            backgroundColor: "var(--bg-hover)",
+                            color: "var(--text-secondary)",
                           }}
                         >
                           {getTrackLabel(p.track)}
@@ -491,13 +462,7 @@ export function ModelsTab({
                           <Download
                             className={`size-3.5 ${isFetching ? "animate-pulse" : ""}`}
                           />
-                          <span>
-                            {isFetching
-                              ? "同步中…"
-                              : isSub
-                                ? "同步模型"
-                                : "拉取模型"}
-                          </span>
+                          <span>{isFetching ? "同步中…" : "拉取模型"}</span>
                         </button>
 
                         <button
@@ -519,46 +484,42 @@ export function ModelsTab({
                           </span>
                         </button>
 
-                        {!isSub && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => void handleTest(p.id)}
-                              disabled={testingId === p.id}
-                              className="navis-row-hover flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[12px] whitespace-nowrap"
-                              style={{
-                                borderColor: "var(--border-default)",
-                                color: "var(--text-secondary)",
-                              }}
-                            >
-                              <Activity className="size-3.5" />
-                              <span>
-                                {testingId === p.id ? "测试中…" : "测试"}
-                              </span>
-                            </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleTest(p.id)}
+                          disabled={testingId === p.id}
+                          className="navis-row-hover flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[12px] whitespace-nowrap"
+                          style={{
+                            borderColor: "var(--border-default)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          <Activity className="size-3.5" />
+                          <span>
+                            {testingId === p.id ? "测试中…" : "测试"}
+                          </span>
+                        </button>
 
-                            <button
-                              type="button"
-                              onClick={() =>
-                                isEditing ? setEditingId(null) : openEditForm(p)
-                              }
-                              className="navis-row-hover flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[12px] whitespace-nowrap"
-                              style={{
-                                borderColor: "var(--border-default)",
-                                color: "var(--text-secondary)",
-                              }}
-                            >
-                              <Pencil className="size-3" />
-                              <span>编辑</span>
-                            </button>
-                          </>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            isEditing ? setEditingId(null) : openEditForm(p)
+                          }
+                          className="navis-row-hover flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[12px] whitespace-nowrap"
+                          style={{
+                            borderColor: "var(--border-default)",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          <Pencil className="size-3" />
+                          <span>编辑</span>
+                        </button>
 
                         <button
                           type="button"
                           onClick={() => void deleteModelProfile(p.id)}
-                          title={isSub ? "停用该官方订阅" : "移除该供应商"}
-                          aria-label={isSub ? "停用" : "移除"}
+                          title="移除该供应商"
+                          aria-label="移除"
                           className="flex size-7 items-center justify-center rounded-lg border transition-colors hover:bg-red-500/10"
                           style={{
                             borderColor: "var(--border-subtle)",
@@ -584,14 +545,10 @@ export function ModelsTab({
                       <span className="shrink-0">
                         {formatContextWindow(defaultSpec.maxContextSize)}
                       </span>
-                      {!isSub && (
-                        <>
-                          <span className="shrink-0">·</span>
-                          <span className="shrink-0">
-                            {getProtocolLabel(p.protocol)}
-                          </span>
-                        </>
-                      )}
+                      <span className="shrink-0">·</span>
+                      <span className="shrink-0">
+                        {getProtocolLabel(p.protocol)}
+                      </span>
                       {p.baseUrl && (
                         <>
                           <span className="shrink-0">·</span>
@@ -657,7 +614,6 @@ export function ModelsTab({
                               name: p.name,
                               track: p.track,
                               provider: p.provider,
-                              harness: p.harness,
                               protocol: p.protocol,
                               baseUrl: p.baseUrl,
                               model: p.model,
@@ -677,7 +633,6 @@ export function ModelsTab({
                               name: p.name,
                               track: p.track,
                               provider: p.provider,
-                              harness: p.harness,
                               protocol: p.protocol,
                               baseUrl: p.baseUrl,
                               model: nextDefault,
@@ -884,203 +839,7 @@ export function ModelsTab({
   return (
     <div data-testid="add-provider-view" className="space-y-6">
       <section className="space-y-5">
-        {/* Track 1: Official Subscriptions */}
-        <div
-          id="settings-anchor-official-subs"
-          className={`space-y-2.5 rounded-xl ${highlightedAnchor === "official-subs" ? "cds-anchor-washed -m-2 p-2" : ""}`}
-        >
-          <div
-            className="flex items-center gap-1.5 text-[12px] font-medium"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            <Sparkles className="size-3.5" style={{ color: "var(--accent)" }} />
-            <span>官方订阅（复用本机 CLI 登录态，零密钥提取）</span>
-          </div>
-
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            {/* Claude CLI card */}
-            <div
-              className="rounded-xl border p-3.5"
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                borderColor: "var(--border-subtle)",
-              }}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span
-                  className="text-[13px] font-semibold"
-                  style={{ color: "var(--text-primary)" }}
-                >
-                  Claude Pro / Max
-                </span>
-                <span
-                  className="rounded-full px-2 py-0.5 text-[11px] font-medium"
-                  style={
-                    authStatus?.claude.authenticated
-                      ? claudeSubProfile?.hasApiKey === false
-                        ? {
-                            backgroundColor: "var(--bg-hover)",
-                            color: "var(--text-muted)",
-                          }
-                        : {
-                            backgroundColor: "var(--success-soft)",
-                            color: "var(--success)",
-                          }
-                      : {
-                          backgroundColor: "var(--warning-soft)",
-                          color: "var(--warning)",
-                        }
-                  }
-                >
-                  {authStatus?.claude.authenticated
-                    ? claudeSubProfile?.hasApiKey === false
-                      ? "已停用"
-                      : "已登录"
-                    : authStatus?.claude.installed
-                      ? "待登录"
-                      : "未安装 CLI"}
-                </span>
-              </div>
-              <p
-                className="mt-1.5 text-[12px] leading-relaxed"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {localizeCliNote("claude", authStatus?.claude)}
-              </p>
-              {(authStatus?.claude.accountLabel || authStatus?.claude.version) && (
-                <div
-                  className="mt-2 truncate font-mono text-[11px]"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  {authStatus?.claude.accountLabel ?? authStatus?.claude.version}
-                </div>
-              )}
-              <div className="mt-3 flex items-center gap-2">
-                {authStatus?.claude.authenticated &&
-                claudeSubProfile?.hasApiKey === false ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleReenableSubscription(claudeSubProfile)
-                    }
-                    className="navis-accent-btn rounded-lg px-3 py-1.5 text-[12px] font-medium"
-                  >
-                    重新启用
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void triggerOfficialLogin("claude")}
-                    className="navis-row-hover flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px]"
-                    style={{
-                      borderColor: "var(--border-default)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    <ExternalLink className="size-3.5" />
-                    <span>
-                      {authStatus?.claude.authenticated
-                        ? "切换账号"
-                        : "一键登录引导"}
-                    </span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Codex CLI card */}
-            <div
-              className="rounded-xl border p-3.5"
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                borderColor: "var(--border-subtle)",
-              }}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span
-                  className="text-[13px] font-semibold"
-                  style={{ color: "var(--text-primary)" }}
-                >
-                  ChatGPT Plus / Pro（Codex）
-                </span>
-                <span
-                  className="rounded-full px-2 py-0.5 text-[11px] font-medium"
-                  style={
-                    authStatus?.codex.authenticated
-                      ? codexSubProfile?.hasApiKey === false
-                        ? {
-                            backgroundColor: "var(--bg-hover)",
-                            color: "var(--text-muted)",
-                          }
-                        : {
-                            backgroundColor: "var(--success-soft)",
-                            color: "var(--success)",
-                          }
-                      : {
-                          backgroundColor: "var(--warning-soft)",
-                          color: "var(--warning)",
-                        }
-                  }
-                >
-                  {authStatus?.codex.authenticated
-                    ? codexSubProfile?.hasApiKey === false
-                      ? "已停用"
-                      : "已登录"
-                    : authStatus?.codex.installed
-                      ? "待登录"
-                      : "未安装 CLI"}
-                </span>
-              </div>
-              <p
-                className="mt-1.5 text-[12px] leading-relaxed"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {localizeCliNote("codex", authStatus?.codex)}
-              </p>
-              {authStatus?.codex.version && (
-                <div
-                  className="mt-2 truncate font-mono text-[11px]"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  {authStatus.codex.version}
-                </div>
-              )}
-              <div className="mt-3 flex items-center gap-2">
-                {authStatus?.codex.authenticated &&
-                codexSubProfile?.hasApiKey === false ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleReenableSubscription(codexSubProfile)
-                    }
-                    className="navis-accent-btn rounded-lg px-3 py-1.5 text-[12px] font-medium"
-                  >
-                    重新启用
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void triggerOfficialLogin("codex")}
-                    className="navis-row-hover flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px]"
-                    style={{
-                      borderColor: "var(--border-default)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    <ExternalLink className="size-3.5" />
-                    <span>
-                      {authStatus?.codex.authenticated
-                        ? "切换账号"
-                        : "一键登录引导"}
-                    </span>
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Track 2: API Keys / Coding Plans Template Grid */}
+        {/* Track 1: API Keys / Coding Plans Template Grid */}
         <div
           id="settings-anchor-api-templates"
           className={`space-y-2.5 rounded-xl ${highlightedAnchor === "api-templates" ? "cds-anchor-washed -m-2 p-2" : ""}`}
@@ -1097,16 +856,17 @@ export function ModelsTab({
               <span>API 密钥与编程套餐</span>
             </div>
             <span
+              data-testid="gateway-isolation-badge"
               className="flex items-center gap-1 text-[11px]"
               style={{
-                color: authStatus?.opsDaemonConnected
+                color: gatewayStatus?.opsDaemonConnected
                   ? "var(--success)"
                   : "var(--text-muted)",
               }}
             >
               <ShieldCheck className="size-3.5" />
               <span>
-                {authStatus?.opsDaemonConnected
+                {gatewayStatus?.opsDaemonConnected
                   ? "密钥受本地代理隔离保护"
                   : "密钥本地加密存储"}
               </span>
@@ -1331,7 +1091,7 @@ export function ModelsTab({
                     className="mb-1 block text-[11.5px]"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    API Key / 订阅密钥
+                    API Key / 编程套餐密钥
                   </label>
                   <div className="flex flex-wrap items-center gap-2">
                     <input
@@ -1515,7 +1275,13 @@ export function ModelsTab({
                   <input
                     type="text"
                     value={gwUrl}
-                    onChange={(e) => setGwUrl(e.target.value)}
+                    onChange={(e) => {
+                      const nextUrl = e.target.value;
+                      setGwUrl(nextUrl);
+                      setGwProtocol((cur) =>
+                        inferProtocolFromBaseUrl(nextUrl, cur),
+                      );
+                    }}
                     placeholder="http://127.0.0.1:4000"
                     className="w-full rounded-lg border px-3 py-1.5 font-mono text-[12px] outline-none select-text"
                     style={{
@@ -1553,14 +1319,10 @@ export function ModelsTab({
                     接口协议
                   </label>
                   <select
+                    data-testid="gateway-protocol-select"
                     value={gwProtocol}
                     onChange={(e) =>
-                      setGwProtocol(
-                        e.target.value as
-                          | "anthropic"
-                          | "openai-chat"
-                          | "openai-responses",
-                      )
+                      setGwProtocol(e.target.value as EditableProtocol)
                     }
                     className="w-full rounded-lg border px-3 py-1.5 text-[12.5px] outline-none"
                     style={{

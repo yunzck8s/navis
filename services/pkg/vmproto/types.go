@@ -19,6 +19,8 @@ const (
 	ErrCodeHyperVUnavailable  = -32012
 	ErrCodeSystemDriveBlocked = -32020
 	ErrCodeDeleteBlocked      = -32021
+	ErrCodeReadOnly           = -32022
+	ErrCodePathBlocked        = -32023
 	ErrCodeProcessNotFound    = -32030
 	ErrCodeGuestDisconnected  = -32040
 )
@@ -33,6 +35,9 @@ const (
 	MethodGetHostMemory    = "getHostMemory"
 	MethodMountPath        = "mountPath"
 	MethodSpawn            = "spawn"
+	MethodExec             = "exec"
+	MethodFSRead           = "fsRead"
+	MethodFSWrite          = "fsWrite"
 	MethodWriteStdin       = "writeStdin"
 	MethodKill             = "kill"
 	MethodIsProcessRunning = "isProcessRunning"
@@ -294,6 +299,58 @@ type SpawnParams struct {
 type SpawnResult struct {
 	ProcessID string `json:"processId"`
 	PID       int    `json:"pid"`
+}
+
+type ExecParams struct {
+	SessionID      string            `json:"sessionId,omitempty"`
+	Command        string            `json:"command"`
+	Args           []string          `json:"args,omitempty"`
+	Cwd            string            `json:"cwd,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	Stdin          string            `json:"stdin,omitempty"`
+	StdinEncoding  string            `json:"stdinEncoding,omitempty"`  // "utf8" | "base64"
+	TimeoutMs      int               `json:"timeoutMs,omitempty"`      // default 30000, max 300000
+	MaxOutputBytes int               `json:"maxOutputBytes,omitempty"` // default 262144, max 4194304
+}
+
+type ExecResult struct {
+	ExitCode   int    `json:"exitCode"`
+	Signal     string `json:"signal,omitempty"`
+	Stdout     string `json:"stdout"`
+	Stderr     string `json:"stderr"`
+	Truncated  bool   `json:"truncated"`
+	TimedOut   bool   `json:"timedOut"`
+	DurationMs int64  `json:"durationMs"`
+}
+
+type FSReadParams struct {
+	SessionID string `json:"sessionId,omitempty"`
+	Path      string `json:"path"`               // must reside within /sessions/; /run/navis/9p and /mnt/host rejected
+	Offset    int64  `json:"offset,omitempty"`
+	MaxBytes  int    `json:"maxBytes,omitempty"` // default 1048576, max 8388608
+}
+
+type FSReadResult struct {
+	Content   string `json:"content"`
+	Encoding  string `json:"encoding"` // "utf8" | "base64"
+	SizeBytes int64  `json:"sizeBytes"`
+	Truncated bool   `json:"truncated"`
+	IsDir     bool   `json:"isDir"`
+	MtimeMs   int64  `json:"mtimeMs"`
+}
+
+type FSWriteParams struct {
+	SessionID      string `json:"sessionId,omitempty"`
+	Path           string `json:"path"` // must reside within /sessions/
+	Content        string `json:"content"`
+	Encoding       string `json:"encoding,omitempty"` // "utf8" | "base64"
+	CreateDirs     bool   `json:"createDirs,omitempty"`
+	AllowOverwrite *bool  `json:"allowOverwrite,omitempty"`
+}
+
+type FSWriteResult struct {
+	Path         string `json:"path"`
+	BytesWritten int    `json:"bytesWritten"`
 }
 
 type WriteStdinParams struct {

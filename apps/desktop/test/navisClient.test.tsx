@@ -53,5 +53,16 @@ describe("getNavisApi preload fallback parity", () => {
     });
     expect(fetchRes.ok).toBe(false);
     expect(fetchRes.source).toBe("error");
+
+    const gatewayStatus = await api.models.getGatewayStatus();
+    expect(gatewayStatus).toEqual({ opsDaemonConnected: false });
+
+    const compactRes = await api.cowork.compactSession({ sessionId: "sess-1" });
+    expect(compactRes).toMatchObject({
+      ok: false,
+      compacted: false,
+      beforeTokens: 0,
+      afterTokens: 0,
+    });
   });
 });

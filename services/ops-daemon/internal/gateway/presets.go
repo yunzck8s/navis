@@ -1,4 +1,4 @@
-// Package gateway implements Navis' Three-Track Model & Subscription Gateway.
+// Package gateway implements Navis' Four-Protocol Native LLM Gateway.
 //
 // Design note on github.com/maximhq/bifrost/core evaluation:
 //   - bifrost/core@v1.20.0 (and recent v1.15.x releases) declare `go 1.27.4` /
@@ -6,10 +6,11 @@
 //     Go 1.26.0 toolchain, and pull in heavy C/asm-sensitive dependencies
 //     (bytedance/sonic, AWS/Azure/GCP SDKs, fasthttp).
 //   - This package therefore provides a zero-CGo, pure-Go production gateway
-//     implementing the exact multi-protocol surface: native Anthropic
-//     /v1/messages passthrough, OpenAI /v1/responses & /v1/chat/completions
-//     passthrough + bidirectional JSON/SSE translation shim, automatic fallback
-//     chains, 256-bit ephemeral Lease Tokens, and SQLite token/cost accounting.
+//     implementing native passthrough across all four Vercel AI SDK v6
+//     protocols (Anthropic /v1/messages, OpenAI /v1/responses, OpenAI
+//     /v1/chat/completions, and Google Gemini /v1beta/models/*), same-protocol
+//     fallback chains, 256-bit ephemeral Lease Tokens, and SQLite token/cost
+//     accounting.
 package gateway
 
 import (
@@ -18,54 +19,12 @@ import (
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/store"
 )
 
-// DefaultProfiles returns the built-in Three-Track model and subscription presets.
-//
-// Track 1 (subscription): Official CLI native login passthrough metadata only.
-// Navis NEVER reads, scrapes, or extracts Anthropic or OpenAI OAuth tokens.
-// Track 2 (api-key / coding-plan): Major API & coding plan providers routed
-// through the local gateway using ephemeral 256-bit Lease Tokens.
-// Track 3 (external-gateway): Custom user-hosted gateway slot (CLIProxyAPI,
-// LiteLLM, New API, CC Switch).
+// DefaultProfiles returns the built-in Dual-Track (API Key / External Gateway)
+// model presets routed through the local gateway using ephemeral 256-bit Lease
+// Tokens so real provider credentials never reach the Agent Worker or Micro-VM.
 func DefaultProfiles() []store.ModelProfile {
 	return []store.ModelProfile{
-		// --- Track 1: Official Subscriptions (native CLI passthrough only) ---
-		{
-			ID:         "claude-subscription",
-			Name:       "Claude Subscription (Official CLI /login)",
-			Track:      store.TrackSubscription,
-			Provider:   "anthropic",
-			Protocol:   store.ProtocolNativeCLI,
-			BaseURL:    "",
-			Model:      "claude-sonnet-4-20250514",
-			AuthHeader: store.AuthNone,
-			Enabled:    true,
-			IsDefault:  true,
-			Metadata: map[string]string{
-				"cli":         "claude",
-				"authMode":    "official-cli-login",
-				"oauthScrape": "forbidden",
-				"note":        "Uses official `claude` CLI `/login` session directly; Navis never reads or stores OAuth tokens.",
-			},
-		},
-		{
-			ID:         "chatgpt-codex-subscription",
-			Name:       "ChatGPT / Codex Subscription (Official app-server)",
-			Track:      store.TrackSubscription,
-			Provider:   "openai",
-			Protocol:   store.ProtocolNativeCLI,
-			BaseURL:    "",
-			Model:      "gpt-5.4",
-			AuthHeader: store.AuthNone,
-			Enabled:    true,
-			Metadata: map[string]string{
-				"cli":         "codex",
-				"authMode":    "official-app-server",
-				"oauthScrape": "forbidden",
-				"note":        "Uses official `codex app-server` ChatGPT login directly.",
-			},
-		},
-
-		// --- Track 2: API Keys & Coding Plans ---
+		// --- Track 1: API Keys & Coding Plans ---
 		{
 			ID:         "anthropic-api",
 			Name:       "Anthropic API (incl. Max Monthly Credits)",
@@ -86,6 +45,17 @@ func DefaultProfiles() []store.ModelProfile {
 			BaseURL:    "https://api.openai.com/v1",
 			Model:      "gpt-5.4",
 			AuthHeader: store.AuthBearer,
+			Enabled:    true,
+		},
+		{
+			ID:         "google-gemini",
+			Name:       "Google Gemini",
+			Track:      store.TrackAPIKey,
+			Provider:   "google",
+			Protocol:   store.ProtocolGoogle,
+			BaseURL:    "https://generativelanguage.googleapis.com/v1beta",
+			Model:      "gemini-2.5-pro",
+			AuthHeader: store.AuthXGoogAPIKey,
 			Enabled:    true,
 		},
 		{
@@ -210,6 +180,10 @@ func EstimateCostUSD(provider, model string, inputTokens, outputTokens, cacheRea
 		price = modelPrice{inputPerM: 2.50, outputPerM: 10.0, cachePerM: 0.25}
 	case strings.Contains(m, "gpt-4o-mini"):
 		price = modelPrice{inputPerM: 0.15, outputPerM: 0.60, cachePerM: 0.075}
+	case strings.Contains(m, "gemini") && strings.Contains(m, "flash"):
+		price = modelPrice{inputPerM: 0.30, outputPerM: 2.50, cachePerM: 0.03}
+	case strings.Contains(m, "gemini"):
+		price = modelPrice{inputPerM: 1.25, outputPerM: 10.0, cachePerM: 0.125}
 	case strings.Contains(m, "deepseek"):
 		price = modelPrice{inputPerM: 0.27, outputPerM: 1.10, cachePerM: 0.07}
 	case strings.Contains(m, "kimi") || strings.Contains(m, "moonshot"):

@@ -11,7 +11,7 @@ import type {
   ExecutionMode,
   FetchProfileModelsRequest,
   FetchProfileModelsResult,
-  HarnessKind,
+  GatewayStatus,
   K8sActionRequest,
   K8sActionResult,
   K8sAddHelmRepoRequest,
@@ -65,6 +65,7 @@ import type {
   ModelCapabilitySpec,
   ModelProbeStep,
   ModelProfile,
+  ModelProtocol,
   ModelTrack,
   PendingApproval,
   SaveModelProfileRequest,
@@ -76,10 +77,10 @@ import type {
 } from "@navis/ipc-contract";
 import WebSocket from "ws";
 import {
-  detectCliAuthStatus,
   getDefaultModelProfiles,
-} from "./authEnvBuilder.js";
-import { discoverCodexSubscriptionModels } from "./codexModelDiscovery.js";
+  isLegacySubscriptionProfile,
+  isModelProfileConfigured,
+} from "./modelPresets.js";
 import {
   K8sDaemonClient,
   normalizeK8sClusterStateEvent,
@@ -117,7 +118,6 @@ interface StoredProfileRecord {
 interface FallbackStoreData {
   profiles: StoredProfileRecord[];
   usage: Record<string, UsageLedgerEntry>;
-  disabledSubscriptionIds?: string[];
   agentModelConfig?: AgentModelConfig;
 }
 
@@ -139,7 +139,6 @@ interface RawRemoteProfile {
   name?: string;
   track?: string;
   provider?: string;
-  harness?: string;
   protocol?: string;
   baseUrl?: string;
   model?: string;
@@ -189,10 +188,9 @@ export interface DaemonScheduleRecord {
 }
 
 const BUILTIN_GO_PRESET_IDS = new Set([
-  "claude-subscription",
-  "chatgpt-codex-subscription",
   "anthropic-api",
   "openai-api",
+  "google-gemini",
   "deepseek",
   "kimi",
   "zhipu-glm",
@@ -205,8 +203,6 @@ const BUILTIN_GO_PRESET_IDS = new Set([
 ]);
 
 const GO_DEFAULT_ENGLISH_NAMES = new Set([
-  "Claude Subscription (Official CLI /login)",
-  "ChatGPT / Codex Subscription (Official app-server)",
   "Anthropic API (incl. Max Monthly Credits)",
   "Kimi (Moonshot)",
   "Zhipu GLM / Z.ai Coding Plan",
@@ -215,30 +211,26 @@ const GO_DEFAULT_ENGLISH_NAMES = new Set([
   "External Gateway (CLIProxyAPI / LiteLLM / New API / CC Switch)",
 ]);
 
-function normalizeProtocolToClient(
-  raw?: string,
-): ModelProfile["protocol"] {
+function normalizeProtocolToClient(raw?: string): ModelProtocol {
   switch (raw) {
-    case "native-cli":
-    case "cli-native":
-      return "cli-native";
     case "openai-chat":
       return "openai-chat";
     case "openai-responses":
       return "openai-responses";
+    case "google":
+      return "google";
     default:
       return "anthropic";
   }
 }
 
-function normalizeProtocolToDaemon(
-  protocol: ModelProfile["protocol"],
-): string {
-  return protocol === "cli-native" ? "native-cli" : protocol;
-}
-
 function normalizeAuthHeader(raw?: string): AuthHeaderMode {
-  if (raw === "x-api-key" || raw === "none" || raw === "bearer") {
+  if (
+    raw === "x-api-key" ||
+    raw === "x-goog-api-key" ||
+    raw === "none" ||
+    raw === "bearer"
+  ) {
     return raw;
   }
   return "bearer";
@@ -312,8 +304,8 @@ function localizeRemoteTestMessage(
 ): string {
   const msg = rawMessage?.trim() ?? "";
 
-  if (/^Native CLI subscription profile/i.test(msg)) {
-    return "官方 CLI 订阅直接使用本机 CLI 登录态，无需单独配置 API 密钥。";
+  if (/Legacy CLI subscription|Native CLI subscription/i.test(msg)) {
+    return "旧版 CLI 订阅配置已下线，请使用 API 密钥、本地模型或外部网关配置。";
   }
   if (/^API key is not configured$/i.test(msg)) {
     return "尚未配置 API 密钥，请先填写并保存密钥后再测试。";
@@ -405,7 +397,6 @@ export class OpsDaemonClient {
 
   private localProfiles = new Map<string, StoredProfileRecord>();
   private localUsage = new Map<string, UsageLedgerEntry>();
-  private disabledSubscriptionIds = new Set<string>();
   private agentModelConfig: AgentModelConfig = {
     ...DEFAULT_AGENT_MODEL_CONFIG,
     subagentDefault: { ...DEFAULT_AGENT_MODEL_CONFIG.subagentDefault },
@@ -422,12 +413,20 @@ export class OpsDaemonClient {
     this.loadLocalStore();
   }
 
-  getDisabledSubscriptionIds(): ReadonlySet<string> {
-    return this.disabledSubscriptionIds;
+  async getGatewayStatus(): Promise<GatewayStatus> {
+    return {
+      opsDaemonConnected: this.connected,
+      opsDaemonAddr: this.addr ?? undefined,
+    };
   }
 
-  isSubscriptionDisabled(id: string): boolean {
-    return this.disabledSubscriptionIds.has(id);
+  getFirstConfiguredProfile(): ModelProfile | null {
+    for (const rec of this.localProfiles.values()) {
+      if (isModelProfileConfigured(rec.profile)) {
+        return { ...rec.profile };
+      }
+    }
+    return null;
   }
 
   getAgentModelConfig(): AgentModelConfig {
@@ -732,7 +731,6 @@ export class OpsDaemonClient {
     this.stop();
     this.dataDir = newDataDir;
     this.storePath = path.join(newDataDir, "ops-fallback-store.json");
-    this.disabledSubscriptionIds.clear();
     this.loadLocalStore();
     return await this.start().catch(() => false);
   }
@@ -749,29 +747,27 @@ export class OpsDaemonClient {
             ? remote.profiles
             : null;
         if (rawList && rawList.length > 0) {
-          const normalized = rawList.map((raw) =>
-            this.normalizeRemoteProfile(raw),
-          );
-          for (const profile of normalized) {
-            const existing = this.localProfiles.get(profile.id);
-            this.localProfiles.set(profile.id, {
-              profile,
-              encryptedApiKey: existing?.encryptedApiKey,
-            });
+          const normalized = rawList
+            .filter((raw) => !isLegacySubscriptionProfile(raw))
+            .map((raw) => this.normalizeRemoteProfile(raw));
+          if (normalized.length > 0) {
+            for (const profile of normalized) {
+              const existing = this.localProfiles.get(profile.id);
+              this.localProfiles.set(profile.id, {
+                profile,
+                encryptedApiKey: existing?.encryptedApiKey,
+              });
+            }
+            return normalized;
           }
-          return normalized;
         }
       } catch {
         // fall through to local store
       }
     }
-    return Array.from(this.localProfiles.values()).map((r) => {
-      const profile = { ...r.profile };
-      if (profile.track === "subscription") {
-        profile.hasApiKey = !this.disabledSubscriptionIds.has(profile.id);
-      }
-      return profile;
-    });
+    return Array.from(this.localProfiles.values())
+      .filter((r) => !isLegacySubscriptionProfile(r.profile))
+      .map((r) => ({ ...r.profile }));
   }
 
   async saveProfile(req: SaveModelProfileRequest): Promise<ModelProfile> {
@@ -785,19 +781,10 @@ export class OpsDaemonClient {
         ? this.native.encryptSecret(trimmedKey)
         : existing?.encryptedApiKey;
 
-    const isSubscription = req.track === "subscription";
-    if (isSubscription) {
-      this.disabledSubscriptionIds.delete(id);
-    }
-
-    const hasApiKey = isSubscription ? true : Boolean(encryptedApiKey);
-    // Explicitly saving any non-subscription preset (e.g. Ollama, DeepSeek, custom gateway)
+    const hasApiKey = Boolean(encryptedApiKey);
+    // Explicitly saving any preset (e.g. Ollama, DeepSeek, custom gateway)
     // flips `isPreset: false` so it cleanly counts as configured and persists across restarts.
-    const isPreset = isSubscription
-      ? (existing?.profile.isPreset ??
-        preset?.isPreset ??
-        BUILTIN_GO_PRESET_IDS.has(id))
-      : false;
+    const isPreset = false;
 
     const nextSpecs =
       req.modelSpecs && req.modelSpecs.length > 0
@@ -829,7 +816,6 @@ export class OpsDaemonClient {
       name: req.name,
       track: req.track,
       provider: req.provider,
-      harness: req.harness,
       protocol: req.protocol,
       baseUrl: req.baseUrl,
       model: req.model,
@@ -857,7 +843,6 @@ export class OpsDaemonClient {
 
     if (this.connected && this.addr) {
       const metadata: Record<string, string> = {
-        harness: profile.harness,
         availableModels: JSON.stringify(profile.availableModels),
         isPreset: String(profile.isPreset),
       };
@@ -870,9 +855,6 @@ export class OpsDaemonClient {
       if (profile.syncedAt) {
         metadata.syncedAt = profile.syncedAt;
       }
-      if (isSubscription) {
-        metadata.disabled = "false";
-      }
       if (profile.description) metadata.description = profile.description;
       if (profile.codingPlanTag) metadata.codingPlanTag = profile.codingPlanTag;
 
@@ -884,7 +866,7 @@ export class OpsDaemonClient {
           name: profile.name,
           track: profile.track,
           provider: profile.provider,
-          protocol: normalizeProtocolToDaemon(profile.protocol),
+          protocol: profile.protocol,
           baseUrl: profile.baseUrl,
           model: profile.model,
           authHeader: profile.authHeader,
@@ -899,9 +881,7 @@ export class OpsDaemonClient {
         const merged: ModelProfile = {
           ...normalized,
           isPreset: profile.isPreset,
-          hasApiKey: isSubscription
-            ? true
-            : normalized.hasApiKey || Boolean(encryptedApiKey),
+          hasApiKey: normalized.hasApiKey || Boolean(encryptedApiKey),
         };
         this.localProfiles.set(id, { profile: merged, encryptedApiKey });
         this.saveLocalStore();
@@ -916,58 +896,6 @@ export class OpsDaemonClient {
     const existing = this.localProfiles.get(id);
     const preset = this.presetById.get(id);
     const isBuiltinPreset = Boolean(preset || BUILTIN_GO_PRESET_IDS.has(id));
-    const track = existing?.profile.track ?? preset?.track;
-
-    if (track === "subscription") {
-      this.disabledSubscriptionIds.add(id);
-      if (isBuiltinPreset) {
-        const base = existing?.profile ?? preset!;
-        const disabledProfile: ModelProfile = {
-          ...base,
-          hasApiKey: false,
-          isPreset: true,
-        };
-        this.localProfiles.set(id, {
-          profile: disabledProfile,
-          encryptedApiKey: undefined,
-        });
-      } else {
-        this.localProfiles.delete(id);
-      }
-      this.saveLocalStore();
-
-      if (this.connected && this.addr) {
-        if (isBuiltinPreset) {
-          const base = this.localProfiles.get(id)?.profile;
-          if (base) {
-            await this.requestJson("POST", "/api/profiles", {
-              id: base.id,
-              name: base.name,
-              track: base.track,
-              provider: base.provider,
-              protocol: normalizeProtocolToDaemon(base.protocol),
-              baseUrl: base.baseUrl,
-              model: base.model,
-              authHeader: base.authHeader,
-              enabled: false,
-              metadata: {
-                harness: base.harness,
-                availableModels: JSON.stringify(base.availableModels),
-                isPreset: "true",
-                disabled: "true",
-                ...(base.description ? { description: base.description } : {}),
-              },
-            }).catch(() => undefined);
-          }
-        } else {
-          await this.requestJson(
-            "DELETE",
-            `/api/profiles/${encodeURIComponent(id)}`,
-          ).catch(() => undefined);
-        }
-      }
-      return { ok: true };
-    }
 
     if (isBuiltinPreset && (existing || preset)) {
       // Clear saved API key and reset preset flags so it disappears from configured chat models
@@ -994,13 +922,12 @@ export class OpsDaemonClient {
           name: cleared.name,
           track: cleared.track,
           provider: cleared.provider,
-          protocol: normalizeProtocolToDaemon(cleared.protocol),
+          protocol: cleared.protocol,
           baseUrl: cleared.baseUrl,
           model: cleared.model,
           authHeader: cleared.authHeader,
           enabled: true,
           metadata: {
-            harness: cleared.harness,
             availableModels: JSON.stringify(cleared.availableModels),
             isPreset: "true",
             ...(cleared.description ? { description: cleared.description } : {}),
@@ -1069,14 +996,6 @@ export class OpsDaemonClient {
       };
     }
 
-    if (record.profile.track === "subscription") {
-      return {
-        ok: true,
-        latencyMs: Date.now() - start,
-        message: "官方 CLI 订阅直接使用本机 CLI 登录态，无需单独配置 API 密钥。",
-      };
-    }
-
     if (!record.profile.baseUrl) {
       return {
         ok: false,
@@ -1095,14 +1014,20 @@ export class OpsDaemonClient {
         if (record.profile.authHeader === "x-api-key") {
           headers["x-api-key"] = key;
           headers["anthropic-version"] = "2023-06-01";
+        } else if (record.profile.authHeader === "x-goog-api-key") {
+          headers["x-goog-api-key"] = key;
         } else if (record.profile.authHeader === "bearer") {
           headers["Authorization"] = `Bearer ${key}`;
         }
       }
 
       const probeUrl =
-        buildModelsUrlCandidates(url)[0] ??
-        (url.endsWith("/models") ? url : `${url}/v1/models`);
+        buildModelsUrlCandidates(url, record.profile.protocol)[0] ??
+        (url.endsWith("/models")
+          ? url
+          : record.profile.protocol === "google"
+            ? `${url}/v1beta/models`
+            : `${url}/v1/models`);
       const response = await fetch(probeUrl, {
         method: "GET",
         headers,
@@ -1143,66 +1068,24 @@ export class OpsDaemonClient {
   }
 
   /**
-   * Fetches up-to-date model list + capabilities:
-   * - Track 1 Codex subscription: official `codex app-server --stdio` `model/list`
-   * - Track 1 Claude subscription: local CLI auth check + curated catalog
-   * - Track 2/3 API key & Coding Plan: Go `ops-daemon` multi-candidate probe or direct fallback
+   * Fetches up-to-date model list + capabilities via Go `ops-daemon`
+   * multi-candidate probe (supporting Anthropic, OpenAI, Google `/v1beta/models`,
+   * and Coding Plan endpoints) or direct fallback.
    */
   async fetchProfileModels(
     req: FetchProfileModelsRequest,
-    cliOverrides?: { claudeBinPath?: string; codexBinPath?: string },
   ): Promise<FetchProfileModelsResult> {
     const start = Date.now();
     const record = req.id ? this.localProfiles.get(req.id) : undefined;
     const target = record?.profile;
-    const track = req.track ?? target?.track ?? "api-key";
-    const harness = req.harness ?? target?.harness ?? "claude";
     const provider = req.provider ?? target?.provider ?? req.id ?? "";
-
-    // Track 1: Official CLI subscriptions
-    if (track === "subscription") {
-      let result: FetchProfileModelsResult;
-      if (harness === "codex" || req.id === "chatgpt-codex-subscription") {
-        result = await discoverCodexSubscriptionModels({
-          codexBinPath: cliOverrides?.codexBinPath,
-        });
-      } else {
-        const auth = detectCliAuthStatus({
-          opsDaemonConnected: this.connected,
-          opsDaemonAddr: this.addr ?? undefined,
-          claudeBinPath: cliOverrides?.claudeBinPath,
-          codexBinPath: cliOverrides?.codexBinPath,
-        });
-        const models = getCuratedModelsForProvider("claude");
-        const syncedAt = new Date().toISOString();
-        result = {
-          ok: true,
-          source: "curated-catalog",
-          models,
-          probeSteps: [
-            {
-              url: "claude CLI status",
-              ok: auth.claude.authenticated,
-              error: auth.claude.authenticated ? undefined : auth.claude.note,
-            },
-          ],
-          latencyMs: Date.now() - start,
-          message: auth.claude.authenticated
-            ? `已核验官方 Claude Code CLI 登录态，同步 ${models.length} 个推荐模型与上下文参数。`
-            : `已同步 ${models.length} 个 Claude 模型参数（请先执行 claude /login 完成授权）。`,
-          syncedAt,
-        };
-      }
-
-      if (result.ok && result.models.length > 0 && req.persist !== false && target) {
-        await this.persistDiscoveredModels(target, result.models, result.syncedAt);
-      }
-      return result;
-    }
 
     const baseUrl = (req.baseUrl ?? target?.baseUrl ?? "").trim();
     const protocol = req.protocol ?? target?.protocol ?? "anthropic";
-    const authHeader = req.authHeader ?? target?.authHeader ?? "bearer";
+    const authHeader =
+      req.authHeader ??
+      target?.authHeader ??
+      (protocol === "google" ? "x-goog-api-key" : "bearer");
     const rawKey =
       req.apiKey?.trim() ||
       (record?.encryptedApiKey
@@ -1246,7 +1129,7 @@ export class OpsDaemonClient {
             }>("POST", "/api/models/fetch", {
               id: req.id,
               baseUrl,
-              protocol: normalizeProtocolToDaemon(protocol),
+              protocol,
               authHeader,
               apiKey: rawKey,
               provider,
@@ -1366,7 +1249,6 @@ export class OpsDaemonClient {
       name: target.name,
       track: target.track,
       provider: target.provider,
-      harness: target.harness,
       protocol: target.protocol,
       baseUrl: target.baseUrl,
       model: nextDefaultModel,
@@ -1425,8 +1307,8 @@ export class OpsDaemonClient {
   }
 
   /**
-   * Issues an ephemeral 256-bit MCP-only lease from `ops-daemon` so subscription
-   * profiles (where proxy leases do not apply) can mount `/mcp` without ever
+   * Issues an ephemeral 256-bit MCP-only lease from `ops-daemon` so sessions
+   * running keyless local endpoints (e.g. Ollama) can mount `/mcp` without ever
    * receiving the master daemon token.
    */
   async createMcpLease(
@@ -1464,18 +1346,6 @@ export class OpsDaemonClient {
       return Boolean(res?.revoked);
     } catch {
       return false;
-    }
-  }
-
-  getCustomGatewayVirtualKey(profileId: string): string | undefined {
-    const rec = this.localProfiles.get(profileId);
-    if (!rec || rec.profile.track !== "external-gateway" || !rec.encryptedApiKey) {
-      return undefined;
-    }
-    try {
-      return this.native.decryptSecret(rec.encryptedApiKey);
-    } catch {
-      return undefined;
     }
   }
 
@@ -1888,9 +1758,7 @@ export class OpsDaemonClient {
 
     let track: ModelTrack = "api-key";
     let inferredCodingPlanTag: string | undefined;
-    if (raw.track === "subscription") {
-      track = "subscription";
-    } else if (raw.track === "external-gateway") {
+    if (raw.track === "external-gateway") {
       track = "external-gateway";
     } else if (raw.track === "coding-plan") {
       track = "api-key";
@@ -1901,18 +1769,6 @@ export class OpsDaemonClient {
 
     const protocol = normalizeProtocolToClient(raw.protocol ?? preset?.protocol);
     const authHeader = normalizeAuthHeader(raw.authHeader ?? preset?.authHeader);
-
-    let harness: HarnessKind = "claude";
-    const metaHarness = raw.harness || meta.harness || meta.cli;
-    if (metaHarness === "codex" || metaHarness === "claude") {
-      harness = metaHarness;
-    } else if (preset?.harness) {
-      harness = preset.harness;
-    } else if (localRec?.harness) {
-      harness = localRec.harness;
-    } else if (protocol === "openai-responses") {
-      harness = "codex";
-    }
 
     const model = raw.model ?? preset?.model ?? "";
     const availableModels = parseAvailableModelsMeta(
@@ -1927,15 +1783,7 @@ export class OpsDaemonClient {
       availableModels,
     );
 
-    const isDisabledSub =
-      track === "subscription" &&
-      (this.disabledSubscriptionIds.has(id) || meta.disabled === "true");
-    if (isDisabledSub) {
-      this.disabledSubscriptionIds.add(id);
-    }
-
-    const hasApiKey =
-      track === "subscription" ? !isDisabledSub : Boolean(raw.hasApiKey);
+    const hasApiKey = Boolean(raw.hasApiKey);
 
     const isPreset =
       typeof raw.isPreset === "boolean"
@@ -1964,7 +1812,6 @@ export class OpsDaemonClient {
       name: localizedName,
       track,
       provider: raw.provider || fallbackPreset?.provider || "custom",
-      harness,
       protocol,
       baseUrl: raw.baseUrl ?? fallbackPreset?.baseUrl ?? "",
       model,
@@ -2291,6 +2138,8 @@ export class OpsDaemonClient {
   }
 
   private loadLocalStore(): void {
+    this.localProfiles.clear();
+    this.localUsage.clear();
     for (const preset of getDefaultModelProfiles()) {
       this.localProfiles.set(preset.id, { profile: preset });
     }
@@ -2302,41 +2151,84 @@ export class OpsDaemonClient {
       const parsed = JSON.parse(
         fs.readFileSync(this.storePath, "utf8"),
       ) as Partial<FallbackStoreData>;
-      if (Array.isArray(parsed.disabledSubscriptionIds)) {
-        for (const subId of parsed.disabledSubscriptionIds) {
-          if (typeof subId === "string" && subId.length > 0) {
-            this.disabledSubscriptionIds.add(subId);
-          }
-        }
-      }
       for (const rec of parsed.profiles ?? []) {
-        if (rec?.profile?.id) {
-          const profile = { ...rec.profile };
-          // Migrate legacy untouched ollama-local preset from `hasApiKey: true` to `false`
-          if (
-            profile.id === "ollama-local" &&
-            profile.isPreset &&
-            !rec.encryptedApiKey
-          ) {
-            profile.hasApiKey = false;
-          }
-          if (
-            profile.track === "subscription" &&
-            this.disabledSubscriptionIds.has(profile.id)
-          ) {
-            profile.hasApiKey = false;
-          }
-          this.localProfiles.set(profile.id, {
-            profile,
-            encryptedApiKey: rec.encryptedApiKey,
-          });
+        if (!rec?.profile?.id) continue;
+        const rawProfile = rec.profile as unknown as Record<string, unknown>;
+        if (
+          isLegacySubscriptionProfile({
+            id: typeof rawProfile.id === "string" ? rawProfile.id : undefined,
+            track:
+              typeof rawProfile.track === "string"
+                ? rawProfile.track
+                : undefined,
+            protocol:
+              typeof rawProfile.protocol === "string"
+                ? rawProfile.protocol
+                : undefined,
+          })
+        ) {
+          continue;
         }
-      }
-      for (const subId of this.disabledSubscriptionIds) {
-        const rec = this.localProfiles.get(subId);
-        if (rec && rec.profile.track === "subscription") {
-          rec.profile.hasApiKey = false;
+        const track: ModelTrack =
+          rawProfile.track === "external-gateway"
+            ? "external-gateway"
+            : "api-key";
+        const profile: ModelProfile = {
+          id: String(rawProfile.id),
+          name: String(rawProfile.name ?? rawProfile.id),
+          track,
+          provider: String(rawProfile.provider ?? "custom"),
+          protocol: normalizeProtocolToClient(
+            typeof rawProfile.protocol === "string"
+              ? rawProfile.protocol
+              : undefined,
+          ),
+          baseUrl: String(rawProfile.baseUrl ?? ""),
+          model: String(rawProfile.model ?? ""),
+          availableModels: Array.isArray(rawProfile.availableModels)
+            ? rawProfile.availableModels.filter(
+                (v): v is string => typeof v === "string" && v.length > 0,
+              )
+            : [],
+          modelSpecs: Array.isArray(rawProfile.modelSpecs)
+            ? (rawProfile.modelSpecs as ModelCapabilitySpec[])
+            : undefined,
+          region:
+            typeof rawProfile.region === "string"
+              ? rawProfile.region
+              : undefined,
+          syncedAt:
+            typeof rawProfile.syncedAt === "string"
+              ? rawProfile.syncedAt
+              : undefined,
+          authHeader: normalizeAuthHeader(
+            typeof rawProfile.authHeader === "string"
+              ? rawProfile.authHeader
+              : undefined,
+          ),
+          hasApiKey: Boolean(rawProfile.hasApiKey),
+          isPreset: Boolean(rawProfile.isPreset),
+          description:
+            typeof rawProfile.description === "string"
+              ? rawProfile.description
+              : undefined,
+          codingPlanTag:
+            typeof rawProfile.codingPlanTag === "string"
+              ? rawProfile.codingPlanTag
+              : undefined,
+        };
+        // Migrate legacy untouched ollama-local preset from `hasApiKey: true` to `false`
+        if (
+          profile.id === "ollama-local" &&
+          profile.isPreset &&
+          !rec.encryptedApiKey
+        ) {
+          profile.hasApiKey = false;
         }
+        this.localProfiles.set(profile.id, {
+          profile,
+          encryptedApiKey: rec.encryptedApiKey,
+        });
       }
       if (parsed.usage) {
         for (const [k, v] of Object.entries(parsed.usage)) {
@@ -2344,17 +2236,37 @@ export class OpsDaemonClient {
         }
       }
       if (parsed.agentModelConfig) {
+        const sanitizeSelection = (
+          sel?: AgentModelConfig["subagentDefault"],
+        ): AgentModelConfig["subagentDefault"] => {
+          if (
+            !sel ||
+            (sel.profileId && isLegacySubscriptionProfile({ id: sel.profileId }))
+          ) {
+            return { followMain: true };
+          }
+          return {
+            followMain: sel.followMain ?? true,
+            profileId: sel.profileId,
+            modelId: sel.modelId,
+            effort: sel.effort,
+          };
+        };
+        const rawOverrides = parsed.agentModelConfig.roleOverrides ?? {};
+        const roleOverrides: AgentModelConfig["roleOverrides"] = {};
+        for (const role of ["Explore", "Plan", "Review", "General"] as const) {
+          if (rawOverrides[role]) {
+            roleOverrides[role] = sanitizeSelection(rawOverrides[role]);
+          }
+        }
         this.agentModelConfig = {
-          subagentDefault: {
-            followMain: parsed.agentModelConfig.subagentDefault?.followMain ?? true,
-            profileId: parsed.agentModelConfig.subagentDefault?.profileId,
-            modelId: parsed.agentModelConfig.subagentDefault?.modelId,
-            effort: parsed.agentModelConfig.subagentDefault?.effort,
-          },
+          subagentDefault: sanitizeSelection(
+            parsed.agentModelConfig.subagentDefault,
+          ),
           enableRoleOverrides: Boolean(
             parsed.agentModelConfig.enableRoleOverrides,
           ),
-          roleOverrides: { ...(parsed.agentModelConfig.roleOverrides ?? {}) },
+          roleOverrides,
         };
       }
     } catch {
@@ -2368,7 +2280,6 @@ export class OpsDaemonClient {
       const data: FallbackStoreData = {
         profiles: Array.from(this.localProfiles.values()),
         usage: Object.fromEntries(this.localUsage.entries()),
-        disabledSubscriptionIds: Array.from(this.disabledSubscriptionIds),
         agentModelConfig: this.agentModelConfig,
       };
       fs.writeFileSync(this.storePath, JSON.stringify(data, null, 2), "utf8");

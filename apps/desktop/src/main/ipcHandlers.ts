@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +8,7 @@ import {
   AnswerDialogRequestSchema,
   ApprovalDecideRequestSchema,
   AppSettingsPatchSchema,
+  CompactSessionRequestSchema,
   CreateScheduleRequestSchema,
   CreateSessionRequestSchema,
   DeleteModelProfileRequestSchema,
@@ -116,7 +116,6 @@ import {
   ToggleScheduleRequestSchema,
   ToggleSkillRequestSchema,
   TranscriptSearchRequestSchema,
-  TriggerOfficialLoginRequestSchema,
   UpdateFolderMountModeRequestSchema,
   UploadFilesRequestSchema,
   VmConfigureRequestSchema,
@@ -130,7 +129,6 @@ import {
   ipcMain,
   shell,
 } from "electron";
-import { detectCliAuthStatus } from "./authEnvBuilder.js";
 import type { CoworkManager } from "./coworkManager.js";
 import type { DesktopIntegrationManager } from "./desktopIntegration.js";
 import type { K8sBridge } from "./k8sBridge.js";
@@ -400,6 +398,11 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     return cowork.searchTranscripts(req);
   });
 
+  registerHandler(EIPC_CHANNELS.cowork.compactSession, (_evt, raw) => {
+    const req = CompactSessionRequestSchema.parse(raw);
+    return cowork.compactSession(req.sessionId);
+  });
+
   /* ------------------------------------------------------------------------ */
   /*  navis.approval                                                          */
   /* ------------------------------------------------------------------------ */
@@ -443,11 +446,7 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
 
   registerHandler(EIPC_CHANNELS.models.fetchModels, (_evt, raw) => {
     const req = FetchProfileModelsRequestSchema.parse(raw);
-    const settings = settingsStore.get();
-    return opsDaemon.fetchProfileModels(req, {
-      claudeBinPath: settings.claudeBinPath || undefined,
-      codexBinPath: settings.codexBinPath || undefined,
-    });
+    return opsDaemon.fetchProfileModels(req);
   });
 
   registerHandler(EIPC_CHANNELS.models.getAgentConfig, () =>
@@ -456,61 +455,14 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
 
   registerHandler(EIPC_CHANNELS.models.saveAgentConfig, (_evt, raw) => {
     const cfg = AgentModelConfigSchema.parse(raw);
-    return opsDaemon.saveAgentModelConfig(cfg);
+    const saved = opsDaemon.saveAgentModelConfig(cfg);
+    cowork.syncAgentModelConfig(saved);
+    return saved;
   });
 
-  registerHandler(EIPC_CHANNELS.models.getAuthStatus, () => {
-    const settings = settingsStore.get();
-    return detectCliAuthStatus({
-      opsDaemonConnected: opsDaemon.isConnected,
-      opsDaemonAddr: opsDaemon.daemonAddr,
-      claudeBinPath: settings.claudeBinPath || undefined,
-      codexBinPath: settings.codexBinPath || undefined,
-    });
-  });
-
-  registerHandler(EIPC_CHANNELS.models.triggerOfficialLogin, (_evt, raw) => {
-    const req = TriggerOfficialLoginRequestSchema.parse(raw);
-    const command = req.provider === "claude" ? "claude" : "codex login";
-
-    // Launch user's own terminal cleanly so official CLI handles OAuth natively
-    // without Navis ever seeing or scraping OAuth tokens.
-    let started = false;
-    try {
-      if (process.platform === "win32") {
-        const psCmd =
-          req.provider === "claude"
-            ? "Write-Host '请在 Claude Code 中输入 /login 完成官方订阅登录：'; claude"
-            : "codex login";
-        const child = spawn(
-          "cmd.exe",
-          ["/c", "start", "powershell.exe", "-NoExit", "-Command", psCmd],
-          { detached: true, stdio: "ignore" },
-        );
-        child.unref();
-        started = true;
-      } else if (process.platform === "darwin") {
-        const script = `tell application "Terminal" to do script "${command}"`;
-        const child = spawn("osascript", ["-e", script], {
-          detached: true,
-          stdio: "ignore",
-        });
-        child.unref();
-        started = true;
-      }
-    } catch {
-      started = false;
-    }
-
-    return {
-      started,
-      command: req.provider === "claude" ? "claude /login" : "codex login",
-      instructions:
-        req.provider === "claude"
-          ? "请在弹出的官方 Claude Code 终端中输入 /login 完成登录，随后回到 Navis 点击「刷新状态」。"
-          : "请在弹出的官方 Codex CLI 终端中完成 ChatGPT OAuth 登录，随后回到 Navis 点击「刷新状态」。",
-    };
-  });
+  registerHandler(EIPC_CHANNELS.models.getGatewayStatus, () =>
+    opsDaemon.getGatewayStatus(),
+  );
 
   registerHandler(EIPC_CHANNELS.models.getUsageSummary, () =>
     opsDaemon.getUsageSummary(),
@@ -622,6 +574,9 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
       idleTimeoutSec: updated.vmIdleTimeoutSec,
       hideGlobs: updated.hideGlobs,
     });
+    if (patch.hideGlobs !== undefined) {
+      cowork.syncHideGlobs(updated.hideGlobs);
+    }
     if (
       patch.vmMemoryMb !== undefined ||
       patch.vmCpuCount !== undefined ||

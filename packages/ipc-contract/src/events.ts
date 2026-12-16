@@ -1,7 +1,6 @@
 import { z } from "zod";
 import {
   FolderMountSchema,
-  HarnessKindSchema,
   McpToolInfoSchema,
   OutputArtifactSchema,
   PendingApprovalSchema,
@@ -16,9 +15,9 @@ const BaseEventFields = {
 export const SessionInitEventSchema = z.object({
   ...BaseEventFields,
   type: z.literal("session.init"),
-  harness: HarnessKindSchema,
+  engine: z.string().default("ai-sdk"),
+  provider: z.string().optional(),
   model: z.string(),
-  cliSessionId: z.string().optional(),
   mcpStatus: z.string(),
 });
 

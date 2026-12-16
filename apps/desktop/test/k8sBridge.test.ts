@@ -15,7 +15,6 @@ function makeSession(id: string, title: string): CoworkSession {
   return {
     id,
     title,
-    harness: "claude",
     profileId: "deepseek",
     model: "deepseek-chat",
     permissionMode: "auto",

@@ -7,7 +7,8 @@ import type {
   ApprovalDecideRequest,
   AppSettings,
   AppSettingsPatch,
-  AuthStatus,
+  CompactSessionRequest,
+  CompactSessionResult,
   CoworkSession,
   CoworkSessionSummary,
   CreateScheduleRequest,
@@ -19,6 +20,7 @@ import type {
   FetchProfileModelsRequest,
   FetchProfileModelsResult,
   FolderMount,
+  GatewayStatus,
   K8sActionRequest,
   K8sActionResult,
   K8sActiveContext,
@@ -189,8 +191,6 @@ import type {
   ToggleSkillRequest,
   TranscriptSearchHit,
   TranscriptSearchRequest,
-  TriggerOfficialLoginRequest,
-  TriggerOfficialLoginResult,
   UpdateFolderMountModeRequest,
   UploadedFile,
   UploadFilesRequest,
@@ -241,6 +241,7 @@ export interface NavisPreloadApi {
     searchTranscripts(
       req: TranscriptSearchRequest,
     ): Promise<TranscriptSearchHit[]>;
+    compactSession(req: CompactSessionRequest): Promise<CompactSessionResult>;
     onEvent(listener: (event: CoworkEvent) => void): () => void;
   };
   approval: {
@@ -256,10 +257,7 @@ export interface NavisPreloadApi {
     fetchModels(req: FetchProfileModelsRequest): Promise<FetchProfileModelsResult>;
     getAgentConfig(): Promise<AgentModelConfig>;
     saveAgentConfig(config: AgentModelConfig): Promise<AgentModelConfig>;
-    getAuthStatus(): Promise<AuthStatus>;
-    triggerOfficialLogin(
-      req: TriggerOfficialLoginRequest,
-    ): Promise<TriggerOfficialLoginResult>;
+    getGatewayStatus(): Promise<GatewayStatus>;
     getUsageSummary(): Promise<UsageSummary>;
   };
   vm: {

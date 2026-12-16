@@ -101,6 +101,7 @@ const EFFORT_OPTIONS: PowerEffortOption[] = [
 ];
 
 const SLASH_COMMANDS = [
+  { id: "compact", cmd: "/compact", desc: "压缩当前会话上下文，释放 Token 窗口" },
   { id: "models", cmd: "/models", desc: "打开模型与推理强度统一面板" },
   { id: "settings", cmd: "/settings", desc: "打开 Navis 设置（模型 / 外观 / 沙箱）" },
   { id: "clear", cmd: "/clear", desc: "清空当前输入框草稿" },
@@ -127,13 +128,13 @@ export function ComposerCard({
 }: ComposerCardProps) {
   const activeSession = useAppStore((s) => s.activeSession);
   const profiles = useAppStore((s) => s.profiles);
-  const authStatus = useAppStore((s) => s.authStatus);
   const skills = useAppStore((s) => s.skills);
   const defaultPermissionMode = useAppStore((s) => s.defaultPermissionMode);
   const thinkingEnabled = useAppStore((s) => s.thinkingEnabled);
   const thinkingEffort = useAppStore((s) => s.thinkingEffort);
 
   const interruptActiveSession = useAppStore((s) => s.interruptActiveSession);
+  const compactSession = useAppStore((s) => s.compactSession);
   const setSessionModel = useAppStore((s) => s.setSessionModel);
   const setSessionPermissionMode = useAppStore(
     (s) => s.setSessionPermissionMode,
@@ -173,8 +174,8 @@ export function ComposerCard({
   );
 
   const configuredProfiles = useMemo(
-    () => getConfiguredProfiles(profiles, authStatus),
-    [profiles, authStatus],
+    () => getConfiguredProfiles(profiles),
+    [profiles],
   );
 
   const activeMounts = useMemo(
@@ -213,7 +214,17 @@ export function ComposerCard({
   );
   const activeEffortMeta = EFFORT_OPTIONS[effortIdx] ?? EFFORT_OPTIONS[3];
 
-  const showSlashMenu = draft === "/";
+  const slashQuery =
+    draft.startsWith("/") && !/\s/.test(draft) ? draft.toLowerCase() : null;
+  const visibleSlashCommands = useMemo(() => {
+    if (slashQuery === null) return [];
+    return SLASH_COMMANDS.filter((item) => item.cmd.startsWith(slashQuery));
+  }, [slashQuery]);
+  const showSlashMenu = visibleSlashCommands.length > 0;
+  const activeSlashIndex =
+    visibleSlashCommands.length > 0
+      ? slashIndex % visibleSlashCommands.length
+      : 0;
 
   // Close popovers on outside click (including clicking elsewhere in composer) or Escape
   useEffect(() => {
@@ -335,11 +346,23 @@ export function ComposerCard({
 
   const applySlashCommand = (cmdId: (typeof SLASH_COMMANDS)[number]["id"]) => {
     onDraftChange("");
-    if (cmdId === "settings") {
+    if (cmdId === "compact") {
+      void compactSession();
+    } else if (cmdId === "settings") {
       openSettings("models");
     } else if (cmdId === "models") {
       setOpenMenu({ kind: "model" });
     }
+  };
+
+  const handleSubmit = () => {
+    const trimmed = draft.trim().toLowerCase();
+    const exactCmd = SLASH_COMMANDS.find((item) => item.cmd === trimmed);
+    if (exactCmd) {
+      applySlashCommand(exactCmd.id);
+      return;
+    }
+    onSend();
   };
 
   const leftPopoverPos = centered
@@ -539,7 +562,7 @@ export function ComposerCard({
           value={draft}
           onChange={(e) => {
             onDraftChange(e.target.value);
-            if (e.target.value === "/") {
+            if (e.target.value.startsWith("/")) {
               setSlashIndex(0);
             }
           }}
@@ -547,19 +570,24 @@ export function ComposerCard({
             if (showSlashMenu) {
               if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setSlashIndex((i) => (i + 1) % SLASH_COMMANDS.length);
+                setSlashIndex((i) => (i + 1) % visibleSlashCommands.length);
                 return;
               }
               if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setSlashIndex(
-                  (i) => (i - 1 + SLASH_COMMANDS.length) % SLASH_COMMANDS.length,
+                  (i) =>
+                    (i - 1 + visibleSlashCommands.length) %
+                    visibleSlashCommands.length,
                 );
                 return;
               }
               if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                applySlashCommand(SLASH_COMMANDS[slashIndex].id);
+                const picked = visibleSlashCommands[activeSlashIndex];
+                if (picked) {
+                  applySlashCommand(picked.id);
+                }
                 return;
               }
               if (e.key === "Escape") {
@@ -579,7 +607,7 @@ export function ComposerCard({
                   !e.nativeEvent.isComposing;
             if (shouldSend) {
               e.preventDefault();
-              onSend();
+              handleSubmit();
             }
           }}
           rows={centered ? 2 : 1}
@@ -599,14 +627,15 @@ export function ComposerCard({
               leftPopoverPos,
             )}
           >
-            {SLASH_COMMANDS.map((item, idx) => (
+            {visibleSlashCommands.map((item, idx) => (
               <button
                 key={item.id}
                 type="button"
+                data-testid={`slash-cmd-${item.id}`}
                 onClick={() => applySlashCommand(item.id)}
                 className="navis-row-hover flex w-full flex-col rounded-xl px-2.5 py-1.5 text-left"
                 style={
-                  idx === slashIndex
+                  idx === activeSlashIndex
                     ? { backgroundColor: "var(--bg-active)" }
                     : undefined
                 }
@@ -969,8 +998,8 @@ export function ComposerCard({
                             <button
                               type="button"
                               data-slot="right"
-                              aria-label="管理模型与订阅"
-                              title="管理模型与订阅"
+                              aria-label="管理模型供应商"
+                              title="管理模型供应商"
                               onClick={() => {
                                 setOpenMenu(null);
                                 openSettings("models");
@@ -1059,14 +1088,8 @@ export function ComposerCard({
                                     <span
                                       className="rounded px-1.5 py-0.5 text-[10px]"
                                       style={{
-                                        backgroundColor:
-                                          p.track === "subscription"
-                                            ? "var(--accent-soft)"
-                                            : "var(--bg-hover)",
-                                        color:
-                                          p.track === "subscription"
-                                            ? "var(--accent)"
-                                            : "var(--text-muted)",
+                                        backgroundColor: "var(--bg-hover)",
+                                        color: "var(--text-muted)",
                                       }}
                                     >
                                       {getTrackLabel(p.track)}
@@ -1160,7 +1183,7 @@ export function ComposerCard({
                             >
                               <span className="flex items-center gap-1.5">
                                 <SlidersHorizontal className="size-3.5" />
-                                <span>管理模型与订阅</span>
+                                <span>管理模型供应商</span>
                               </span>
                               <ArrowRight className="size-3.5" />
                             </button>
@@ -1301,7 +1324,7 @@ export function ComposerCard({
           ) : (
             <button
               type="button"
-              onClick={onSend}
+              onClick={handleSubmit}
               disabled={!draft.trim()}
               data-testid="cowork-send-btn"
               className="navis-accent-btn ml-0.5 flex size-7 items-center justify-center rounded-xl"

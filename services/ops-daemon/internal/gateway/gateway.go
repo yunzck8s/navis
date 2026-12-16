@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -57,8 +56,9 @@ type TestResult struct {
 	Message   string `json:"message"`
 }
 
-// Gateway routes /proxy/<profileID>/... requests with ephemeral Lease Tokens,
-// multi-protocol translation, fallback chains, and SQLite usage accounting.
+// Gateway routes /proxy/<profileID>/... requests with ephemeral 256-bit Lease
+// Tokens, four-protocol native passthrough, same-protocol fallback chains, and
+// SQLite usage accounting.
 type Gateway struct {
 	store  *store.Store
 	bus    *eventbus.Bus
@@ -68,17 +68,31 @@ type Gateway struct {
 	leases map[string]leaseEntry
 }
 
-// New initializes the Gateway and seeds built-in Three-Track presets into st.
+// New initializes the Gateway and seeds built-in presets into st.
 func New(ctx context.Context, st *store.Store, bus *eventbus.Bus) (*Gateway, error) {
 	for _, p := range DefaultProfiles() {
 		if err := st.SeedProfile(ctx, p); err != nil {
 			return nil, fmt.Errorf("gateway: seed preset %s: %w", p.ID, err)
 		}
 	}
+	var transport http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		cloned := dt.Clone()
+		cloned.ResponseHeaderTimeout = 2 * time.Minute
+		transport = cloned
+	} else {
+		transport = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ResponseHeaderTimeout: 2 * time.Minute,
+		}
+	}
 	return &Gateway{
-		store:  st,
-		bus:    bus,
-		client: &http.Client{Timeout: 5 * time.Minute},
+		store: st,
+		bus:   bus,
+		client: &http.Client{
+			Timeout:   0, // No whole-body cap so long reasoning/tool SSE streams are never truncated; governed by r.Context().
+			Transport: transport,
+		},
 		leases: make(map[string]leaseEntry),
 	}, nil
 }
@@ -159,11 +173,11 @@ func (g *Gateway) TestProfile(ctx context.Context, profileID string) (TestResult
 	}
 	if p.Track == store.TrackSubscription || p.Protocol == store.ProtocolNativeCLI {
 		return TestResult{
-			OK:        true,
+			OK:        false,
 			Track:     p.Track,
 			Protocol:  p.Protocol,
 			LatencyMs: time.Since(start).Milliseconds(),
-			Message:   "Native CLI subscription profile (handled directly by official CLI; no API key required)",
+			Message:   "Legacy CLI subscription profile is deprecated; configure an API key or external gateway profile",
 		}, nil
 	}
 	if p.AuthHeader != store.AuthNone && p.APIKey == "" {
@@ -186,16 +200,23 @@ func (g *Gateway) TestProfile(ctx context.Context, profileID string) (TestResult
 		}, nil
 	}
 
-	probeURL := strings.TrimRight(u.String(), "/") + "/models"
-	if p.Protocol == store.ProtocolAnthropic && !strings.HasSuffix(u.Path, "/v1") {
-		probeURL = strings.TrimRight(u.String(), "/") + "/v1/models"
+	trimmedPath := strings.TrimRight(u.Path, "/")
+	probeURL := strings.TrimRight(u.String(), "/")
+	if !strings.HasSuffix(trimmedPath, "/models") {
+		if isVersionSegment(lastPathSegment(trimmedPath)) {
+			probeURL += "/models"
+		} else if p.Protocol == store.ProtocolGoogle {
+			probeURL += "/v1beta/models"
+		} else {
+			probeURL += "/v1/models"
+		}
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
 	if err != nil {
-		return TestResult{OK: false, Track: p.Track, Protocol: p.Protocol, Message: err.Error()}, nil
+		return TestResult{OK: false, Track: p.Track, Protocol: p.Protocol, Message: RedactSecretFromMessage(err.Error(), p.APIKey)}, nil
 	}
 	applyUpstreamAuth(req, p)
 	if p.Protocol == store.ProtocolAnthropic {
@@ -205,7 +226,7 @@ func (g *Gateway) TestProfile(ctx context.Context, profileID string) (TestResult
 	resp, err := g.client.Do(req)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
-		return TestResult{OK: false, Track: p.Track, Protocol: p.Protocol, LatencyMs: lat, Message: err.Error()}, nil
+		return TestResult{OK: false, Track: p.Track, Protocol: p.Protocol, LatencyMs: lat, Message: RedactSecretFromMessage(err.Error(), p.APIKey)}, nil
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -305,6 +326,11 @@ func (g *Gateway) resolveCandidates(ctx context.Context, primary store.ModelProf
 		if fb.Track == store.TrackSubscription || fb.Protocol == store.ProtocolNativeCLI {
 			continue
 		}
+		// Only fall back across profiles speaking the exact same wire protocol;
+		// cross-protocol fallback is orchestrated by the Vercel AI SDK v6 layer.
+		if fb.Protocol != primary.Protocol {
+			continue
+		}
 		if fb.AuthHeader != store.AuthNone && fb.APIKey == "" {
 			continue
 		}
@@ -314,8 +340,8 @@ func (g *Gateway) resolveCandidates(ctx context.Context, primary store.ModelProf
 	return out
 }
 
-// dispatchOnce executes a single upstream attempt, performing bidirectional
-// protocol translation when the client endpoint differs from the profile protocol.
+// dispatchOnce executes a single native-passthrough upstream attempt across
+// Anthropic, OpenAI Responses, OpenAI Chat Completions, and Google Gemini.
 func (g *Gateway) dispatchOnce(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -330,24 +356,14 @@ func (g *Gateway) dispatchOnce(
 		return http.StatusBadGateway, usageMetrics{}, canFallback, nil, err
 	}
 
-	isAnthropicClient := strings.HasSuffix(restPath, "/v1/messages") || restPath == "/messages"
-	isOpenAIChatClient := strings.HasSuffix(restPath, "/chat/completions")
-
-	// Mode 1: Anthropic client -> OpenAI Chat Completions upstream (bidirectional shim)
-	if origReq.Method == http.MethodPost && isAnthropicClient && prof.Protocol == store.ProtocolOpenAIChat {
-		return g.dispatchAnthropicToOpenAIChat(ctx, w, baseURL, prof, bodyBytes, canFallback)
-	}
-
-	// Mode 2: OpenAI Chat Completions client -> Anthropic upstream (reverse shim)
-	if origReq.Method == http.MethodPost && isOpenAIChatClient && prof.Protocol == store.ProtocolAnthropic {
-		return g.dispatchOpenAIChatToAnthropic(ctx, w, baseURL, prof, bodyBytes, canFallback)
-	}
-
-	// Mode 3: Native passthrough (Anthropic -> Anthropic, OpenAI Responses -> Responses, OpenAI Chat -> Chat)
-	if origReq.Method == http.MethodPost && isAnthropicClient && prof.Protocol == store.ProtocolAnthropic && strings.ToLower(prof.Provider) != "anthropic" {
+	// Minimal defensive schema normalization for third-party Anthropic-compatible
+	// upstreams (DeepSeek, Kimi, Zhipu GLM, Qwen, MiniMax).
+	isAnthropicMessages := strings.HasSuffix(restPath, "/messages")
+	if origReq.Method == http.MethodPost && isAnthropicMessages && prof.Protocol == store.ProtocolAnthropic && strings.ToLower(prof.Provider) != "anthropic" {
 		bodyBytes = sanitizeAnthropicRequestForCompatibleUpstream(bodyBytes)
 	}
-	targetURL := joinUpstreamPath(baseURL, restPath, origReq.URL.RawQuery)
+
+	targetURL := joinUpstreamPath(baseURL, restPath, origReq.URL.RawQuery, prof.Protocol)
 	outReq, err := http.NewRequestWithContext(ctx, origReq.Method, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return http.StatusInternalServerError, usageMetrics{}, false, nil, err
@@ -383,9 +399,16 @@ func (g *Gateway) dispatchOnce(
 		}
 	}
 
+	fallbackModel := prof.Model
+	if prof.Protocol == store.ProtocolGoogle {
+		if urlModel := extractGoogleModelFromPath(restPath); urlModel != "" {
+			fallbackModel = urlModel
+		}
+	}
+
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		w.WriteHeader(resp.StatusCode)
-		u := streamPassthroughSSE(w, resp.Body, prof.Model)
+		u := streamPassthroughSSE(w, resp.Body, fallbackModel)
 		return resp.StatusCode, u, false, nil, nil
 	}
 
@@ -393,135 +416,10 @@ func (g *Gateway) dispatchOnce(
 	if err != nil {
 		return http.StatusBadGateway, usageMetrics{}, false, nil, err
 	}
-	u := extractUsageFromJSON(respBytes, prof.Model)
+	u := extractUsageFromJSON(respBytes, fallbackModel)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBytes)
 	return resp.StatusCode, u, false, nil, nil
-}
-
-func (g *Gateway) dispatchAnthropicToOpenAIChat(
-	ctx context.Context,
-	w http.ResponseWriter,
-	baseURL *url.URL,
-	prof store.ModelProfile,
-	bodyBytes []byte,
-	canFallback bool,
-) (int, usageMetrics, bool, []byte, error) {
-	oaiReqBytes, isStream, model, err := translateAnthropicToOpenAIChatReq(bodyBytes, prof.Model, prof.Provider)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return http.StatusBadRequest, usageMetrics{}, false, nil, err
-	}
-
-	targetURL := joinUpstreamPath(baseURL, "/chat/completions", "")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(oaiReqBytes))
-	if err != nil {
-		return http.StatusInternalServerError, usageMetrics{}, false, nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	applyUpstreamAuth(req, prof)
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return http.StatusBadGateway, usageMetrics{}, canFallback, nil, err
-	}
-	defer resp.Body.Close()
-
-	if shouldFallbackStatus(resp.StatusCode) && canFallback {
-		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		log.Printf("[gateway] upstream fallback: profile=%s protocol=%s %s %s -> %d", prof.ID, prof.Protocol, http.MethodPost, redactURLForLog(targetURL), resp.StatusCode)
-		return resp.StatusCode, usageMetrics{}, true, errBytes, fmt.Errorf("upstream status %d", resp.StatusCode)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		log.Printf("[gateway] upstream error: profile=%s protocol=%s %s %s -> %d", prof.ID, prof.Protocol, http.MethodPost, redactURLForLog(targetURL), resp.StatusCode)
-		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(errBytes)
-		return resp.StatusCode, usageMetrics{Model: model}, false, nil, nil
-	}
-
-	if isStream && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		u := streamOpenAIChatAsAnthropicSSE(w, resp.Body, model)
-		return http.StatusOK, u, false, nil, nil
-	}
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return http.StatusBadGateway, usageMetrics{}, false, nil, err
-	}
-	anthBytes, u, err := translateOpenAIChatToAnthropicResp(respBytes, model)
-	if err != nil {
-		http.Error(w, "failed to translate upstream response", http.StatusBadGateway)
-		return http.StatusBadGateway, usageMetrics{}, false, nil, err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(anthBytes)
-	return http.StatusOK, u, false, nil, nil
-}
-
-func (g *Gateway) dispatchOpenAIChatToAnthropic(
-	ctx context.Context,
-	w http.ResponseWriter,
-	baseURL *url.URL,
-	prof store.ModelProfile,
-	bodyBytes []byte,
-	canFallback bool,
-) (int, usageMetrics, bool, []byte, error) {
-	anthReqBytes, _, model, err := translateOpenAIChatToAnthropicReq(bodyBytes, prof.Model, prof.Provider)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return http.StatusBadRequest, usageMetrics{}, false, nil, err
-	}
-	// Force non-stream translation for OpenAI-client -> Anthropic path when needed,
-	// or translate standard JSON response cleanly.
-	var reqMap map[string]any
-	if json.Unmarshal(anthReqBytes, &reqMap) == nil {
-		reqMap["stream"] = false
-		anthReqBytes, _ = json.Marshal(reqMap)
-	}
-
-	targetURL := joinUpstreamPath(baseURL, "/v1/messages", "")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(anthReqBytes))
-	if err != nil {
-		return http.StatusInternalServerError, usageMetrics{}, false, nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
-	applyUpstreamAuth(req, prof)
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return http.StatusBadGateway, usageMetrics{}, canFallback, nil, err
-	}
-	defer resp.Body.Close()
-
-	if shouldFallbackStatus(resp.StatusCode) && canFallback {
-		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		log.Printf("[gateway] upstream fallback: profile=%s protocol=%s %s %s -> %d", prof.ID, prof.Protocol, http.MethodPost, redactURLForLog(targetURL), resp.StatusCode)
-		return resp.StatusCode, usageMetrics{}, true, errBytes, fmt.Errorf("upstream status %d", resp.StatusCode)
-	}
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return http.StatusBadGateway, usageMetrics{}, false, nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		log.Printf("[gateway] upstream error: profile=%s protocol=%s %s %s -> %d", prof.ID, prof.Protocol, http.MethodPost, redactURLForLog(targetURL), resp.StatusCode)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(respBytes)
-		return resp.StatusCode, usageMetrics{Model: model}, false, nil, nil
-	}
-	oaiBytes, u, err := translateAnthropicToOpenAIChatResp(respBytes, model)
-	if err != nil {
-		http.Error(w, "failed to translate anthropic response", http.StatusBadGateway)
-		return http.StatusBadGateway, usageMetrics{}, false, nil, err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(oaiBytes)
-	return http.StatusOK, u, false, nil, nil
 }
 
 func streamPassthroughSSE(w http.ResponseWriter, body io.Reader, fallbackModel string) usageMetrics {
@@ -555,13 +453,14 @@ func (g *Gateway) recordUsage(sessionID string, prof store.ModelProfile, u usage
 	if model == "" {
 		model = prof.Model
 	}
-	cost := EstimateCostUSD(prof.Provider, model, u.InputTokens, u.OutputTokens, u.CacheReadTokens)
+	inputTokens := u.TotalInputTokens()
+	cost := EstimateCostUSD(prof.Provider, model, inputTokens, u.OutputTokens, u.CacheReadTokens)
 	rec := store.TokenUsage{
 		SessionID:        sessionID,
 		ProfileID:        prof.ID,
 		Provider:         prof.Provider,
 		Model:            model,
-		InputTokens:      u.InputTokens,
+		InputTokens:      inputTokens,
 		OutputTokens:     u.OutputTokens,
 		CacheReadTokens:  u.CacheReadTokens,
 		EstimatedCostUSD: cost,
@@ -618,18 +517,27 @@ func extractLeaseToken(r *http.Request) string {
 	if tok := r.Header.Get("x-api-key"); tok != "" {
 		return tok
 	}
-	return r.Header.Get("api-key")
+	if tok := r.Header.Get("x-goog-api-key"); tok != "" {
+		return tok
+	}
+	if tok := r.Header.Get("api-key"); tok != "" {
+		return tok
+	}
+	return r.URL.Query().Get("key")
 }
 
 func applyUpstreamAuth(req *http.Request, prof store.ModelProfile) {
 	req.Header.Del("Authorization")
 	req.Header.Del("X-Api-Key")
+	req.Header.Del("X-Goog-Api-Key")
 	req.Header.Del("api-key")
 	switch prof.AuthHeader {
 	case store.AuthNone:
 		return
 	case store.AuthXAPIKey:
 		req.Header.Set("x-api-key", prof.APIKey)
+	case store.AuthXGoogAPIKey:
+		req.Header.Set("x-goog-api-key", prof.APIKey)
 	default:
 		req.Header.Set("Authorization", "Bearer "+prof.APIKey)
 	}
@@ -639,7 +547,7 @@ func copySafeHeaders(dst, src http.Header) {
 	for k, vals := range src {
 		lk := strings.ToLower(k)
 		switch lk {
-		case "authorization", "x-api-key", "api-key", "host", "content-length", "connection":
+		case "authorization", "x-api-key", "x-goog-api-key", "api-key", "host", "content-length", "connection":
 			continue
 		}
 		for _, v := range vals {
@@ -648,16 +556,121 @@ func copySafeHeaders(dst, src http.Header) {
 	}
 }
 
-func joinUpstreamPath(base *url.URL, restPath, rawQuery string) string {
+func joinUpstreamPath(base *url.URL, restPath, rawQuery, protocol string) string {
 	u := *base
 	basePath := strings.TrimRight(base.Path, "/")
-	// Avoid duplicating /v1 when baseURL already ends with /v1 and restPath starts with /v1/.
-	if strings.HasSuffix(basePath, "/v1") && strings.HasPrefix(restPath, "/v1/") {
-		restPath = strings.TrimPrefix(restPath, "/v1")
+	if restPath == "" {
+		restPath = "/"
+	} else if !strings.HasPrefix(restPath, "/") {
+		restPath = "/" + restPath
 	}
+
+	baseVer := lastPathSegment(basePath)
+	restFirst := firstPathSegment(restPath)
+	baseHasVer := isVersionSegment(baseVer)
+	restHasVer := isVersionSegment(restFirst)
+
+	if baseHasVer && restHasVer {
+		// Deduplicate overlapping version prefixes (/v1, /v1beta, /v1alpha, /vN)
+		// and never append /v1 onto a versioned upstream base like Zhipu /v4.
+		trimmed := strings.TrimPrefix(restPath, "/"+restFirst)
+		restPath = trimmed
+	} else if !baseHasVer && !restHasVer && restPath != "/" {
+		// Auto-prepend the protocol's canonical version prefix only when neither
+		// the upstream base URL nor restPath specifies a version segment.
+		switch protocol {
+		case store.ProtocolGoogle:
+			restPath = "/v1beta" + restPath
+		case store.ProtocolAnthropic, store.ProtocolOpenAIResponses, store.ProtocolOpenAIChat:
+			restPath = "/v1" + restPath
+		}
+	}
+
 	u.Path = basePath + restPath
-	u.RawQuery = rawQuery
+	cleanQuery := stripSensitiveQueryParams(rawQuery)
+	switch {
+	case base.RawQuery != "" && cleanQuery != "":
+		u.RawQuery = base.RawQuery + "&" + cleanQuery
+	case cleanQuery != "":
+		u.RawQuery = cleanQuery
+	default:
+		u.RawQuery = base.RawQuery
+	}
 	return u.String()
+}
+
+// isVersionSegment reports whether seg is an API version segment such as
+// v1, v2, v4, v1beta, v1alpha, or v1beta1.
+func isVersionSegment(seg string) bool {
+	s := strings.ToLower(seg)
+	if len(s) < 2 || s[0] != 'v' {
+		return false
+	}
+	i := 1
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 1 {
+		return false
+	}
+	rem := s[i:]
+	if rem == "" {
+		return true
+	}
+	for _, tag := range []string{"alpha", "beta"} {
+		if tail, ok := strings.CutPrefix(rem, tag); ok {
+			for j := 0; j < len(tail); j++ {
+				if tail[j] < '0' || tail[j] > '9' {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func lastPathSegment(p string) string {
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+		return p[idx+1:]
+	}
+	return p
+}
+
+func firstPathSegment(p string) string {
+	p = strings.TrimLeft(p, "/")
+	if p == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(p, '/'); idx >= 0 {
+		return p[:idx]
+	}
+	return p
+}
+
+// stripSensitiveQueryParams removes any ?key=... parameter so lease tokens
+// supplied via query string can never leak to upstream providers.
+func stripSensitiveQueryParams(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	if !strings.Contains(strings.ToLower(rawQuery), "key=") {
+		return rawQuery
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return ""
+	}
+	for k := range q {
+		if strings.EqualFold(k, "key") {
+			q.Del(k)
+		}
+	}
+	return q.Encode()
 }
 
 func parseUpstreamURL(raw string) (*url.URL, error) {

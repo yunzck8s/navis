@@ -14,7 +14,10 @@ import (
 	"github.com/yunzck8s/navis/services/pkg/vmproto"
 )
 
-const defaultPlan9BaseDir = "/run/navis/9p"
+const (
+	defaultPlan9BaseDir    = "/run/navis/9p"
+	defaultVirtioFSBaseDir = "/mnt/host"
+)
 
 type linuxMountState struct {
 	backingDir string
@@ -24,15 +27,17 @@ type linuxMountState struct {
 }
 
 type linuxMounter struct {
-	mu      sync.Mutex
-	baseDir string
-	mounts  map[string]*linuxMountState
+	mu              sync.Mutex
+	baseDir         string
+	virtioFSBaseDir string
+	mounts          map[string]*linuxMountState
 }
 
 func newDefaultMounter() Mounter {
 	return &linuxMounter{
-		baseDir: defaultPlan9BaseDir,
-		mounts:  make(map[string]*linuxMountState),
+		baseDir:         defaultPlan9BaseDir,
+		virtioFSBaseDir: defaultVirtioFSBaseDir,
+		mounts:          make(map[string]*linuxMountState),
 	}
 }
 
@@ -43,19 +48,41 @@ func (m *linuxMounter) Mount(_ context.Context, req MountRequest) error {
 	backingDir := req.BackingDir
 	mounted9p := false
 	if backingDir == "" {
-		backingDir = filepath.Join(m.baseDir, req.ShareName)
-		if err := os.MkdirAll(backingDir, 0o755); err != nil {
-			return fmt.Errorf("create 9p backing dir %q: %w", backingDir, err)
+		// On macOS Virtualization.framework, navis-init mounts the VirtioFS
+		// VZMultipleDirectoryShare at /mnt/host/<shareName>. Detect and wrap it
+		// directly with fsguard FUSE instead of issuing a Plan9 9p mount.
+		virtioBase := m.virtioFSBaseDir
+		if virtioBase == "" {
+			virtioBase = defaultVirtioFSBaseDir
 		}
+		virtioCandidate := filepath.Join(virtioBase, req.ShareName)
+		if fi, err := os.Stat(virtioCandidate); err == nil && fi.IsDir() {
+			backingDir = virtioCandidate
+		} else {
+			if err := os.MkdirAll(m.baseDir, 0o700); err != nil {
+				return fmt.Errorf("create 9p base dir %q: %w", m.baseDir, err)
+			}
+			if err := os.Chmod(m.baseDir, 0o700); err != nil {
+				return fmt.Errorf("restrict 9p base dir %q permissions: %w", m.baseDir, err)
+			}
 
-		var flags uintptr
-		if req.Mode == vmproto.MountModeRO {
-			flags |= syscall.MS_RDONLY
+			backingDir = filepath.Join(m.baseDir, req.ShareName)
+			if err := os.MkdirAll(backingDir, 0o700); err != nil {
+				return fmt.Errorf("create 9p backing dir %q: %w", backingDir, err)
+			}
+			if err := os.Chmod(backingDir, 0o700); err != nil {
+				return fmt.Errorf("restrict 9p backing dir %q permissions: %w", backingDir, err)
+			}
+
+			var flags uintptr
+			if req.Mode == vmproto.MountModeRO {
+				flags |= syscall.MS_RDONLY
+			}
+			if err := syscall.Mount(req.ShareName, backingDir, "9p", flags, "trans=virtio,version=9p2000.L,cache=none"); err != nil {
+				return fmt.Errorf("mount 9p share %q at %q: %w", req.ShareName, backingDir, err)
+			}
+			mounted9p = true
 		}
-		if err := syscall.Mount(req.ShareName, backingDir, "9p", flags, "trans=virtio,version=9p2000.L,cache=none"); err != nil {
-			return fmt.Errorf("mount 9p share %q at %q: %w", req.ShareName, backingDir, err)
-		}
-		mounted9p = true
 	}
 
 	if err := os.MkdirAll(req.GuestPath, 0o755); err != nil {

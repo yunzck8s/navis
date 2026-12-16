@@ -90,9 +90,53 @@ func callMCPMethod(t *testing.T, mcpURL, token, sessionID, method string, params
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusOK {
+		ct := resp.Header.Get("Content-Type")
+		if !strings.Contains(strings.ToLower(ct), "text/event-stream") {
+			t.Fatalf("MCP POST %s expected text/event-stream, got Content-Type=%q body=%s", method, ct, string(raw))
+		}
+	}
 	var out map[string]any
-	_ = json.Unmarshal(raw, &out)
+	_ = decodeMCPBody(resp.Header.Get("Content-Type"), raw, &out)
 	return resp.StatusCode, out
+}
+
+func decodeMCPBody(contentType string, raw []byte, dst any) error {
+	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		var payloads []string
+		var dataLines []string
+		flush := func() {
+			if len(dataLines) == 0 {
+				return
+			}
+			payloads = append(payloads, strings.Join(dataLines, "\n"))
+			dataLines = nil
+		}
+		for _, rawLine := range strings.Split(string(raw), "\n") {
+			line := strings.TrimRight(rawLine, "\r")
+			if line == "" {
+				flush()
+				continue
+			}
+			if strings.HasPrefix(line, ":") {
+				continue
+			}
+			if v, ok := strings.CutPrefix(line, "data:"); ok {
+				dataLines = append(dataLines, strings.TrimPrefix(v, " "))
+			}
+		}
+		flush()
+		for i := len(payloads) - 1; i >= 0; i-- {
+			p := strings.TrimSpace(payloads[i])
+			if p == "" {
+				continue
+			}
+			if err := json.Unmarshal([]byte(p), dst); err == nil {
+				return nil
+			}
+		}
+	}
+	return json.Unmarshal(raw, dst)
 }
 
 func callMCPTool(t *testing.T, mcpURL, token, sessionID, toolName string, args map[string]any) (int, map[string]any) {

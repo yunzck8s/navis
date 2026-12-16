@@ -25,7 +25,9 @@ Review-stage judgement criteria for `navis`. Mechanical syntax, unused symbols, 
 
 - When adding features to or heavily modifying a file past ~600 lines (e.g., `SettingsModal.tsx`, `coworkManager.ts`, `TurnStatus.tsx`), evaluate extracting a focused module along responsibility boundaries rather than compounding an existing monolith.
 
-## Security & ADR-0001 Boundaries
+## Security, AI SDK v6 & ADR-0001 / ADR-0002 Boundaries
 
-- Never scrape, extract, or proxy third-party OAuth tokens for subscription tracks; use official CLI login status directly.
+- **Zero real credentials in Agent Worker or Micro-VM**: `agentRuntimeWorker` and Linux Micro-VM must only receive 256-bit `ops-daemon` Lease Tokens (or `navis-local-no-key` for keyless local models); real API keys stay exclusively in host `ops-daemon` and OS vaults (DPAPI / Keychain). Never reintroduce external black-box CLI harnesses (`claude`/`codex`) or OAuth token scraping/proxying.
+- **AI SDK v6 lock & renderer boundary**: keep `apps/desktop` pinned to the `ai@^6` (`@ai-sdk/provider@3.x`, `zod@^3.25.76`) line unless approved by a new ADR, and never import `ai` or `@ai-sdk/*` from `apps/desktop/src/renderer/`.
+- **AI SDK v6 worker & HITL invariants**: call `AbortController.abort()` with no argument or `DOMException(..., "AbortError")` (never a raw string), never pass both `apiKey` and `authToken` to `@ai-sdk/anthropic`, set `includeUsage: true` on `@ai-sdk/openai-compatible`, keep `mcp__navis__*` approvals exclusively on Go `ops-daemon` `ApprovalGate` (no duplicate client prompts), and protect `denied` tool timeline entries from being overwritten by error results.
 - Production MCP tools (`services/ops-daemon/internal/mcp/` and `apps/desktop/src/main/internalMcp/`) must operate exclusively on real workspace/session state — zero mock tools or fabricated responses.

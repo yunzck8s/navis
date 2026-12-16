@@ -81,9 +81,10 @@ func Mount(sourceDir, mountPoint string, engine *policy.PolicyEngine, debug bool
 	zeroTimeout := time.Duration(0)
 	opts := &fs.Options{
 		MountOptions: fuse.MountOptions{
-			FsName: "navis-fsguard",
-			Name:   "fsguard",
-			Debug:  debug,
+			AllowOther: true,
+			FsName:     "navis-fsguard",
+			Name:       "fsguard",
+			Debug:      debug,
 		},
 		EntryTimeout:    &zeroTimeout,
 		AttrTimeout:     &zeroTimeout,

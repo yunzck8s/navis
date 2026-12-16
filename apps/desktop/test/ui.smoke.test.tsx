@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
-  type AuthStatus,
   type CoworkEvent,
   type CoworkSession,
   DEFAULT_APP_SETTINGS,
@@ -17,22 +16,137 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { getDefaultModelProfiles } from "../src/main/authEnvBuilder";
 import { App } from "../src/renderer/src/App";
 import { turnExpansionStore } from "../src/renderer/src/components/TurnStatus";
 import { getConfiguredProfiles } from "../src/renderer/src/lib/modelConfig";
 import { useAppStore } from "../src/renderer/src/store/useAppStore";
 
+function createDefaultTestProfiles(): ModelProfile[] {
+  return [
+    {
+      id: "anthropic-api",
+      name: "Anthropic API",
+      track: "api-key",
+      provider: "anthropic",
+      protocol: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      model: "claude-sonnet-4-5",
+      availableModels: ["claude-sonnet-4-5", "claude-opus-4-6"],
+      authHeader: "x-api-key",
+      hasApiKey: false,
+      isPreset: true,
+    },
+    {
+      id: "openai-api",
+      name: "OpenAI API",
+      track: "api-key",
+      provider: "openai",
+      protocol: "openai-responses",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-5.4",
+      availableModels: ["gpt-5.4", "gpt-5.4-mini"],
+      authHeader: "bearer",
+      hasApiKey: false,
+      isPreset: true,
+    },
+    {
+      id: "google-gemini",
+      name: "Google Gemini",
+      track: "api-key",
+      provider: "google",
+      protocol: "google",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-2.5-pro",
+      availableModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
+      authHeader: "x-goog-api-key",
+      hasApiKey: false,
+      isPreset: true,
+    },
+    {
+      id: "deepseek",
+      name: "DeepSeek",
+      track: "api-key",
+      provider: "deepseek",
+      protocol: "anthropic",
+      baseUrl: "https://api.deepseek.com/anthropic",
+      model: "deepseek-chat",
+      availableModels: ["deepseek-chat", "deepseek-reasoner"],
+      authHeader: "bearer",
+      hasApiKey: false,
+      isPreset: true,
+    },
+    {
+      id: "minimax",
+      name: "MiniMax",
+      track: "api-key",
+      provider: "minimax",
+      protocol: "anthropic",
+      baseUrl: "https://api.minimaxi.com/anthropic",
+      model: "MiniMax-M2.5",
+      availableModels: ["MiniMax-M2.5", "MiniMax-M2.7"],
+      authHeader: "bearer",
+      hasApiKey: false,
+      isPreset: true,
+    },
+    {
+      id: "openrouter",
+      name: "OpenRouter",
+      track: "api-key",
+      provider: "openrouter",
+      protocol: "openai-chat",
+      baseUrl: "https://openrouter.ai/api/v1",
+      model: "anthropic/claude-sonnet-4",
+      availableModels: ["anthropic/claude-sonnet-4"],
+      authHeader: "bearer",
+      hasApiKey: false,
+      isPreset: true,
+    },
+    {
+      id: "ollama-local",
+      name: "Ollama / vLLM Local",
+      track: "api-key",
+      provider: "ollama",
+      protocol: "openai-chat",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "qwen2.5-coder:32b",
+      availableModels: ["qwen2.5-coder:32b"],
+      authHeader: "none",
+      hasApiKey: false,
+      isPreset: true,
+    },
+    {
+      id: "external-gateway",
+      name: "External Gateway",
+      track: "external-gateway",
+      provider: "custom",
+      protocol: "anthropic",
+      baseUrl: "http://127.0.0.1:8317",
+      model: "claude-sonnet-4-5",
+      availableModels: ["claude-sonnet-4-5"],
+      authHeader: "bearer",
+      hasApiKey: false,
+      isPreset: true,
+    },
+  ];
+}
+
 function createMockNavisApi(opts?: {
-  claudeAuthenticated?: boolean;
-  codexAuthenticated?: boolean;
+  hasConfiguredModel?: boolean;
+  opsDaemonConnected?: boolean;
   profiles?: ModelProfile[];
 }) {
   let eventListener: ((ev: CoworkEvent) => void) | null = null;
   const decideSpy = vi.fn(async () => ({ ok: true }));
   const answerDialogSpy = vi.fn(async () => ({ ok: true }));
+  const compactSpy = vi.fn(async () => ({
+    ok: true,
+    compacted: true,
+    beforeTokens: 18500,
+    afterTokens: 3200,
+  }));
+  const defaultProfiles = createDefaultTestProfiles();
   const saveProfileSpy = vi.fn(async (req) => ({
-    ...getDefaultModelProfiles()[0],
+    ...defaultProfiles[0],
     ...req,
     id: req.id ?? "custom-1",
     availableModels: req.availableModels ?? [req.model],
@@ -40,19 +154,25 @@ function createMockNavisApi(opts?: {
     isPreset: false,
   }));
 
-  const claudeAuthenticated = opts?.claudeAuthenticated ?? true;
-  const codexAuthenticated = opts?.codexAuthenticated ?? false;
-  const initialProfiles = opts?.profiles ?? getDefaultModelProfiles();
+  const hasConfiguredModel = opts?.hasConfiguredModel ?? true;
+  const opsDaemonConnected = opts?.opsDaemonConnected ?? true;
+  const initialProfiles =
+    opts?.profiles ??
+    defaultProfiles.map((p) =>
+      hasConfiguredModel && p.id === "anthropic-api"
+        ? { ...p, hasApiKey: true, isPreset: false }
+        : p,
+    );
 
-  const mockSession = {
+  const firstConfigured = getConfiguredProfiles(initialProfiles)[0];
+  const mockSession: CoworkSession = {
     id: "cw-demo-1",
     title: "Q4 运维审计",
-    harness: "claude" as const,
-    profileId: claudeAuthenticated ? "claude-subscription" : "",
-    model: "claude-sonnet-4-5",
-    permissionMode: "ask" as const,
-    executionMode: "vm" as const,
-    status: "idle" as const,
+    profileId: firstConfigured?.id ?? "",
+    model: firstConfigured?.model ?? "claude-sonnet-4-5",
+    permissionMode: "ask",
+    executionMode: "vm",
+    status: "idle",
     pendingApprovals: 0,
     mountCount: 1,
     outputCount: 1,
@@ -64,7 +184,7 @@ function createMockNavisApi(opts?: {
         name: "infra-config",
         hostPath: "C:\\projects\\infra-config",
         vmPath: "/sessions/cw-demo-1/mnt/infra-config",
-        mode: "rw" as const,
+        mode: "rw",
         addedAt: "2026-12-13T10:00:00.000Z",
       },
     ],
@@ -110,7 +230,6 @@ function createMockNavisApi(opts?: {
         {
           id: mockSession.id,
           title: mockSession.title,
-          harness: mockSession.harness,
           profileId: mockSession.profileId,
           model: mockSession.model,
           permissionMode: mockSession.permissionMode,
@@ -154,6 +273,7 @@ function createMockNavisApi(opts?: {
         exportedPath: "C:\\out\\audit-report.md",
       })),
       searchTranscripts: vi.fn(async () => []),
+      compactSession: compactSpy,
       onEvent: (cb) => {
         eventListener = cb;
         return () => {
@@ -190,29 +310,9 @@ function createMockNavisApi(opts?: {
         roleOverrides: {},
       })),
       saveAgentConfig: vi.fn(async (cfg) => cfg),
-      getAuthStatus: vi.fn(async () => ({
-        claude: {
-          installed: claudeAuthenticated,
-          version: claudeAuthenticated ? "2.1.337 (Claude Code)" : undefined,
-          authenticated: claudeAuthenticated,
-          accountLabel: claudeAuthenticated ? "dev@navis.local" : undefined,
-          loginCommand: "claude /login",
-          note: claudeAuthenticated
-            ? "已检测到 Claude Code CLI 官方登录会话。"
-            : "请先运行 claude /login 登录。",
-        },
-        codex: {
-          installed: codexAuthenticated,
-          authenticated: codexAuthenticated,
-          loginCommand: "codex login",
-          note: "尚未安装 Codex CLI。",
-        },
-        opsDaemonConnected: false,
-      })),
-      triggerOfficialLogin: vi.fn(async () => ({
-        started: true,
-        command: "claude /login",
-        instructions: "请在终端中完成官方登录。",
+      getGatewayStatus: vi.fn(async () => ({
+        opsDaemonConnected,
+        opsDaemonAddr: opsDaemonConnected ? "http://127.0.0.1:41999" : undefined,
       })),
       getUsageSummary: vi.fn(async () => ({
         totalRequests: 0,
@@ -650,6 +750,7 @@ function createMockNavisApi(opts?: {
     decideSpy,
     answerDialogSpy,
     saveProfileSpy,
+    compactSpy,
   };
 }
 
@@ -691,7 +792,7 @@ afterEach(() => {
     pendingApprovals: [],
     pendingDialogs: [],
     profiles: [],
-    authStatus: null,
+    gatewayStatus: null,
     previewArtifact: null,
     previewModalOpen: false,
     toastMessage: null,
@@ -700,60 +801,28 @@ afterEach(() => {
 });
 
 describe("getConfiguredProfiles pure filter", () => {
-  const baseAuth: AuthStatus = {
-    claude: {
-      installed: true,
-      authenticated: false,
-      loginCommand: "claude /login",
-      note: "",
-    },
-    codex: {
-      installed: false,
-      authenticated: false,
-      loginCommand: "codex login",
-      note: "",
-    },
-    opsDaemonConnected: false,
-  };
-
-  it("excludes all untouched presets when no CLI is authenticated and no API keys exist", () => {
-    const defaults = getDefaultModelProfiles();
-    expect(getConfiguredProfiles(defaults, baseAuth)).toEqual([]);
+  it("excludes all untouched presets when no API keys or gateways are configured", () => {
+    const defaults = createDefaultTestProfiles();
+    expect(getConfiguredProfiles(defaults)).toEqual([]);
   });
 
-  it("includes only authenticated subscriptions (respecting disabled hasApiKey=false) and configured API/gateway profiles", () => {
-    const defaults = getDefaultModelProfiles().map((p) => {
-      if (p.id === "deepseek") {
+  it("includes configured API key, Google Gemini, saved keyless local, and external gateway profiles", () => {
+    const defaults = createDefaultTestProfiles().map((p) => {
+      if (p.id === "google-gemini" || p.id === "deepseek") {
         return { ...p, hasApiKey: true };
       }
-      if (p.id === "ollama-local") {
+      if (p.id === "ollama-local" || p.id === "external-gateway") {
         return { ...p, isPreset: false };
       }
       return p;
     });
 
-    const authed: AuthStatus = {
-      ...baseAuth,
-      claude: { ...baseAuth.claude, authenticated: true },
-      codex: { ...baseAuth.codex, authenticated: true },
-    };
-
-    const configured = getConfiguredProfiles(defaults, authed);
+    const configured = getConfiguredProfiles(defaults);
     expect(configured.map((p) => p.id)).toEqual([
-      "claude-subscription",
-      "chatgpt-codex-subscription",
+      "google-gemini",
       "deepseek",
       "ollama-local",
-    ]);
-
-    // Disabling claude-subscription (backend marks hasApiKey: false) removes it immediately
-    const withDisabledSub = defaults.map((p) =>
-      p.id === "claude-subscription" ? { ...p, hasApiKey: false } : p,
-    );
-    expect(getConfiguredProfiles(withDisabledSub, authed).map((p) => p.id)).toEqual([
-      "chatgpt-codex-subscription",
-      "deepseek",
-      "ollama-local",
+      "external-gateway",
     ]);
   });
 });
@@ -761,8 +830,8 @@ describe("getConfiguredProfiles pure filter", () => {
 describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
   it("renders Chinese Claude-style shell, default-collapsed inspector, configured-only model picker, HITL cards, Ctrl+K, Settings, and views", async () => {
     const { api, emit, decideSpy, answerDialogSpy } = createMockNavisApi({
-      claudeAuthenticated: true,
-      codexAuthenticated: false,
+      hasConfiguredModel: true,
+      opsDaemonConnected: true,
     });
     window.navis = api;
 
@@ -790,7 +859,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     // 3. Chat model picker shows ONLY configured models (never unconfigured presets)
     fireEvent.click(screen.getByTestId("model-picker-trigger"));
     const menu = await screen.findByTestId("model-picker-menu");
-    expect(menu).toHaveTextContent("Claude 订阅");
+    expect(menu).toHaveTextContent("Anthropic API");
     expect(menu).not.toHaveTextContent("DeepSeek");
     expect(menu).not.toHaveTextContent("OpenRouter");
     expect(menu).not.toHaveTextContent("Ollama");
@@ -870,13 +939,18 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     fireEvent.click(screen.getByTestId("open-settings-btn"));
     expect(await screen.findByTestId("settings-modal")).toBeInTheDocument();
     expect(screen.getByTestId("enabled-models-section")).toHaveTextContent(
-      "Claude Pro / Max 官方订阅",
+      "Anthropic API",
     );
     expect(screen.queryByTestId("template-deepseek")).not.toBeInTheDocument();
 
-    // Open "添加供应商" view from top-right button, then click DeepSeek template to reveal focused config form
+    // Open "添加供应商" view from top-right button: no official subscriptions, keeps gateway shield, shows Google & DeepSeek templates
     fireEvent.click(screen.getByTestId("add-provider-btn"));
     expect(screen.getByTestId("add-provider-view")).toBeInTheDocument();
+    expect(screen.getByTestId("gateway-isolation-badge")).toHaveTextContent(
+      "密钥受本地代理隔离保护",
+    );
+    expect(screen.queryByText(/官方订阅/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("template-google-gemini")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("template-deepseek"));
     expect(screen.getByTestId("template-config-form")).toBeInTheDocument();
 
@@ -1011,8 +1085,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
 
   it("shows '配置模型 →' CTA when zero models are configured and opens Settings modal on click", async () => {
     const { api } = createMockNavisApi({
-      claudeAuthenticated: false,
-      codexAuthenticated: false,
+      hasConfiguredModel: false,
     });
     window.navis = api;
 
@@ -1031,8 +1104,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
 
   it("supports top-left Cowork/K8s/SSH switcher, borderless suggestions, unified concrete model + effort, and optimistic permission clicks", async () => {
     const { api } = createMockNavisApi({
-      claudeAuthenticated: true,
-      codexAuthenticated: false,
+      hasConfiguredModel: true,
     });
 
     // Make IPC calls resolve asynchronously to prove UI updates optimistically with zero lag
@@ -1136,14 +1208,14 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     fireEvent.click(screen.getByTestId("model-picker-view-toggle"));
     expect(menu).toHaveAttribute("data-model-picker-view", "advanced");
 
-    const claudeProfile = getDefaultModelProfiles().find(
-      (p) => p.id === "claude-subscription",
+    const claudeProfile = createDefaultTestProfiles().find(
+      (p) => p.id === "anthropic-api",
     )!;
     const altModel =
       claudeProfile.availableModels.find((m) => m !== "claude-sonnet-4-5") ??
       claudeProfile.model;
     fireEvent.click(
-      screen.getByTestId(`model-option-claude-subscription-${altModel}`),
+      screen.getByTestId(`model-option-anthropic-api-${altModel}`),
     );
     expect(screen.getByTestId("model-picker-trigger")).toHaveTextContent(altModel);
     expect(menu).toHaveAttribute("data-model-picker-view", "simple");
@@ -1204,9 +1276,15 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     resolvePerm?.();
   });
 
-  it("supports dynamic model fetching with K/M context display and Two-Layer Agent Routing settings", async () => {
+  it("supports dynamic model fetching with K/M context display and unrestricted cross-provider Two-Layer Agent Routing", async () => {
+    const baseDefaults = createDefaultTestProfiles();
+    const anthropicProfile: ModelProfile = {
+      ...baseDefaults.find((p) => p.id === "anthropic-api")!,
+      hasApiKey: true,
+      isPreset: false,
+    };
     const minimaxProfile: ModelProfile = {
-      ...getDefaultModelProfiles().find((p) => p.id === "minimax")!,
+      ...baseDefaults.find((p) => p.id === "minimax")!,
       hasApiKey: true,
       isPreset: false,
       model: "MiniMax-M1",
@@ -1233,9 +1311,9 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     };
 
     const { api } = createMockNavisApi({
-      claudeAuthenticated: true,
       profiles: [
-        ...getDefaultModelProfiles().filter((p) => p.id !== "minimax"),
+        anthropicProfile,
+        ...baseDefaults.filter((p) => p.id !== "anthropic-api" && p.id !== "minimax"),
         minimaxProfile,
       ],
     });
@@ -1277,9 +1355,11 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(ctxInputs.some((el) => el.value === "200K")).toBe(true);
     expect(ctxInputs.some((el) => el.value === "1000000" || el.value === "200000")).toBe(false);
 
-    // Switch to Agent Routing Tab (Layer 1 + Layer 2)
+    // Switch to Agent Routing Tab (Layer 1 + Layer 2) — cross-provider unlocked, zero CLI binary paths or env var preview
     fireEvent.click(screen.getByTestId("settings-tab-agents"));
     await waitFor(() => expect(screen.getByTestId("agent-routing-tab")).toBeInTheDocument());
+    expect(screen.queryByText(/CLI 可执行文件路径/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/查看运行时 CLI 环境变量映射预览/)).not.toBeInTheDocument();
 
     const selectEl = screen.getByTestId("subagent-default-model-select") as HTMLSelectElement;
     fireEvent.change(selectEl, { target: { value: "minimax::MiniMax-M2.5" } });
@@ -1295,6 +1375,12 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       ),
     );
 
+    // Cross-provider warning is removed; live routing resolution preview shows cross-provider direct link
+    expect(screen.queryByText(/无法跨密钥直连/)).not.toBeInTheDocument();
+    const preview = screen.getByTestId("agent-routing-preview");
+    expect(preview).toHaveTextContent("MiniMax-M2.5");
+    expect(preview).toHaveTextContent("跨供应商直连");
+
     // Toggle Layer 2 Role Overrides on
     const layer2Switch = screen.getByLabelText("启用按角色覆写子 Agent 模型");
     fireEvent.click(layer2Switch);
@@ -1302,7 +1388,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
   });
 
   it("renders Claude-style inline collapsible tree & parallel group for subagent events", async () => {
-    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
@@ -1385,15 +1471,14 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
   });
 
   it("recovers gracefully when preload bridge lacks newly added methods (HMR stale preload)", async () => {
-    const { api } = createMockNavisApi({ claudeAuthenticated: true });
+    const { api } = createMockNavisApi({ hasConfiguredModel: true });
     // Simulate an older Electron preload process missing newly added `models` methods
     const legacyModels = {
       listProfiles: api.models.listProfiles,
       saveProfile: api.models.saveProfile,
       deleteProfile: api.models.deleteProfile,
       testProfile: api.models.testProfile,
-      getAuthStatus: api.models.getAuthStatus,
-      triggerOfficialLogin: api.models.triggerOfficialLogin,
+      getGatewayStatus: api.models.getGatewayStatus,
       getUsageSummary: api.models.getUsageSummary,
     };
     (window as unknown as { navis: unknown }).navis = {
@@ -1407,15 +1492,15 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     );
 
     fireEvent.click(screen.getByTestId("open-settings-btn"));
-    // Must show actual Models & Subscriptions content (not stuck on skeleton!)
+    // Must show actual Models content (not stuck on skeleton!)
     await waitFor(() =>
       expect(screen.getByTestId("enabled-models-section")).toBeInTheDocument(),
     );
-    expect(screen.getByTestId("fetch-models-claude-subscription")).toBeInTheDocument();
+    expect(screen.getByTestId("fetch-models-anthropic-api")).toBeInTheDocument();
   });
 
-  it("hides session_init metadata row (MCP status, harness, model) in cowork timeline", async () => {
-    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+  it("hides session_init metadata row (MCP status, engine, model) in cowork timeline", async () => {
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
@@ -1434,7 +1519,8 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
         type: "session.init",
         sessionId: "cw-demo-1",
         timestamp: "2026-12-14T13:07:00.000Z",
-        harness: "claude",
+        engine: "ai-sdk",
+        provider: "anthropic",
         model: "MiniMax-M4",
         mcpStatus: "connected",
       });
@@ -1443,12 +1529,11 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     const timeline = screen.getByTestId("cowork-timeline");
     expect(screen.queryByTestId("session-init-row")).not.toBeInTheDocument();
     expect(timeline).not.toHaveTextContent("MCP 已连接");
-    expect(timeline).not.toHaveTextContent("Claude");
     expect(timeline).not.toHaveTextContent("MiniMax-M4");
   });
 
   it("optimistically dismisses approval card and flips timeline tool status awaiting_approval -> running", async () => {
-    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     let resolveDecide!: (v: { ok: boolean }) => void;
     api.approval.decide = vi.fn(
       () =>
@@ -1520,7 +1605,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
   });
 
   it("renders TurnStatusGroup auto-collapse, ApprovalCard keyboard shortcuts, MessageActions visibility, and CodeBlock wrap toggle", async () => {
-    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
@@ -1694,7 +1779,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
   });
 
   it("keeps pending thinking indicator visible across session.init, renders pure thinking duration, and pushes live thinking config", async () => {
-    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
@@ -1721,9 +1806,9 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
         type: "session.init",
         sessionId: "cw-demo-1",
         timestamp: "2026-12-14T14:50:01.000Z",
-        harness: "claude",
+        engine: "ai-sdk",
+        provider: "anthropic",
         model: "claude-sonnet-4-5",
-        cliSessionId: "cli-1",
         mcpStatus: "connected",
       });
     });
@@ -1791,8 +1876,8 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     );
   });
 
-  it("allows editing provider protocol and infers protocol from /anthropic or /v1 baseUrl", async () => {
-    const minimaxProfiles = getDefaultModelProfiles().map((p) =>
+  it("allows editing provider protocol (including google) and infers protocol from /anthropic, /v1beta, or /v1 baseUrl", async () => {
+    const minimaxProfiles = createDefaultTestProfiles().map((p) =>
       p.id === "minimax"
         ? {
             ...p,
@@ -1804,8 +1889,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
         : p,
     );
     const { api } = createMockNavisApi({
-      claudeAuthenticated: false,
-      codexAuthenticated: false,
+      hasConfiguredModel: false,
       profiles: minimaxProfiles,
     });
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
@@ -1826,6 +1910,11 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     const baseUrlInput = screen.getByTestId(
       "edit-baseurl-input-minimax",
     ) as HTMLInputElement;
+    fireEvent.change(baseUrlInput, {
+      target: { value: "https://generativelanguage.googleapis.com/v1beta" },
+    });
+    expect(protocolSelect.value).toBe("google");
+
     fireEvent.change(baseUrlInput, {
       target: { value: "https://api.minimaxi.com/anthropic" },
     });
@@ -1849,7 +1938,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
   });
 
   it("never oscillates open/closed or flashes pending indicator during multi-step tool gaps", async () => {
-    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
@@ -1980,7 +2069,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
   });
 
   it("folds intermediate narration text between tool steps into single TurnStatusGroup (collapseTransientText + turnStatusShellNoteLabels)", async () => {
-    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
@@ -2077,7 +2166,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
   });
 
   it("keeps substantive intermediate report outside TurnStatusGroup while holding busy during tentative streaming tail", async () => {
-    const { api, emit } = createMockNavisApi({ claudeAuthenticated: true });
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
@@ -2185,5 +2274,173 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(messages).toHaveLength(2);
     expect(messages[0]).toHaveTextContent("第一阶段排查结果");
     expect(messages[1]).toHaveTextContent("最终监控体系报告");
+  });
+
+  it("supports /compact local slash command to trigger manual context compaction with toast feedback", async () => {
+    const { api, compactSpy } = createMockNavisApi({ hasConfiguredModel: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    const composer = screen.getByTestId("cowork-composer") as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: "/" } });
+    const slashMenu = await screen.findByTestId("slash-command-menu");
+    expect(slashMenu).toHaveTextContent("/compact");
+
+    fireEvent.click(screen.getByTestId("slash-cmd-compact"));
+
+    await waitFor(() =>
+      expect(compactSpy).toHaveBeenCalledWith({ sessionId: "cw-demo-1" }),
+    );
+    expect(api.cowork.sendMessage).not.toHaveBeenCalled();
+    expect(composer.value).toBe("");
+    await waitFor(() =>
+      expect(useAppStore.getState().toastMessage).toContain("18.5K → 3.2K tokens"),
+    );
+
+    // Also works when user types /compact directly and presses Enter
+    fireEvent.change(composer, { target: { value: "/compact" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await waitFor(() => expect(compactSpy).toHaveBeenCalledTimes(2));
+    expect(api.cowork.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("preserves denied tool status when a subsequent tool.result(isError: true) arrives", async () => {
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
+    );
+
+    fireEvent.change(screen.getByTestId("cowork-composer"), {
+      target: { value: "清理临时文件" },
+    });
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("cowork-timeline")).toBeInTheDocument(),
+    );
+
+    act(() => {
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T10:00:00.000Z",
+        toolId: "tl-read-1",
+        toolName: "Read",
+        input: { file_path: "README.md" },
+      });
+      emit({
+        type: "tool.result",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T10:00:00.500Z",
+        toolId: "tl-read-1",
+        output: "# Navis",
+        isError: false,
+      });
+      emit({
+        type: "tool.call",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T10:00:01.000Z",
+        toolId: "tl-deny-1",
+        toolName: "Bash",
+        input: { command: "rm -rf ./tmp" },
+      });
+      emit({
+        type: "approval.requested",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T10:00:01.200Z",
+        approval: {
+          id: "apr-deny-1",
+          sessionId: "cw-demo-1",
+          requestId: "req-deny-1",
+          toolCallId: "tl-deny-1",
+          kind: "can_use_tool",
+          toolName: "Bash",
+          title: "确认执行删除命令",
+          summary: "rm -rf ./tmp",
+          input: { command: "rm -rf ./tmp" },
+          riskLevel: "destructive",
+          createdAt: "2026-12-16T10:00:01.200Z",
+        },
+      });
+    });
+
+    expect(await screen.findByTestId("approval-card-apr-deny-1")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("拒绝"));
+
+    // Subsequent error tool.result MUST NOT overwrite "denied" back to "error"
+    act(() => {
+      emit({
+        type: "tool.result",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T10:00:02.000Z",
+        toolId: "tl-deny-1",
+        output: "Tool execution denied by user",
+        isError: true,
+      });
+      emit({
+        type: "turn.done",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T10:00:03.000Z",
+        durationMs: 3000,
+        isError: false,
+      });
+    });
+
+    const toolEntry = useAppStore
+      .getState()
+      .activeSession?.timeline.find(
+        (e) => e.kind === "tool" && e.toolId === "tl-deny-1",
+      );
+    expect(toolEntry && toolEntry.kind === "tool" ? toolEntry.status : null).toBe(
+      "denied",
+    );
+
+    fireEvent.click(screen.getByTestId("turn-status-toggle"));
+    const steps = screen
+      .getByTestId("turn-status-group")
+      .querySelectorAll('[data-cds="TurnStatusStep"]');
+    expect(steps).toHaveLength(2);
+    expect(steps[0]).toHaveAttribute("data-state", "done");
+    expect(steps[1]).toHaveAttribute("data-state", "denied");
+    expect(steps[1]).toHaveTextContent("已拒绝");
+    expect(steps[1]).not.toHaveTextContent("失败");
+  });
+
+  it("configures Google Gemini template with google protocol and x-goog-api-key header", async () => {
+    const { api } = createMockNavisApi({ hasConfiguredModel: false });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+
+    render(<App />);
+    fireEvent.click(await screen.findByTestId("configure-models-cta"));
+    await screen.findByTestId("settings-modal");
+    fireEvent.click(screen.getByTestId("add-provider-btn"));
+    fireEvent.click(screen.getByTestId("template-google-gemini"));
+
+    const protoSelect = (await screen.findByTestId(
+      "template-protocol-select",
+    )) as HTMLSelectElement;
+    expect(protoSelect.value).toBe("google");
+
+    fireEvent.change(screen.getByTestId("template-api-key-input"), {
+      target: { value: "AIzaSy-test-key" },
+    });
+    fireEvent.click(screen.getByTestId("template-save-btn"));
+
+    await waitFor(() =>
+      expect(api.models.saveProfile).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: "google-gemini",
+          protocol: "google",
+          authHeader: "x-goog-api-key",
+          apiKey: "AIzaSy-test-key",
+        }),
+      ),
+    );
   });
 });

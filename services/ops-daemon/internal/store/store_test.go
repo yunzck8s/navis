@@ -420,3 +420,127 @@ VALUES ('apr-legacy', 'sess-legacy', 'legacy_tool', 'mutating', 'Legacy summary'
 		t.Fatalf("ListApprovals: err=%v len=%d", err, len(list))
 	}
 }
+
+func TestLegacySubscriptionMigrationAndAISDKDefaults(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-subs.db")
+
+	// Seed a database resembling a pre-migration install with active Track 1
+	// subscription profiles and historical token_usage rows.
+	st1, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open initial: %v", err)
+	}
+	for _, p := range []ModelProfile{
+		{
+			ID:         "claude-subscription",
+			Name:       "Claude Subscription",
+			Track:      TrackSubscription,
+			Provider:   "anthropic",
+			Protocol:   ProtocolNativeCLI,
+			AuthHeader: AuthNone,
+			Enabled:    true,
+			IsDefault:  true,
+		},
+		{
+			ID:         "chatgpt-codex-subscription",
+			Name:       "ChatGPT / Codex Subscription",
+			Track:      TrackSubscription,
+			Provider:   "openai",
+			Protocol:   ProtocolNativeCLI,
+			AuthHeader: AuthNone,
+			Enabled:    true,
+		},
+		{
+			ID:         "anthropic-api",
+			Name:       "Anthropic API",
+			Track:      TrackAPIKey,
+			Provider:   "anthropic",
+			Protocol:   ProtocolAnthropic,
+			BaseURL:    "https://api.anthropic.com",
+			AuthHeader: AuthXAPIKey,
+			Enabled:    true,
+		},
+	} {
+		if err := st1.UpsertProfile(ctx, p); err != nil {
+			t.Fatalf("seed profile %s: %v", p.ID, err)
+		}
+	}
+	if _, err := st1.InsertTokenUsage(ctx, TokenUsage{
+		SessionID:        "sess-legacy",
+		ProfileID:        "claude-subscription",
+		Provider:         "anthropic",
+		Model:            "claude-sonnet-4",
+		InputTokens:      100,
+		OutputTokens:     50,
+		EstimatedCostUSD: 0.001,
+		StatusCode:       200,
+	}); err != nil {
+		t.Fatalf("InsertTokenUsage: %v", err)
+	}
+	_ = st1.Close()
+
+	// Re-open triggers startup migration: legacy subscription rows must be
+	// silently disabled and demoted from default while remaining readable.
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated: %v", err)
+	}
+	defer st2.Close()
+
+	for _, id := range []string{"claude-subscription", "chatgpt-codex-subscription"} {
+		prof, err := st2.GetProfile(ctx, id)
+		if err != nil {
+			t.Fatalf("GetProfile(%s): %v", id, err)
+		}
+		if prof.Enabled || prof.IsDefault {
+			t.Fatalf("legacy subscription profile %s should be disabled & non-default, got enabled=%v isDefault=%v", id, prof.Enabled, prof.IsDefault)
+		}
+	}
+	anth, err := st2.GetProfile(ctx, "anthropic-api")
+	if err != nil || !anth.Enabled {
+		t.Fatalf("anthropic-api should remain enabled, got err=%v enabled=%v", err, anth.Enabled)
+	}
+
+	// Historical token_usage ledger must stay intact.
+	summary, err := st2.GetUsageSummary(ctx)
+	if err != nil || summary.TotalRequests != 1 || summary.TotalInputTokens != 100 {
+		t.Fatalf("legacy token_usage lost: err=%v summary=%+v", err, summary)
+	}
+
+	// New sessions default harness to "ai-sdk".
+	if err := st2.UpsertSession(ctx, Session{
+		ID:    "sess-new",
+		Title: "AI SDK Session",
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	gotSess, err := st2.GetSession(ctx, "sess-new")
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if gotSess.Harness != "ai-sdk" {
+		t.Fatalf("default session harness = %q, want %q", gotSess.Harness, "ai-sdk")
+	}
+
+	// ProtocolGoogle profiles default auth header to x-goog-api-key when omitted.
+	if err := st2.UpsertProfile(ctx, ModelProfile{
+		ID:       "google-custom",
+		Name:     "Google Custom",
+		Track:    TrackAPIKey,
+		Provider: "google",
+		Protocol: ProtocolGoogle,
+		BaseURL:  "https://generativelanguage.googleapis.com/v1beta",
+		Model:    "gemini-2.5-pro",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile(google): %v", err)
+	}
+	gotGoogle, err := st2.GetProfile(ctx, "google-custom")
+	if err != nil {
+		t.Fatalf("GetProfile(google-custom): %v", err)
+	}
+	if gotGoogle.AuthHeader != AuthXGoogAPIKey {
+		t.Fatalf("google default AuthHeader = %q, want %q", gotGoogle.AuthHeader, AuthXGoogAPIKey)
+	}
+}

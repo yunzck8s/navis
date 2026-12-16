@@ -1,6 +1,7 @@
 /**
- * In-process SDK MCP server host mirroring Claude Desktop / Cowork's
- * `createSdkMcpServer` + JSON-RPC 2.0 `mcp_message` control-channel transport.
+ * In-process MCP host for Cowork's built-in host tools (`cowork`,
+ * `scheduled-tasks`, `skills`), speaking JSON-RPC 2.0 over the Main ↔
+ * `agentRuntimeWorker` `mcp_rpc` bridge (zero TCP ports, zero temp config files).
  */
 
 export interface SdkMcpToolAnnotations {
@@ -71,7 +72,7 @@ export const RESERVED_INTERNAL_MCP_NAMES = new Set([
 /**
  * Internal MCP tool calls that are either read-only or run their own explicit
  * UI / folder-picker / upgrade_rwd approval gate inside the tool handler.
- * Passing these to ClaudeControlProtocol prevents double-prompting in `ask` mode.
+ * Passing these to the tool risk policy prevents double-prompting in `ask` mode.
  */
 export const INTERNAL_AUTO_ALLOW_MCP_TOOLS: readonly string[] = [
   "mcp__cowork__present_files",
@@ -87,8 +88,8 @@ function isJsonRpcNotification(msg: Record<string, unknown>): boolean {
 }
 
 /**
- * In-process MCP Server speaking JSON-RPC 2.0 over Claude Code's `mcp_message`
- * control tunnel (zero TCP ports, zero temp config files).
+ * In-process MCP Server speaking JSON-RPC 2.0 over the Main ↔ Worker `mcp_rpc`
+ * bridge (zero TCP ports, zero temp config files).
  */
 export class SdkMcpServer {
   readonly name: string;
@@ -228,7 +229,7 @@ export function createSdkMcpServer(config: SdkMcpServerConfig): SdkMcpServer {
 }
 
 /**
- * Registry of in-process SDK MCP servers exposed to Claude Code sessions.
+ * Registry of in-process host MCP servers exposed to Cowork Agent sessions.
  */
 export class SdkMcpRegistry {
   private readonly servers = new Map<string, SdkMcpServer>();

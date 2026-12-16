@@ -55,6 +55,13 @@ const noopFallback: NavisPreloadApi = {
     },
     exportOutput: async () => ({ ok: false, cancelled: true }),
     searchTranscripts: async () => [],
+    compactSession: async () => ({
+      ok: false,
+      compacted: false,
+      beforeTokens: 0,
+      afterTokens: 0,
+      message: "当前为预览模式，无法压缩会话上下文",
+    }),
     onEvent: () => () => undefined,
   },
   approval: {
@@ -83,25 +90,8 @@ const noopFallback: NavisPreloadApi = {
       roleOverrides: {},
     }),
     saveAgentConfig: async (cfg) => cfg,
-    getAuthStatus: async () => ({
-      claude: {
-        installed: false,
-        authenticated: false,
-        loginCommand: "claude /login",
-        note: "当前为预览模式",
-      },
-      codex: {
-        installed: false,
-        authenticated: false,
-        loginCommand: "codex login",
-        note: "当前为预览模式",
-      },
+    getGatewayStatus: async () => ({
       opsDaemonConnected: false,
-    }),
-    triggerOfficialLogin: async () => ({
-      started: false,
-      command: "claude /login",
-      instructions: "请在终端运行登录命令完成授权",
     }),
     getUsageSummary: async () => ({
       totalRequests: 0,

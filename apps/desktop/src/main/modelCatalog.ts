@@ -3,6 +3,7 @@ import type {
   ModelCapabilitySpec,
   ModelCapabilityTag,
   ModelProbeStep,
+  ModelProtocol,
   ThinkingEffortLevel,
 } from "@navis/ipc-contract";
 
@@ -317,6 +318,13 @@ export const MODEL_CATALOG: Record<string, CatalogEntry> = {
     defaultEffort: "low",
     capabilities: ["thinking", "tools", "vision", "fast"],
   },
+  "gemini-2.5-flash-lite": {
+    displayName: "Gemini 2.5 Flash Lite",
+    maxContextSize: 1_000_000,
+    supportedEfforts: ["off", "low", "med"],
+    defaultEffort: "off",
+    capabilities: ["tools", "vision", "fast"],
+  },
 };
 
 function findCatalogEntry(id: string): CatalogEntry | undefined {
@@ -468,6 +476,8 @@ export function getCuratedModelsForProvider(
     ids = ["glm-4.7", "glm-4.6", "glm-4.5", "glm-4.5-air"];
   } else if (key.includes("qwen")) {
     ids = ["qwen3-coder-plus", "qwen3-coder-next", "qwen3.5-plus", "qwen-max"];
+  } else if (key.includes("google") || key.includes("gemini")) {
+    ids = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"];
   } else if (key.includes("deepseek")) {
     ids = ["deepseek-chat", "deepseek-reasoner"];
   } else {
@@ -522,12 +532,21 @@ const COMPAT_BASE_SUFFIXES = [
   "/claude",
 ];
 
+function isVersionSegment(segment: string): boolean {
+  return /^v\d+(?:alpha|beta)?$/i.test(segment);
+}
+
 /**
- * Mirrors Kimi Code Desktop's multi-candidate URL probing strategy:
- * tries `<base>/v1/models` & `<base>/models`, then strips known Anthropic /
- * Coding Plan suffixes to probe `<stripped>/v1/models` & `<stripped>/models`.
+ * Mirrors Kimi Code Desktop's multi-candidate URL probing strategy and
+ * supports Google Gemini `/v1beta/models` alongside versioned `/vN` paths:
+ * tries `<base>/v1/models` (or `/v1beta/models` for Google) & `<base>/models`,
+ * then strips known Anthropic / Coding Plan suffixes to probe `<stripped>/v1/models`
+ * & `<stripped>/models`.
  */
-export function buildModelsUrlCandidates(rawBaseUrl: string): string[] {
+export function buildModelsUrlCandidates(
+  rawBaseUrl: string,
+  protocol?: ModelProtocol,
+): string[] {
   const trimmed = rawBaseUrl.trim().replace(/\/+$/, "");
   if (!trimmed) return [];
 
@@ -554,25 +573,35 @@ export function buildModelsUrlCandidates(rawBaseUrl: string): string[] {
   }
 
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  if (cleanPath.endsWith("/v1")) {
+  const lastSeg = cleanPath.split("/").filter(Boolean).pop() ?? "";
+  const isGoogle =
+    protocol === "google" ||
+    parsed.hostname.toLowerCase().includes("googleapis.com");
+
+  if (isVersionSegment(lastSeg)) {
+    add(`${trimmed}/models`);
+  } else if (isGoogle) {
+    add(`${trimmed}/v1beta/models`);
     add(`${trimmed}/models`);
   } else {
     add(`${trimmed}/v1/models`);
     add(`${trimmed}/models`);
   }
 
-  const lowerPath = cleanPath.toLowerCase();
-  for (const suffix of COMPAT_BASE_SUFFIXES) {
-    if (lowerPath.endsWith(suffix)) {
-      const strippedPath = cleanPath
-        .slice(0, cleanPath.length - suffix.length)
-        .replace(/\/+$/, "");
-      const copy = new URL(parsed.toString());
-      copy.pathname = strippedPath || "/";
-      const strippedBase = copy.toString().replace(/\/+$/, "");
-      add(`${strippedBase}/v1/models`);
-      add(`${strippedBase}/models`);
-      break;
+  if (!isGoogle) {
+    const lowerPath = cleanPath.toLowerCase();
+    for (const suffix of COMPAT_BASE_SUFFIXES) {
+      if (lowerPath.endsWith(suffix)) {
+        const strippedPath = cleanPath
+          .slice(0, cleanPath.length - suffix.length)
+          .replace(/\/+$/, "");
+        const copy = new URL(parsed.toString());
+        copy.pathname = strippedPath || "/";
+        const strippedBase = copy.toString().replace(/\/+$/, "");
+        add(`${strippedBase}/v1/models`);
+        add(`${strippedBase}/models`);
+        break;
+      }
     }
   }
 
@@ -634,6 +663,7 @@ function extractContextSizeFromItem(rec: Record<string, unknown>): number | unde
     "max_model_len",
     "max_input_tokens",
     "input_token_limit",
+    "inputTokenLimit",
     "max_prompt_tokens",
     "max_seq_len",
     "n_ctx",
@@ -729,7 +759,7 @@ export function parseModelsResponseBody(rawText: string): ModelCapabilitySpec[] 
 
 export interface DirectModelFetchInput {
   baseUrl: string;
-  protocol?: "anthropic" | "openai-chat" | "openai-responses" | "cli-native";
+  protocol?: ModelProtocol;
   authHeader?: AuthHeaderMode;
   apiKey?: string;
   provider?: string;
@@ -747,7 +777,7 @@ export async function fetchRemoteModelsDirect(
   message: string;
 }> {
   const start = Date.now();
-  const candidates = buildModelsUrlCandidates(input.baseUrl);
+  const candidates = buildModelsUrlCandidates(input.baseUrl, input.protocol);
   if (candidates.length === 0) {
     return {
       ok: false,
@@ -776,6 +806,11 @@ export async function fetchRemoteModelsDirect(
     if (input.authHeader === "x-api-key") {
       headers["x-api-key"] = trimmedKey;
       headers["anthropic-version"] = "2023-06-01";
+    } else if (
+      input.authHeader === "x-goog-api-key" ||
+      (input.protocol === "google" && !input.authHeader)
+    ) {
+      headers["x-goog-api-key"] = trimmedKey;
     } else if (input.authHeader !== "none") {
       headers["Authorization"] = `Bearer ${trimmedKey}`;
     }

@@ -39,7 +39,7 @@ export function CapabilitiesTab({
 
         <SettingsRow
           title="默认推理强度"
-          description="控制 Claude / Codex 模型在复杂任务上的默认思考预算。"
+          description="控制支持深度推理的模型在复杂任务上的默认思考预算。"
           control={
             <SettingsSegmentedControl<
               Exclude<ThinkingEffortLevel, "off">

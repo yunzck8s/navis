@@ -37,7 +37,6 @@ describe("CommandPalette — @ssh mode & quick connect", () => {
         {
           id: "sess-1",
           title: "Unrelated Cowork Task",
-          harness: "claude",
           profileId: "prof-1",
           model: "claude-sonnet-4-5",
           createdAt: "2026-12-15T00:00:00Z",

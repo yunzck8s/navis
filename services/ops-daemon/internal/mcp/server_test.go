@@ -3,9 +3,11 @@ package mcp_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,47 @@ import (
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/mcp"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/policy"
 )
+
+// decodeMCPHTTPResponse decodes either a Streamable HTTP SSE (text/event-stream)
+// response or an application/json fallback response into dst.
+func decodeMCPHTTPResponse(contentType string, body []byte, dst any) error {
+	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		var payloads []string
+		var dataLines []string
+		flush := func() {
+			if len(dataLines) == 0 {
+				return
+			}
+			payloads = append(payloads, strings.Join(dataLines, "\n"))
+			dataLines = nil
+		}
+		for _, rawLine := range strings.Split(string(body), "\n") {
+			line := strings.TrimRight(rawLine, "\r")
+			if line == "" {
+				flush()
+				continue
+			}
+			if strings.HasPrefix(line, ":") {
+				continue
+			}
+			if v, ok := strings.CutPrefix(line, "data:"); ok {
+				dataLines = append(dataLines, strings.TrimPrefix(v, " "))
+			}
+		}
+		flush()
+		for i := len(payloads) - 1; i >= 0; i-- {
+			p := strings.TrimSpace(payloads[i])
+			if p == "" {
+				continue
+			}
+			if err := json.Unmarshal([]byte(p), dst); err == nil {
+				return nil
+			}
+		}
+		return fmt.Errorf("no valid JSON-RPC payload found in SSE stream: %s", string(body))
+	}
+	return json.Unmarshal(body, dst)
+}
 
 func TestBuiltInMcpRejectsUnauthorizedAndExcludesMockTools(t *testing.T) {
 	gate := policy.NewApprovalGate(nil, eventbus.New(), 5*time.Second)
@@ -48,6 +91,13 @@ func TestBuiltInMcpRejectsUnauthorizedAndExcludesMockTools(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("tools/list expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
+	ct := rec.Header().Get("Content-Type")
+	if !strings.Contains(strings.ToLower(ct), "text/event-stream") {
+		t.Fatalf("expected /mcp to respond with text/event-stream for SSE keep-alive, got Content-Type=%q (body=%s)", ct, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "data:") {
+		t.Fatalf("expected SSE data: frame in /mcp response, got: %s", rec.Body.String())
+	}
 
 	var resp struct {
 		Result struct {
@@ -56,7 +106,7 @@ func TestBuiltInMcpRejectsUnauthorizedAndExcludesMockTools(t *testing.T) {
 			} `json:"tools"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+	if err := decodeMCPHTTPResponse(ct, rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode tools/list response: %v (body=%s)", err, rec.Body.String())
 	}
 

@@ -11,11 +11,32 @@ final class ClientConnection {
     let id: Int64
     let fd: Int32
     private let writeLock = NSLock()
+    private let filterLock = NSLock()
+    private var eventFilter: Set<String>?
     private var closed = false
 
     init(id: Int64, fd: Int32) {
         self.id = id
         self.fd = fd
+    }
+
+    func setEventFilter(_ events: [String]?) {
+        filterLock.lock()
+        defer { filterLock.unlock() }
+        if let events, !events.isEmpty {
+            eventFilter = Set(events)
+        } else {
+            eventFilter = nil
+        }
+    }
+
+    func wantsEvent(_ method: String) -> Bool {
+        filterLock.lock()
+        defer { filterLock.unlock() }
+        guard let filter = eventFilter else {
+            return true
+        }
+        return filter.contains(method)
     }
 
     func send(_ message: RPCMessage) {
@@ -251,14 +272,32 @@ final class VMProtoUDSServer {
                 continue
             }
 
-            let response = dispatch(method: method, params: request.params, id: request.id)
-            if request.id != nil {
-                client.send(response)
+            // Dispatch RPC execution concurrently so long-running `exec` calls never
+            // block concurrent `kill`, `fsRead`, `fsWrite`, or status calls on the same UDS.
+            let reqID = request.id
+            let reqParams = request.params
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let response = self.dispatch(client: client, method: method, params: reqParams, id: reqID)
+                if reqID != nil {
+                    client.send(response)
+                }
             }
         }
     }
 
-    private func dispatch(method: String, params: JSONValue?, id: JSONValue?) -> RPCMessage {
+    private static func resolveExecTimeoutSeconds(from params: JSONValue?) -> TimeInterval {
+        let requestedMs = params?.objectValue?["timeoutMs"]?.intValue ?? VMProtoConstants.defaultExecTimeoutMs
+        let effectiveMs: Int
+        if requestedMs <= 0 {
+            effectiveMs = VMProtoConstants.defaultExecTimeoutMs
+        } else {
+            effectiveMs = min(requestedMs, VMProtoConstants.maxExecTimeoutMs)
+        }
+        return TimeInterval(effectiveMs) / 1000.0 + 10.0
+    }
+
+    private func dispatch(client: ClientConnection, method: String, params: JSONValue?, id: JSONValue?) -> RPCMessage {
         do {
             let result: JSONValue
             switch method {
@@ -286,8 +325,24 @@ final class VMProtoUDSServer {
                 let mount = try decodeParams(MountPathParams.self, from: params)
                 result = try controller.mountPath(mount)
 
+            case "subscribeEvents":
+                let events = params?.objectValue?["events"]?.arrayValue?.compactMap { $0.stringValue }
+                client.setEventFilter(events)
+                result = .object(["subscribed": .bool(true)])
+
+            case "diagnostics", "status":
+                result = controller.diagnostics()
+
+            // One-shot bounded command execution inside Linux guest: dynamically size
+            // vsock wait timeout from `params.timeoutMs` (+ 10s grace).
+            case "exec":
+                let timeoutSec = Self.resolveExecTimeoutSeconds(from: params)
+                result = try controller.forwardToGuest(method: method, params: params, timeoutSec: timeoutSec)
+
             // Methods executed inside the Linux guest by navis-guestd over AF_VSOCK
-            case "spawn",
+            case "fsRead",
+                 "fsWrite",
+                 "spawn",
                  "writeStdin",
                  "kill",
                  "isProcessRunning",
@@ -308,8 +363,8 @@ final class VMProtoUDSServer {
             return RPCMessage.response(id: id, result: result)
         } catch let protoErr as VMProtoError {
             switch protoErr {
-            case .rpcError(let code, let message):
-                return RPCMessage.failure(id: id, code: code, message: message)
+            case .rpcError(let code, let message, let data):
+                return RPCMessage.failure(id: id, code: code, message: message, data: data)
             default:
                 return RPCMessage.failure(id: id, code: RPCErrorCode.internalError, message: protoErr.description)
             }
@@ -328,6 +383,9 @@ final class VMProtoUDSServer {
         clientsLock.unlock()
 
         for client in snapshot {
+            if let method = notification.method, !client.wantsEvent(method) {
+                continue
+            }
             client.send(notification)
         }
     }
@@ -336,12 +394,12 @@ final class VMProtoUDSServer {
 // MARK: - Entrypoint
 
 func defaultSocketPath() -> String {
-    let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-    if let base = appSupport?.appendingPathComponent("Navis", isDirectory: true) {
-        return base.appendingPathComponent("navis-vm-darwin.sock").path
-    }
-    return URL(fileURLWithPath: NSTemporaryDirectory())
-        .appendingPathComponent("navis-vm-darwin.sock").path
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    return home
+        .appendingPathComponent(".navis", isDirectory: true)
+        .appendingPathComponent("run", isDirectory: true)
+        .appendingPathComponent("navis-vm-darwin.sock")
+        .path
 }
 
 func printUsage() {
@@ -352,7 +410,7 @@ func printUsage() {
       navis-vm-darwin [--socket <path>] [--version] [--help]
 
     Options:
-      --socket <path>   Unix Domain Socket path (default: ~/Library/Application Support/Navis/navis-vm-darwin.sock)
+      --socket <path>   Unix Domain Socket path (default: ~/.navis/run/navis-vm-darwin.sock)
       --version         Print version and exit
       --help            Show this help message
     """

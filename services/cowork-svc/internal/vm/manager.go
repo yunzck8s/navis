@@ -169,6 +169,27 @@ func (m *Manager) HandleRPC(ctx context.Context, method string, params json.RawM
 		}
 		return m.Spawn(ctx, p)
 
+	case vmproto.MethodExec:
+		var p vmproto.ExecParams
+		if err := unmarshalRequiredParams(params, &p); err != nil {
+			return nil, err
+		}
+		return m.Exec(ctx, p)
+
+	case vmproto.MethodFSRead:
+		var p vmproto.FSReadParams
+		if err := unmarshalRequiredParams(params, &p); err != nil {
+			return nil, err
+		}
+		return m.FSRead(ctx, p)
+
+	case vmproto.MethodFSWrite:
+		var p vmproto.FSWriteParams
+		if err := unmarshalRequiredParams(params, &p); err != nil {
+			return nil, err
+		}
+		return m.FSWrite(ctx, p)
+
 	case vmproto.MethodWriteStdin:
 		var p vmproto.WriteStdinParams
 		if err := unmarshalRequiredParams(params, &p); err != nil {
@@ -839,6 +860,30 @@ func (m *Manager) requireGuestPeer() (*vmproto.Peer, error) {
 	return m.guestPeer, nil
 }
 
+func (m *Manager) injectProxyEnv(base map[string]string) map[string]string {
+	proxyCfg := m.network.ProxyConfig()
+	if proxyCfg.HTTPProxy == "" && proxyCfg.HTTPSProxy == "" && proxyCfg.NoProxy == "" {
+		return base
+	}
+	env := make(map[string]string, len(base)+6)
+	for k, v := range base {
+		env[k] = v
+	}
+	if proxyCfg.HTTPProxy != "" && env["HTTP_PROXY"] == "" && env["http_proxy"] == "" {
+		env["HTTP_PROXY"] = proxyCfg.HTTPProxy
+		env["http_proxy"] = proxyCfg.HTTPProxy
+	}
+	if proxyCfg.HTTPSProxy != "" && env["HTTPS_PROXY"] == "" && env["https_proxy"] == "" {
+		env["HTTPS_PROXY"] = proxyCfg.HTTPSProxy
+		env["https_proxy"] = proxyCfg.HTTPSProxy
+	}
+	if proxyCfg.NoProxy != "" && env["NO_PROXY"] == "" && env["no_proxy"] == "" {
+		env["NO_PROXY"] = proxyCfg.NoProxy
+		env["no_proxy"] = proxyCfg.NoProxy
+	}
+	return env
+}
+
 // Spawn launches a subprocess inside the Cowork guest via navis-guestd.
 func (m *Manager) Spawn(ctx context.Context, p vmproto.SpawnParams) (vmproto.SpawnResult, error) {
 	if p.Command == "" {
@@ -853,26 +898,7 @@ func (m *Manager) Spawn(ctx context.Context, p vmproto.SpawnParams) (vmproto.Spa
 	}
 
 	// Inject cached host proxy env vars if caller did not explicitly override them.
-	proxyCfg := m.network.ProxyConfig()
-	if proxyCfg.HTTPProxy != "" || proxyCfg.HTTPSProxy != "" || proxyCfg.NoProxy != "" {
-		env := make(map[string]string, len(p.Env)+3)
-		for k, v := range p.Env {
-			env[k] = v
-		}
-		if proxyCfg.HTTPProxy != "" && env["HTTP_PROXY"] == "" && env["http_proxy"] == "" {
-			env["HTTP_PROXY"] = proxyCfg.HTTPProxy
-			env["http_proxy"] = proxyCfg.HTTPProxy
-		}
-		if proxyCfg.HTTPSProxy != "" && env["HTTPS_PROXY"] == "" && env["https_proxy"] == "" {
-			env["HTTPS_PROXY"] = proxyCfg.HTTPSProxy
-			env["https_proxy"] = proxyCfg.HTTPSProxy
-		}
-		if proxyCfg.NoProxy != "" && env["NO_PROXY"] == "" && env["no_proxy"] == "" {
-			env["NO_PROXY"] = proxyCfg.NoProxy
-			env["no_proxy"] = proxyCfg.NoProxy
-		}
-		p.Env = env
-	}
+	p.Env = m.injectProxyEnv(p.Env)
 
 	var res vmproto.SpawnResult
 	if err := peer.Call(ctx, vmproto.MethodSpawn, p, &res); err != nil {
@@ -882,6 +908,67 @@ func (m *Manager) Spawn(ctx context.Context, p vmproto.SpawnParams) (vmproto.Spa
 		m.mu.Lock()
 		m.activeProcesses[res.ProcessID] = struct{}{}
 		m.mu.Unlock()
+	}
+	return res, nil
+}
+
+// Exec executes a bounded one-shot command inside the Cowork guest via navis-guestd.
+func (m *Manager) Exec(ctx context.Context, p vmproto.ExecParams) (vmproto.ExecResult, error) {
+	if p.Command == "" {
+		return vmproto.ExecResult{}, &vmproto.RPCError{
+			Code:    vmproto.ErrCodeInvalidParams,
+			Message: "command is required",
+		}
+	}
+	peer, err := m.requireGuestPeer()
+	if err != nil {
+		return vmproto.ExecResult{}, err
+	}
+
+	// Inject cached host proxy env vars if caller did not explicitly override them.
+	p.Env = m.injectProxyEnv(p.Env)
+
+	var res vmproto.ExecResult
+	if err := peer.Call(ctx, vmproto.MethodExec, p, &res); err != nil {
+		return vmproto.ExecResult{}, err
+	}
+	return res, nil
+}
+
+// FSRead reads a file inside the Cowork guest /sessions/ tree via navis-guestd.
+func (m *Manager) FSRead(ctx context.Context, p vmproto.FSReadParams) (vmproto.FSReadResult, error) {
+	if p.Path == "" {
+		return vmproto.FSReadResult{}, &vmproto.RPCError{
+			Code:    vmproto.ErrCodeInvalidParams,
+			Message: "path is required",
+		}
+	}
+	peer, err := m.requireGuestPeer()
+	if err != nil {
+		return vmproto.FSReadResult{}, err
+	}
+	var res vmproto.FSReadResult
+	if err := peer.Call(ctx, vmproto.MethodFSRead, p, &res); err != nil {
+		return vmproto.FSReadResult{}, err
+	}
+	return res, nil
+}
+
+// FSWrite writes a file inside the Cowork guest /sessions/ tree via navis-guestd.
+func (m *Manager) FSWrite(ctx context.Context, p vmproto.FSWriteParams) (vmproto.FSWriteResult, error) {
+	if p.Path == "" {
+		return vmproto.FSWriteResult{}, &vmproto.RPCError{
+			Code:    vmproto.ErrCodeInvalidParams,
+			Message: "path is required",
+		}
+	}
+	peer, err := m.requireGuestPeer()
+	if err != nil {
+		return vmproto.FSWriteResult{}, err
+	}
+	var res vmproto.FSWriteResult
+	if err := peer.Call(ctx, vmproto.MethodFSWrite, p, &res); err != nil {
+		return vmproto.FSWriteResult{}, err
 	}
 	return res, nil
 }

@@ -4,9 +4,16 @@ import {
   AppSettingsSchema,
   ApprovalDecideRequestSchema,
   ApprovalRequestSchema,
+  AuthHeaderModeSchema,
+  CompactSessionRequestSchema,
+  CompactSessionResultSchema,
   CoworkEventSchema,
+  CoworkSessionSchema,
+  CreateScheduleRequestSchema,
   DEFAULT_APP_SETTINGS,
   EIPC_CHANNELS,
+  FetchProfileModelsResultSchema,
+  GatewayStatusSchema,
   K8sActionRequestSchema,
   K8sActiveContextSchema,
   K8sApplyYamlRequestSchema,
@@ -41,8 +48,11 @@ import {
   K8sStreamLeaseSchema,
   K8sWsClientFrameSchema,
   K8sWsServerFrameSchema,
+  ModelProtocolSchema,
+  ModelTrackSchema,
   PendingApprovalSchema,
   PermissionModeSchema,
+  ScheduleItemSchema,
   SetExecutionModeRequestSchema,
   SetThinkingConfigRequestSchema,
   StorageBreakdownSchema,
@@ -72,12 +82,20 @@ describe("@navis/ipc-contract", () => {
     expect(EIPC_CHANNELS.cowork.setThinkingConfig).toBe(
       "$eipc_message$_navis.cowork_$_setThinkingConfig",
     );
+    expect(EIPC_CHANNELS.cowork.compactSession).toBe(
+      "$eipc_message$_navis.cowork_$_compactSession",
+    );
+    expect(EIPC_CHANNELS.models.getGatewayStatus).toBe(
+      "$eipc_message$_navis.models_$_getGatewayStatus",
+    );
+    expect("triggerOfficialLogin" in EIPC_CHANNELS.models).toBe(false);
+    expect("getAuthStatus" in EIPC_CHANNELS.models).toBe(false);
   });
 
-  it("validates all 13 discriminated CoworkEvent types", () => {
+  it("validates all 15 discriminated CoworkEvent types", () => {
     const base = { sessionId: "sess-1", timestamp: "2026-12-13T10:00:00.000Z" };
     const samples = [
-      { ...base, type: "session.init", harness: "claude", model: "claude-sonnet-4-5", mcpStatus: "connected" },
+      { ...base, type: "session.init", provider: "anthropic", model: "claude-sonnet-4-5", mcpStatus: "connected" },
       { ...base, type: "text.delta", delta: "hello" },
       { ...base, type: "thinking.delta", delta: "reasoning..." },
       { ...base, type: "tool.call", toolId: "tu-1", toolName: "Read", input: { file_path: "/sessions/1/uploads/a.txt" } },
@@ -126,7 +144,135 @@ describe("@navis/ipc-contract", () => {
     for (const s of samples) {
       const parsed = CoworkEventSchema.safeParse(s);
       expect(parsed.success, `Failed event: ${s.type}`).toBe(true);
+      if (s.type === "session.init" && parsed.success && parsed.data.type === "session.init") {
+        expect(parsed.data.engine).toBe("ai-sdk");
+      }
     }
+  });
+
+  it("validates AI SDK v6 model protocols, gateway status, compaction, and strips legacy CLI fields", () => {
+    expect(ModelTrackSchema.safeParse("api-key").success).toBe(true);
+    expect(ModelTrackSchema.safeParse("external-gateway").success).toBe(true);
+    expect(ModelTrackSchema.safeParse("subscription").success).toBe(false);
+
+    for (const proto of ["anthropic", "openai-chat", "openai-responses", "google"]) {
+      expect(ModelProtocolSchema.safeParse(proto).success).toBe(true);
+    }
+    expect(ModelProtocolSchema.safeParse("cli-native").success).toBe(false);
+
+    expect(AuthHeaderModeSchema.safeParse("x-goog-api-key").success).toBe(true);
+
+    expect(
+      GatewayStatusSchema.parse({
+        opsDaemonConnected: true,
+        opsDaemonAddr: "127.0.0.1:41234",
+      }).opsDaemonConnected,
+    ).toBe(true);
+
+    expect(
+      CompactSessionRequestSchema.safeParse({ sessionId: "sess-1" }).success,
+    ).toBe(true);
+    expect(
+      CompactSessionRequestSchema.safeParse({ sessionId: "" }).success,
+    ).toBe(false);
+    expect(
+      CompactSessionResultSchema.parse({
+        ok: true,
+        compacted: true,
+        beforeTokens: 120000,
+        afterTokens: 28000,
+        summary: "Condensed history",
+      }).compacted,
+    ).toBe(true);
+
+    expect(
+      FetchProfileModelsResultSchema.safeParse({
+        ok: true,
+        source: "codex-app-server",
+        models: [],
+        latencyMs: 12,
+        message: "legacy",
+      }).success,
+    ).toBe(false);
+
+    const scheduleReq = CreateScheduleRequestSchema.parse({
+      name: "Nightly check",
+      cron: "0 2 * * *",
+      prompt: "Check cluster health",
+      model: "gemini-2.5-pro",
+      harness: "claude",
+    });
+    expect(scheduleReq.profileId).toBeUndefined();
+    expect(scheduleReq.model).toBe("gemini-2.5-pro");
+    expect("harness" in scheduleReq).toBe(false);
+
+    const legacySchedule = ScheduleItemSchema.parse({
+      id: "sch-1",
+      name: "Legacy",
+      cron: "0 * * * *",
+      prompt: "Run check",
+      profileId: "anthropic-direct",
+      harness: "claude",
+      enabled: true,
+      createdAt: "2026-12-15T00:00:00.000Z",
+    });
+    expect("harness" in legacySchedule).toBe(false);
+
+    const legacySettings = AppSettingsSchema.parse({
+      claudeBinPath: "/usr/local/bin/claude",
+      codexBinPath: "/usr/local/bin/codex",
+    });
+    expect("claudeBinPath" in legacySettings).toBe(false);
+    expect("codexBinPath" in legacySettings).toBe(false);
+
+    const legacySession = CoworkSessionSchema.parse({
+      id: "sess-legacy",
+      title: "Legacy session",
+      harness: "claude",
+      cliSessionId: "cli-123",
+      profileId: "anthropic-direct",
+      model: "claude-sonnet-4-5",
+      permissionMode: "auto",
+      executionMode: "local",
+      status: "idle",
+      pendingApprovals: 0,
+      mountCount: 0,
+      outputCount: 0,
+      updatedAt: "2026-12-15T00:00:00.000Z",
+      createdAt: "2026-12-15T00:00:00.000Z",
+      workspaceDir: "/tmp/sess-legacy",
+      uploads: [],
+      mounts: [],
+      outputs: [],
+      timeline: [
+        {
+          id: "init-1",
+          kind: "session_init",
+          harness: "claude",
+          cliSessionId: "cli-123",
+          model: "claude-sonnet-4-5",
+          mcpStatus: "connected",
+          timestamp: "2026-12-15T00:00:00.000Z",
+        },
+      ],
+    });
+    expect("harness" in legacySession).toBe(false);
+    expect("cliSessionId" in legacySession).toBe(false);
+
+    const approvalWithToolCall = PendingApprovalSchema.parse({
+      id: "ap-2",
+      sessionId: "sess-1",
+      requestId: "req-2",
+      toolCallId: "tc-99",
+      kind: "can_use_tool",
+      toolName: "Bash",
+      title: "Run command",
+      summary: "git status",
+      input: { command: "git status" },
+      riskLevel: "medium",
+      createdAt: "2026-12-15T00:00:00.000Z",
+    });
+    expect(approvalWithToolCall.toolCallId).toBe("tc-99");
   });
 
   it("rejects invalid approval decisions and malformed execution mode consent", () => {

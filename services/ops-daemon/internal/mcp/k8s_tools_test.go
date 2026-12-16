@@ -408,7 +408,7 @@ func invokeMCP(t *testing.T, handler http.Handler, sessID, method string, params
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	var out map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	_ = decodeMCPHTTPResponse(rec.Header().Get("Content-Type"), rec.Body.Bytes(), &out)
 	return rec.Code, out
 }
 

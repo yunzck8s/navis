@@ -1,8 +1,8 @@
 import type {
-  AuthStatus,
   ModelCapabilitySpec,
   ModelCapabilityTag,
   ModelProfile,
+  ModelProtocol,
   ModelTrack,
   MountMode,
   PermissionMode,
@@ -19,30 +19,12 @@ import type {
  * to appear in the Cowork chat model dropdown.
  *
  * Rules:
- * - `subscription`: requires official CLI login (`claude` or `codex`) AND not
- *   explicitly disabled by the user (`profile.hasApiKey !== false`).
  * - `api-key`: requires saved API key (`hasApiKey === true`) OR explicitly
  *   saved by the user (`!isPreset`). Keyless presets (`authHeader === "none"`,
  *   e.g. Ollama) are considered configured only once saved (`!isPreset`).
  * - `external-gateway`: requires `!isPreset` OR `hasApiKey === true`.
  */
-export function isProfileConfigured(
-  profile: ModelProfile,
-  authStatus: AuthStatus | null,
-): boolean {
-  if (profile.track === "subscription") {
-    if (profile.hasApiKey === false) {
-      return false;
-    }
-    if (profile.harness === "claude") {
-      return Boolean(authStatus?.claude.authenticated);
-    }
-    if (profile.harness === "codex") {
-      return Boolean(authStatus?.codex.authenticated);
-    }
-    return false;
-  }
-
+export function isProfileConfigured(profile: ModelProfile): boolean {
   if (profile.track === "api-key") {
     if (profile.authHeader === "none") {
       return !profile.isPreset;
@@ -56,9 +38,8 @@ export function isProfileConfigured(
 
 export function getConfiguredProfiles(
   profiles: ModelProfile[],
-  authStatus: AuthStatus | null,
 ): ModelProfile[] {
-  return profiles.filter((profile) => isProfileConfigured(profile, authStatus));
+  return profiles.filter((profile) => isProfileConfigured(profile));
 }
 
 /* -------------------------------------------------------------------------- */
@@ -73,18 +54,6 @@ interface ProfileZhMeta {
 }
 
 const PROFILE_ZH_META: Record<string, ProfileZhMeta> = {
-  "claude-subscription": {
-    name: "Claude Pro / Max 官方订阅",
-    shortName: "Claude 订阅",
-    description: "通过本机 Claude Code CLI 官方登录直连，无需提取或保存密钥。",
-    badge: "官方 CLI",
-  },
-  "chatgpt-codex-subscription": {
-    name: "ChatGPT Plus / Pro 官方订阅",
-    shortName: "Codex 订阅",
-    description: "通过本机 Codex CLI 官方登录直连，适合代码与自动化任务。",
-    badge: "官方 CLI",
-  },
   "anthropic-api": {
     name: "Anthropic API",
     shortName: "Anthropic API",
@@ -94,6 +63,11 @@ const PROFILE_ZH_META: Record<string, ProfileZhMeta> = {
     name: "OpenAI API",
     shortName: "OpenAI API",
     description: "直连 OpenAI 官方平台 API Key，支持 GPT-5 与 o4-mini 系列。",
+  },
+  "google-gemini": {
+    name: "Google Gemini",
+    shortName: "Google Gemini",
+    description: "直连 Google Gemini 原生 API，支持 Gemini 2.5 / 3 系列深度思考与百万级上下文。",
   },
   deepseek: {
     name: "DeepSeek",
@@ -136,6 +110,11 @@ const PROFILE_ZH_META: Record<string, ProfileZhMeta> = {
     description: "连接本机 Ollama 或 vLLM 服务，零云端费用离线推理。",
     badge: "本地部署",
   },
+  "external-gateway": {
+    name: "自定义聚合网关",
+    shortName: "外部网关",
+    description: "兼容 CLIProxyAPI、LiteLLM、New API、CC Switch 等自建代理网关。",
+  },
   "external-gateway-default": {
     name: "自定义聚合网关",
     shortName: "外部网关",
@@ -168,8 +147,6 @@ export function getProfileBadge(profile: ModelProfile): string | undefined {
 
 export function getTrackLabel(track: ModelTrack): string {
   switch (track) {
-    case "subscription":
-      return "官方订阅";
     case "api-key":
       return "API 密钥";
     case "external-gateway":
@@ -179,14 +156,14 @@ export function getTrackLabel(track: ModelTrack): string {
 
 export function getProtocolLabel(protocol: ModelProfile["protocol"]): string {
   switch (protocol) {
-    case "cli-native":
-      return "原生 CLI";
     case "anthropic":
       return "Anthropic 协议";
     case "openai-chat":
       return "OpenAI Chat";
     case "openai-responses":
       return "OpenAI Responses";
+    case "google":
+      return "Google Gemini";
   }
 }
 
@@ -743,6 +720,36 @@ export function formatToolAction(
         category: "task",
       };
     }
+    case "ask_user": {
+      const question =
+        typeof obj?.title === "string"
+          ? truncateInline(obj.title, 44)
+          : typeof obj?.question === "string"
+            ? truncateInline(obj.question, 44)
+            : typeof obj?.prompt === "string"
+              ? truncateInline(obj.prompt, 44)
+              : undefined;
+      return {
+        label: "向用户追问",
+        liveLabel: question ? `等待用户确认：${question}` : "正在等待用户确认…",
+        detail: question,
+        category: "other",
+      };
+    }
+    case "stop_task": {
+      const taskId =
+        typeof obj?.taskId === "string"
+          ? obj.taskId
+          : typeof obj?.task_id === "string"
+            ? obj.task_id
+            : undefined;
+      return {
+        label: "停止子任务",
+        liveLabel: "正在停止子任务…",
+        detail: taskId,
+        category: "task",
+      };
+    }
     default: {
       const desc = extractCleanDescription(obj);
       const label = `调用工具 · ${clean}`;
@@ -949,7 +956,19 @@ export const PROVIDER_REGION_ENDPOINTS: Record<string, RegionEndpointOption[]> =
   ],
 };
 
-export type EditableProtocol = "anthropic" | "openai-chat" | "openai-responses";
+export type EditableProtocol = ModelProtocol;
+
+function isGoogleNativeBaseUrl(norm: string): boolean {
+  if (norm.includes("generativelanguage.googleapis.com")) {
+    return !norm.includes("/openai");
+  }
+  return (
+    norm.endsWith("/v1beta") ||
+    norm.includes("/v1beta/models") ||
+    norm.includes(":generatecontent") ||
+    norm.includes(":streamgeneratecontent")
+  );
+}
 
 export function inferProtocolFromBaseUrl(
   rawUrl: string,
@@ -959,7 +978,10 @@ export function inferProtocolFromBaseUrl(
   if (norm.endsWith("/anthropic") || norm.endsWith("/anthropic/v1")) {
     return "anthropic";
   }
-  if (norm.endsWith("/v1") && current === "anthropic") {
+  if (isGoogleNativeBaseUrl(norm)) {
+    return "google";
+  }
+  if (norm.endsWith("/v1") && (current === "anthropic" || current === "google")) {
     return "openai-chat";
   }
   return current;
@@ -973,13 +995,16 @@ export function detectProtocolUrlMismatch(
   if (!norm) return null;
   if (
     (norm.endsWith("/anthropic") || norm.endsWith("/anthropic/v1")) &&
-    (protocol === "openai-chat" || protocol === "openai-responses")
+    protocol !== "anthropic"
   ) {
-    return "当前接口地址为 Anthropic 兼容端点（/anthropic），建议将协议切换为 Anthropic Messages（anthropic），否则网关会拼接 /chat/completions 导致 404。";
+    return "当前接口地址为 Anthropic 兼容端点（/anthropic），建议将协议切换为 Anthropic Messages（anthropic），否则网关请求路径将不匹配。";
+  }
+  if (isGoogleNativeBaseUrl(norm) && protocol !== "google") {
+    return "当前接口地址为 Google Gemini 原生端点（/v1beta），建议将协议切换为 Google Gemini（google），否则请求路径与鉴权头将不匹配。";
   }
   if (
     (norm.endsWith("/chat/completions") || norm.endsWith("/responses")) &&
-    protocol === "anthropic"
+    (protocol === "anthropic" || protocol === "google")
   ) {
     return "当前接口地址指向 OpenAI 端点（/chat/completions 或 /responses），建议将协议切换为 OpenAI Chat / Responses。";
   }

@@ -13,6 +13,8 @@ enum VMProtoConstants {
     static let defaultNetworkVsockPort: UInt32 = 49153
     static let defaultSharedTag = "navis-host"
     static let daemonVersion = "0.1.0"
+    static let defaultExecTimeoutMs = 30_000
+    static let maxExecTimeoutMs = 300_000
 }
 
 enum VMProtoError: Error, CustomStringConvertible {
@@ -20,7 +22,7 @@ enum VMProtoError: Error, CustomStringConvertible {
     case unexpectedEOF
     case ioError(Int32, String)
     case invalidJSON(String)
-    case rpcError(code: Int, message: String)
+    case rpcError(code: Int, message: String, data: JSONValue? = nil)
 
     var description: String {
         switch self {
@@ -32,7 +34,7 @@ enum VMProtoError: Error, CustomStringConvertible {
             return "\(context): errno=\(code) (\(String(cString: strerror(code))))"
         case .invalidJSON(let detail):
             return "invalid vmproto JSON: \(detail)"
-        case .rpcError(let code, let message):
+        case .rpcError(let code, let message, _):
             return "rpc error (\(code)): \(message)"
         }
     }
@@ -189,6 +191,11 @@ enum JSONValue: Codable, Equatable, @unchecked Sendable {
         return nil
     }
 
+    var arrayValue: [JSONValue]? {
+        if case .array(let arr) = self { return arr }
+        return nil
+    }
+
     var stringValue: String? {
         if case .string(let s) = self { return s }
         return nil
@@ -200,8 +207,14 @@ enum JSONValue: Codable, Equatable, @unchecked Sendable {
     }
 
     var intValue: Int? {
-        if case .int(let i) = self { return Int(i) }
-        return nil
+        switch self {
+        case .int(let i):
+            return Int(i)
+        case .double(let d):
+            return Int(exactly: d)
+        default:
+            return nil
+        }
     }
 }
 
@@ -268,20 +281,39 @@ struct VMConfigureParams: Codable {
 
 /// Typed `mountPath` RPC parameters (`mode`: `"ro" | "rw" | "rwd" | "off"`).
 struct MountPathParams: Codable {
-    let hostPath: String
+    let sessionId: String?
+    let shareName: String?
+    let hostPath: String?
     let guestPath: String?
     let name: String?
     let mode: String
+    let hideGlobs: [String]?
     let hidePatterns: [String]?
 
-    var shareName: String {
+    var resolvedShareName: String {
+        if let explicit = shareName, !explicit.isEmpty {
+            return explicit
+        }
         if let explicit = name, !explicit.isEmpty {
             return explicit
         }
         if let gp = guestPath, !gp.isEmpty {
             return URL(fileURLWithPath: gp).lastPathComponent
         }
-        return URL(fileURLWithPath: hostPath).lastPathComponent
+        if let hp = hostPath, !hp.isEmpty {
+            return URL(fileURLWithPath: hp).lastPathComponent
+        }
+        return ""
+    }
+
+    var resolvedHideGlobs: [String]? {
+        if let globs = hideGlobs, !globs.isEmpty {
+            return globs
+        }
+        if let patterns = hidePatterns, !patterns.isEmpty {
+            return patterns
+        }
+        return nil
     }
 }
 
@@ -291,10 +323,17 @@ enum RPCErrorCode {
     static let methodNotFound = -32601
     static let invalidParams = -32602
     static let internalError = -32603
-    static let vmNotConfigured = -32001
-    static let vmNotRunning = -32002
-    static let guestNotConnected = -32003
-    static let pathBlocked = -32004
+
+    static let unauthorized = -32001
+    static let vmNotConfigured = -32010
+    static let vmNotRunning = -32010
+    static let bundleMissing = -32011
+    static let systemDriveBlocked = -32020
+    static let deleteBlocked = -32021
+    static let readOnly = -32022
+    static let pathBlocked = -32023
+    static let processNotFound = -32030
+    static let guestNotConnected = -32040
 }
 
 func decodeParams<T: Decodable>(_ type: T.Type, from value: JSONValue?) throws -> T {

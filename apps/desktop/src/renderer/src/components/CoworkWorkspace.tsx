@@ -829,8 +829,7 @@ export function CoworkWorkspace() {
                   case "error": {
                     const isModelHint =
                       block.entry.message.includes("模型") ||
-                      block.entry.message.includes("密钥") ||
-                      block.entry.message.includes("订阅");
+                      block.entry.message.includes("密钥");
                     return (
                       <div
                         key={block.entry.id}

@@ -273,6 +273,7 @@ func TestEndToEndNamedPipeManagerMockHvSocketAndEventForwarding(t *testing.T) {
 	var guestMu sync.Mutex
 	guestMethodsCalled := map[string]int{}
 	var lastSpawnEnv map[string]string
+	var lastExecEnv map[string]string
 	var mountedModes []vmproto.MountMode
 
 	mockTransport := newMockHVSockTransport(func(gp *vmproto.Peer) vmproto.Handler {
@@ -345,6 +346,45 @@ func TestEndToEndNamedPipeManagerMockHvSocketAndEventForwarding(t *testing.T) {
 				var p vmproto.SyncTimeParams
 				_ = json.Unmarshal(params, &p)
 				return vmproto.SyncTimeResult{Synced: true, GuestUnixNano: p.UnixNano, DriftMs: 2}, nil
+
+			case vmproto.MethodExec:
+				var p vmproto.ExecParams
+				_ = json.Unmarshal(params, &p)
+				guestMu.Lock()
+				lastExecEnv = p.Env
+				guestMu.Unlock()
+				if p.Cwd == "/run/navis/9p/workspace" {
+					return nil, &vmproto.RPCError{Code: vmproto.ErrCodePathBlocked, Message: "blocked 9p path"}
+				}
+				return vmproto.ExecResult{
+					ExitCode:   0,
+					Stdout:     "exec-ok:" + p.Command,
+					Stderr:     "",
+					DurationMs: 5,
+				}, nil
+
+			case vmproto.MethodFSRead:
+				var p vmproto.FSReadParams
+				_ = json.Unmarshal(params, &p)
+				if p.Path == "/mnt/host/workspace/secret" {
+					return nil, &vmproto.RPCError{Code: vmproto.ErrCodePathBlocked, Message: "blocked virtiofs path"}
+				}
+				return vmproto.FSReadResult{
+					Content:   "file-body",
+					Encoding:  "utf8",
+					SizeBytes: 9,
+				}, nil
+
+			case vmproto.MethodFSWrite:
+				var p vmproto.FSWriteParams
+				_ = json.Unmarshal(params, &p)
+				if p.Path == "/sessions/s1/mnt/ro/readonly.txt" {
+					return nil, &vmproto.RPCError{Code: vmproto.ErrCodeReadOnly, Message: "read-only filesystem"}
+				}
+				return vmproto.FSWriteResult{
+					Path:         p.Path,
+					BytesWritten: len(p.Content),
+				}, nil
 
 			default:
 				return nil, &vmproto.RPCError{Code: vmproto.ErrCodeMethodNotFound, Message: "unknown: " + method}
@@ -563,6 +603,63 @@ func TestEndToEndNamedPipeManagerMockHvSocketAndEventForwarding(t *testing.T) {
 		Signal:    "SIGTERM",
 	}, &killRes); err != nil || !killRes.Killed {
 		t.Fatalf("kill: res=%+v err=%v", killRes, err)
+	}
+
+	// 8b. exec + fsRead + fsWrite forwarding (with proxy env injection and RPC error passthrough)
+	var execRes vmproto.ExecResult
+	if err := client.Call(ctx, vmproto.MethodExec, vmproto.ExecParams{
+		SessionID: "sess-e2e",
+		Command:   "rg",
+		Args:      []string{"--version"},
+		Cwd:       "/sessions/sess-e2e/mnt/workspace",
+		TimeoutMs: 5000,
+	}, &execRes); err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if execRes.ExitCode != 0 || execRes.Stdout != "exec-ok:rg" {
+		t.Fatalf("unexpected execRes: %+v", execRes)
+	}
+	guestMu.Lock()
+	if lastExecEnv["HTTP_PROXY"] != "http://127.0.0.1:7890" {
+		guestMu.Unlock()
+		t.Fatalf("expected HTTP_PROXY injected into exec env, got %+v", lastExecEnv)
+	}
+	guestMu.Unlock()
+
+	err = client.Call(ctx, vmproto.MethodExec, vmproto.ExecParams{
+		Command: "ls",
+		Cwd:     "/run/navis/9p/workspace",
+	}, &execRes)
+	if !errors.As(err, &rpcErr) || rpcErr.Code != vmproto.ErrCodePathBlocked {
+		t.Fatalf("expected ErrCodePathBlocked from exec, got %v", err)
+	}
+
+	var readRes vmproto.FSReadResult
+	if err := client.Call(ctx, vmproto.MethodFSRead, vmproto.FSReadParams{
+		Path: "/sessions/sess-e2e/mnt/workspace/README.md",
+	}, &readRes); err != nil || readRes.Content != "file-body" {
+		t.Fatalf("fsRead: res=%+v err=%v", readRes, err)
+	}
+	err = client.Call(ctx, vmproto.MethodFSRead, vmproto.FSReadParams{
+		Path: "/mnt/host/workspace/secret",
+	}, &readRes)
+	if !errors.As(err, &rpcErr) || rpcErr.Code != vmproto.ErrCodePathBlocked {
+		t.Fatalf("expected ErrCodePathBlocked from fsRead, got %v", err)
+	}
+
+	var writeRes vmproto.FSWriteResult
+	if err := client.Call(ctx, vmproto.MethodFSWrite, vmproto.FSWriteParams{
+		Path:    "/sessions/sess-e2e/mnt/workspace/out.txt",
+		Content: "hello-vm",
+	}, &writeRes); err != nil || writeRes.BytesWritten != 8 {
+		t.Fatalf("fsWrite: res=%+v err=%v", writeRes, err)
+	}
+	err = client.Call(ctx, vmproto.MethodFSWrite, vmproto.FSWriteParams{
+		Path:    "/sessions/s1/mnt/ro/readonly.txt",
+		Content: "x",
+	}, &writeRes)
+	if !errors.As(err, &rpcErr) || rpcErr.Code != vmproto.ErrCodeReadOnly {
+		t.Fatalf("expected ErrCodeReadOnly from fsWrite, got %v", err)
 	}
 
 	// 9. syncTime

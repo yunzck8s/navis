@@ -17,9 +17,6 @@ export function normalizePermissionMode(raw: unknown): PermissionMode {
   return "auto";
 }
 
-export const HarnessKindSchema = z.enum(["claude", "codex"]);
-export type HarnessKind = z.infer<typeof HarnessKindSchema>;
-
 export const ExecutionModeSchema = z.enum(["vm", "local"]);
 export type ExecutionMode = z.infer<typeof ExecutionModeSchema>;
 
@@ -31,14 +28,23 @@ export const ApprovalDecisionSchema = z.enum([
 ]);
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
 
-export const ModelTrackSchema = z.enum([
-  "subscription",
-  "api-key",
-  "external-gateway",
-]);
+export const ModelTrackSchema = z.enum(["api-key", "external-gateway"]);
 export type ModelTrack = z.infer<typeof ModelTrackSchema>;
 
-export const AuthHeaderModeSchema = z.enum(["bearer", "x-api-key", "none"]);
+export const ModelProtocolSchema = z.enum([
+  "anthropic",
+  "openai-chat",
+  "openai-responses",
+  "google",
+]);
+export type ModelProtocol = z.infer<typeof ModelProtocolSchema>;
+
+export const AuthHeaderModeSchema = z.enum([
+  "bearer",
+  "x-api-key",
+  "x-goog-api-key",
+  "none",
+]);
 export type AuthHeaderMode = z.infer<typeof AuthHeaderModeSchema>;
 
 export const ThinkingEffortLevelSchema = z.enum([
@@ -178,9 +184,9 @@ export const TimelineEntrySchema = z.discriminatedUnion("kind", [
   z.object({
     id: z.string(),
     kind: z.literal("session_init"),
-    harness: HarnessKindSchema,
+    engine: z.string().optional(),
+    provider: z.string().optional(),
     model: z.string(),
-    cliSessionId: z.string().optional(),
     mcpStatus: z.string(),
     timestamp: z.string(),
   }),
@@ -263,7 +269,6 @@ export type SessionStatus = z.infer<typeof SessionStatusSchema>;
 export const CoworkSessionSummarySchema = z.object({
   id: z.string(),
   title: z.string(),
-  harness: HarnessKindSchema,
   profileId: z.string(),
   model: z.string(),
   permissionMode: PermissionModeSchema,
@@ -278,7 +283,6 @@ export const CoworkSessionSummarySchema = z.object({
 export type CoworkSessionSummary = z.infer<typeof CoworkSessionSummarySchema>;
 
 export const CoworkSessionSchema = CoworkSessionSummarySchema.extend({
-  cliSessionId: z.string().optional(),
   thinkingEnabled: z.boolean().optional(),
   thinkingEffort: ThinkingEffortLevelSchema.optional(),
   workspaceDir: z.string(),
@@ -291,7 +295,6 @@ export type CoworkSession = z.infer<typeof CoworkSessionSchema>;
 
 export const CreateSessionRequestSchema = z.object({
   title: z.string().max(120).optional(),
-  harness: HarnessKindSchema.optional(),
   profileId: z.string().optional(),
   model: z.string().optional(),
   permissionMode: PermissionModeSchema.optional(),
@@ -320,7 +323,6 @@ export const SetSessionModelRequestSchema = z.object({
   sessionId: z.string().min(1),
   profileId: z.string().min(1),
   model: z.string().optional(),
-  harness: HarnessKindSchema.optional(),
 });
 export type SetSessionModelRequest = z.infer<typeof SetSessionModelRequestSchema>;
 
@@ -396,6 +398,21 @@ export const TranscriptSearchHitSchema = z.object({
 });
 export type TranscriptSearchHit = z.infer<typeof TranscriptSearchHitSchema>;
 
+export const CompactSessionRequestSchema = z.object({
+  sessionId: z.string().min(1),
+});
+export type CompactSessionRequest = z.infer<typeof CompactSessionRequestSchema>;
+
+export const CompactSessionResultSchema = z.object({
+  ok: z.boolean(),
+  compacted: z.boolean(),
+  beforeTokens: z.number().int().nonnegative(),
+  afterTokens: z.number().int().nonnegative(),
+  summary: z.string().optional(),
+  message: z.string().optional(),
+});
+export type CompactSessionResult = z.infer<typeof CompactSessionResultSchema>;
+
 /* -------------------------------------------------------------------------- */
 /*  navis.approval                                                            */
 /* -------------------------------------------------------------------------- */
@@ -411,6 +428,7 @@ export const PendingApprovalSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
   requestId: z.string(),
+  toolCallId: z.string().optional(),
   kind: PendingApprovalKindSchema,
   toolName: z.string(),
   title: z.string(),
@@ -483,8 +501,7 @@ export const ModelProfileSchema = z.object({
   name: z.string().min(1),
   track: ModelTrackSchema,
   provider: z.string().min(1),
-  harness: HarnessKindSchema,
-  protocol: z.enum(["anthropic", "openai-chat", "openai-responses", "cli-native"]),
+  protocol: ModelProtocolSchema,
   baseUrl: z.string(),
   model: z.string(),
   availableModels: z.array(z.string()).default([]),
@@ -504,10 +521,7 @@ export const SaveModelProfileRequestSchema = z.object({
   name: z.string().min(1).max(80),
   track: ModelTrackSchema,
   provider: z.string().min(1),
-  harness: HarnessKindSchema.default("claude"),
-  protocol: z
-    .enum(["anthropic", "openai-chat", "openai-responses", "cli-native"])
-    .default("anthropic"),
+  protocol: ModelProtocolSchema.default("anthropic"),
   baseUrl: z.string(),
   model: z.string(),
   availableModels: z.array(z.string()).optional(),
@@ -534,14 +548,11 @@ export type ModelProbeStep = z.infer<typeof ModelProbeStepSchema>;
 export const FetchProfileModelsRequestSchema = z.object({
   id: z.string().min(1).optional(),
   baseUrl: z.string().optional(),
-  protocol: z
-    .enum(["anthropic", "openai-chat", "openai-responses", "cli-native"])
-    .optional(),
+  protocol: ModelProtocolSchema.optional(),
   authHeader: AuthHeaderModeSchema.optional(),
   apiKey: z.string().optional(),
   provider: z.string().optional(),
   track: ModelTrackSchema.optional(),
-  harness: HarnessKindSchema.optional(),
   persist: z.boolean().optional(),
 });
 export type FetchProfileModelsRequest = z.infer<
@@ -550,12 +561,7 @@ export type FetchProfileModelsRequest = z.infer<
 
 export const FetchProfileModelsResultSchema = z.object({
   ok: z.boolean(),
-  source: z.enum([
-    "remote-api",
-    "codex-app-server",
-    "curated-catalog",
-    "error",
-  ]),
+  source: z.enum(["remote-api", "curated-catalog", "error"]),
   models: z.array(ModelCapabilitySpecSchema),
   probeSteps: z.array(ModelProbeStepSchema).default([]),
   latencyMs: z.number().nonnegative(),
@@ -622,40 +628,11 @@ export type TestModelProfileResult = z.infer<
   typeof TestModelProfileResultSchema
 >;
 
-export const CliAuthStateSchema = z.object({
-  installed: z.boolean(),
-  binaryPath: z.string().optional(),
-  version: z.string().optional(),
-  authenticated: z.boolean(),
-  accountLabel: z.string().optional(),
-  loginCommand: z.string(),
-  note: z.string(),
-});
-export type CliAuthState = z.infer<typeof CliAuthStateSchema>;
-
-export const AuthStatusSchema = z.object({
-  claude: CliAuthStateSchema,
-  codex: CliAuthStateSchema,
+export const GatewayStatusSchema = z.object({
   opsDaemonConnected: z.boolean(),
   opsDaemonAddr: z.string().optional(),
 });
-export type AuthStatus = z.infer<typeof AuthStatusSchema>;
-
-export const TriggerOfficialLoginRequestSchema = z.object({
-  provider: z.enum(["claude", "codex"]),
-});
-export type TriggerOfficialLoginRequest = z.infer<
-  typeof TriggerOfficialLoginRequestSchema
->;
-
-export const TriggerOfficialLoginResultSchema = z.object({
-  started: z.boolean(),
-  command: z.string(),
-  instructions: z.string(),
-});
-export type TriggerOfficialLoginResult = z.infer<
-  typeof TriggerOfficialLoginResultSchema
->;
+export type GatewayStatus = z.infer<typeof GatewayStatusSchema>;
 
 export const UsageLedgerEntrySchema = z.object({
   profileId: z.string(),
@@ -812,7 +789,7 @@ export const ScheduleItemSchema = z.object({
   cron: z.string().min(1),
   prompt: z.string().min(1),
   profileId: z.string(),
-  harness: HarnessKindSchema,
+  model: z.string().optional(),
   readOnly: z.boolean().default(true),
   enabled: z.boolean(),
   lastRunAt: z.string().optional(),
@@ -826,8 +803,8 @@ export const CreateScheduleRequestSchema = z.object({
   name: z.string().min(1).max(100),
   cron: z.string().min(1),
   prompt: z.string().min(1),
-  profileId: z.string().default("claude-subscription"),
-  harness: HarnessKindSchema.default("claude"),
+  profileId: z.string().optional(),
+  model: z.string().optional(),
   readOnly: z.boolean().default(true),
 });
 export type CreateScheduleRequest = z.infer<typeof CreateScheduleRequestSchema>;
@@ -952,10 +929,6 @@ export const AppSettingsSchema = z.object({
   httpProxy: z.string().default(""),
   httpsProxy: z.string().default(""),
   noProxy: z.string().default(""),
-
-  // Agent & CLI binaries
-  claudeBinPath: z.string().default(""),
-  codexBinPath: z.string().default(""),
 
   // Desktop app
   launchAtLogin: z.boolean().default(false),

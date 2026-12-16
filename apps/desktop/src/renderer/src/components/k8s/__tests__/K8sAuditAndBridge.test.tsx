@@ -180,7 +180,6 @@ describe("Phase 3 Cowork-K8s Bridge & Audit Panel", () => {
       activeSession: {
         id: "sess-k8s-2",
         title: "Diagnose checkout pod",
-        harness: "claude",
         profileId: "prof-1",
         model: "claude-sonnet-4-5",
         permissionMode: "ask",

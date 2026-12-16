@@ -273,3 +273,142 @@ func TestMountModeValid(t *testing.T) {
 		t.Errorf("expected invalid mode to return false")
 	}
 }
+
+func TestExecAndFSOpsWireRoundTrip(t *testing.T) {
+	c1, c2 := net.Pipe()
+
+	client := NewPeer(c1, nil, nil)
+	server := NewPeer(c2, func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		switch method {
+		case MethodExec:
+			var p ExecParams
+			if err := json.Unmarshal(params, &p); err != nil {
+				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
+			}
+			if p.Cwd == "/run/navis/9p/workspace" {
+				return nil, &RPCError{Code: ErrCodePathBlocked, Message: "path blocked"}
+			}
+			return ExecResult{
+				ExitCode:   0,
+				Stdout:     "ok:" + p.Command,
+				Stderr:     "",
+				Truncated:  false,
+				TimedOut:   false,
+				DurationMs: 12,
+			}, nil
+		case MethodFSRead:
+			var p FSReadParams
+			if err := json.Unmarshal(params, &p); err != nil {
+				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
+			}
+			if p.Path == "/mnt/host/workspace/secret" {
+				return nil, &RPCError{Code: ErrCodePathBlocked, Message: "path blocked"}
+			}
+			return FSReadResult{
+				Content:   "hello",
+				Encoding:  "utf8",
+				SizeBytes: 5,
+				Truncated: false,
+				IsDir:     false,
+				MtimeMs:   1700000000000,
+			}, nil
+		case MethodFSWrite:
+			var p FSWriteParams
+			if err := json.Unmarshal(params, &p); err != nil {
+				return nil, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
+			}
+			if p.Path == "/sessions/s1/mnt/ro/file.txt" {
+				return nil, &RPCError{Code: ErrCodeReadOnly, Message: "read-only filesystem"}
+			}
+			if p.AllowOverwrite == nil || *p.AllowOverwrite {
+				return FSWriteResult{Path: p.Path, BytesWritten: len(p.Content)}, nil
+			}
+			return nil, &RPCError{Code: ErrCodeDeleteBlocked, Message: "overwrite disabled"}
+		default:
+			return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: "unknown method"}
+		}
+	}, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	go func() { _ = server.Serve(ctx) }()
+	go func() { _ = client.Serve(ctx) }()
+	defer client.Close()
+	defer server.Close()
+
+	// 1. Exec success + blocked path
+	var execRes ExecResult
+	if err := client.Call(ctx, MethodExec, ExecParams{
+		SessionID:      "s1",
+		Command:        "rg",
+		Args:           []string{"--json", "foo"},
+		Cwd:            "/sessions/s1/mnt/ws",
+		TimeoutMs:      15000,
+		MaxOutputBytes: 65536,
+	}, &execRes); err != nil {
+		t.Fatalf("Call(exec): %v", err)
+	}
+	if execRes.ExitCode != 0 || execRes.Stdout != "ok:rg" || execRes.DurationMs != 12 {
+		t.Fatalf("unexpected execRes: %+v", execRes)
+	}
+
+	var dummy any
+	err := client.Call(ctx, MethodExec, ExecParams{Command: "ls", Cwd: "/run/navis/9p/workspace"}, &dummy)
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrCodePathBlocked {
+		t.Fatalf("exec blocked cwd err = %v, want ErrCodePathBlocked (%d)", err, ErrCodePathBlocked)
+	}
+
+	// 2. FSRead success + blocked path
+	var readRes FSReadResult
+	if err := client.Call(ctx, MethodFSRead, FSReadParams{
+		SessionID: "s1",
+		Path:      "/sessions/s1/mnt/ws/README.md",
+		Offset:    0,
+		MaxBytes:  4096,
+	}, &readRes); err != nil {
+		t.Fatalf("Call(fsRead): %v", err)
+	}
+	if readRes.Content != "hello" || readRes.Encoding != "utf8" || readRes.SizeBytes != 5 || readRes.MtimeMs != 1700000000000 {
+		t.Fatalf("unexpected readRes: %+v", readRes)
+	}
+
+	err = client.Call(ctx, MethodFSRead, FSReadParams{Path: "/mnt/host/workspace/secret"}, &dummy)
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrCodePathBlocked {
+		t.Fatalf("fsRead blocked path err = %v, want ErrCodePathBlocked (%d)", err, ErrCodePathBlocked)
+	}
+
+	// 3. FSWrite success + ErrCodeReadOnly + AllowOverwrite=false
+	var writeRes FSWriteResult
+	if err := client.Call(ctx, MethodFSWrite, FSWriteParams{
+		SessionID:  "s1",
+		Path:       "/sessions/s1/mnt/ws/out.txt",
+		Content:    "payload",
+		Encoding:   "utf8",
+		CreateDirs: true,
+	}, &writeRes); err != nil {
+		t.Fatalf("Call(fsWrite): %v", err)
+	}
+	if writeRes.Path != "/sessions/s1/mnt/ws/out.txt" || writeRes.BytesWritten != 7 {
+		t.Fatalf("unexpected writeRes: %+v", writeRes)
+	}
+
+	err = client.Call(ctx, MethodFSWrite, FSWriteParams{
+		Path:    "/sessions/s1/mnt/ro/file.txt",
+		Content: "x",
+	}, &dummy)
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrCodeReadOnly {
+		t.Fatalf("fsWrite ro err = %v, want ErrCodeReadOnly (%d)", err, ErrCodeReadOnly)
+	}
+
+	noOverwrite := false
+	err = client.Call(ctx, MethodFSWrite, FSWriteParams{
+		Path:           "/sessions/s1/mnt/ws/existing.txt",
+		Content:        "x",
+		AllowOverwrite: &noOverwrite,
+	}, &dummy)
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrCodeDeleteBlocked {
+		t.Fatalf("fsWrite noOverwrite err = %v, want ErrCodeDeleteBlocked (%d)", err, ErrCodeDeleteBlocked)
+	}
+}

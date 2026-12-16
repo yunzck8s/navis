@@ -223,7 +223,6 @@ describe("Renderer Shell K8s Upgrades", () => {
         {
           id: "sess-1",
           title: "Debug Pod Crash",
-          harness: "claude",
           profileId: "prof-1",
           model: "claude-sonnet-4-5",
           createdAt: "2026-12-15T00:00:00Z",

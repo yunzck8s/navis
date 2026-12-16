@@ -20,37 +20,41 @@ var (
 	ErrNotFound = errors.New("store: record not found")
 )
 
-// Track values for Three-Track Model & Subscription Profiles.
+// Track values for Model Profiles.
+// TrackSubscription is retained strictly for read-only compatibility with legacy SQLite databases.
 const (
-	TrackSubscription    = "subscription"
+	TrackSubscription    = "subscription" // legacy read-only compatibility
 	TrackAPIKey          = "api-key"
 	TrackCodingPlan      = "coding-plan"
 	TrackExternalGateway = "external-gateway"
 )
 
 // Upstream protocol kinds.
+// ProtocolNativeCLI is retained strictly for read-only compatibility with legacy SQLite databases.
 const (
 	ProtocolAnthropic       = "anthropic"
 	ProtocolOpenAIChat      = "openai-chat"
 	ProtocolOpenAIResponses = "openai-responses"
-	ProtocolNativeCLI       = "native-cli"
+	ProtocolGoogle          = "google"
+	ProtocolNativeCLI       = "native-cli" // legacy read-only compatibility
 )
 
 // Auth header kinds.
 const (
-	AuthBearer  = "bearer"
-	AuthXAPIKey = "x-api-key"
-	AuthNone    = "none"
+	AuthBearer      = "bearer"
+	AuthXAPIKey     = "x-api-key"
+	AuthXGoogAPIKey = "x-goog-api-key"
+	AuthNone        = "none"
 )
 
-// ModelProfile describes a configured model/subscription route.
+// ModelProfile describes a configured model route.
 // APIKey is excluded from JSON serialization so credentials never leak to API responses.
 type ModelProfile struct {
 	ID          string            `json:"id"`
 	Name        string            `json:"name"`
-	Track       string            `json:"track"`    // subscription | api-key | coding-plan | external-gateway
-	Provider    string            `json:"provider"` // anthropic | openai | deepseek | kimi | zhipu | qwen | minimax | openrouter | ollama | custom
-	Protocol    string            `json:"protocol"` // anthropic | openai-chat | openai-responses | native-cli
+	Track       string            `json:"track"`    // api-key | coding-plan | external-gateway (legacy: subscription)
+	Provider    string            `json:"provider"` // anthropic | openai | google | deepseek | kimi | zhipu | qwen | minimax | openrouter | ollama | custom
+	Protocol    string            `json:"protocol"` // anthropic | openai-chat | openai-responses | google (legacy: native-cli)
 	BaseURL     string            `json:"baseUrl"`
 	Model       string            `json:"model"`
 	AuthHeader  string            `json:"authHeader"`
@@ -68,7 +72,7 @@ type ModelProfile struct {
 type Session struct {
 	ID             string          `json:"id"`
 	Title          string          `json:"title"`
-	Harness        string          `json:"harness"` // claude | codex
+	Harness        string          `json:"harness"` // ai-sdk (legacy: claude | codex)
 	ProfileID      string          `json:"profileId"`
 	Model          string          `json:"model"`
 	WorkspaceDir   string          `json:"workspaceDir"`
@@ -254,7 +258,7 @@ CREATE TABLE IF NOT EXISTS model_profiles (
 CREATE TABLE IF NOT EXISTS sessions (
 	id TEXT PRIMARY KEY,
 	title TEXT NOT NULL,
-	harness TEXT NOT NULL DEFAULT 'claude',
+	harness TEXT NOT NULL DEFAULT 'ai-sdk',
 	profile_id TEXT NOT NULL DEFAULT '',
 	model TEXT NOT NULL DEFAULT '',
 	workspace_dir TEXT NOT NULL DEFAULT '',
@@ -388,10 +392,28 @@ CREATE TABLE IF NOT EXISTS schedules (
 	if err := s.ensureApprovalColumns(); err != nil {
 		return fmt.Errorf("store: migrate approvals: %w", err)
 	}
+	if err := s.disableLegacySubscriptionPresets(); err != nil {
+		return fmt.Errorf("store: disable legacy subscription presets: %w", err)
+	}
 	if err := s.migrateSSH(); err != nil {
 		return fmt.Errorf("store: migrate ssh: %w", err)
 	}
 	return nil
+}
+
+// disableLegacySubscriptionPresets silently deactivates retired Track 1
+// official CLI subscription rows in pre-existing databases while preserving
+// the rows and historical token_usage ledger untouched.
+func (s *Store) disableLegacySubscriptionPresets() error {
+	_, err := s.db.Exec(`
+UPDATE model_profiles
+SET enabled = 0, is_default = 0
+WHERE (id IN ('claude-subscription', 'chatgpt-codex-subscription')
+       OR track = ? OR protocol = ?)
+  AND (enabled != 0 OR is_default != 0);`,
+		TrackSubscription, ProtocolNativeCLI,
+	)
+	return err
 }
 
 func (s *Store) ensureApprovalColumns() error {
@@ -468,7 +490,11 @@ func (s *Store) UpsertProfile(ctx context.Context, p ModelProfile) error {
 	}
 	p.UpdatedAt = now
 	if p.AuthHeader == "" {
-		p.AuthHeader = AuthBearer
+		if p.Protocol == ProtocolGoogle {
+			p.AuthHeader = AuthXGoogAPIKey
+		} else {
+			p.AuthHeader = AuthBearer
+		}
 	}
 	fallbacks, _ := json.Marshal(p.FallbackIDs)
 	if p.FallbackIDs == nil {
@@ -604,7 +630,7 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 	}
 	sess.UpdatedAt = now
 	if sess.Harness == "" {
-		sess.Harness = "claude"
+		sess.Harness = "ai-sdk"
 	}
 	if sess.SandboxMode == "" {
 		sess.SandboxMode = "vm"

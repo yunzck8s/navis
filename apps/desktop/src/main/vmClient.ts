@@ -48,6 +48,58 @@ export interface VmDiagnostics {
   actionableHint?: string;
 }
 
+export interface VmExecParams {
+  sessionId?: string;
+  command: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  stdin?: string;
+  stdinEncoding?: "utf8" | "base64";
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+}
+
+export interface VmExecResult {
+  exitCode: number;
+  signal?: string;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  timedOut: boolean;
+  durationMs: number;
+}
+
+export interface VmFsReadParams {
+  sessionId?: string;
+  path: string;
+  offset?: number;
+  maxBytes?: number;
+}
+
+export interface VmFsReadResult {
+  content: string;
+  encoding: string;
+  sizeBytes: number;
+  truncated: boolean;
+  isDir: boolean;
+  mtimeMs: number;
+}
+
+export interface VmFsWriteParams {
+  sessionId?: string;
+  path: string;
+  content: string;
+  encoding?: "utf8" | "base64";
+  createDirs?: boolean;
+  allowOverwrite?: boolean;
+}
+
+export interface VmFsWriteResult {
+  path: string;
+  bytesWritten: number;
+}
+
 /**
  * Encodes one `vmproto` message with the exact 4-byte big-endian uint32 length
  * prefix + UTF-8 JSON payload shared with `services/pkg/vmproto` and
@@ -548,13 +600,99 @@ export class VmClient {
     command: string;
     args: string[];
     cwd: string;
-    env: Record<string, string>;
+    env?: Record<string, string>;
   }): Promise<{ processId: string }> {
-    const res = (await this.call("spawn", params, 10000)) as {
+    const res = (await this.call(
+      "spawn",
+      {
+        ...params,
+        env: params.env ?? {},
+      },
+      10000,
+    )) as {
       processId?: string;
       id?: string;
     };
     return { processId: res?.processId || res?.id || params.sessionId };
+  }
+
+  async execInVm(params: VmExecParams): Promise<VmExecResult> {
+    const clampedTimeoutMs = Math.min(
+      Math.max(params.timeoutMs ?? 30_000, 1_000),
+      300_000,
+    );
+    const payload: Record<string, unknown> = {
+      command: params.command,
+      args: params.args ?? [],
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      ...(params.cwd ? { cwd: params.cwd } : {}),
+      ...(params.env ? { env: params.env } : {}),
+      ...(params.stdin !== undefined ? { stdin: params.stdin } : {}),
+      ...(params.stdinEncoding ? { stdinEncoding: params.stdinEncoding } : {}),
+      ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+      ...(params.maxOutputBytes !== undefined
+        ? { maxOutputBytes: params.maxOutputBytes }
+        : {}),
+    };
+    const res = (await this.call(
+      "exec",
+      payload,
+      clampedTimeoutMs + 10_000,
+    )) as Partial<VmExecResult> | null;
+    return {
+      exitCode: typeof res?.exitCode === "number" ? res.exitCode : 0,
+      ...(typeof res?.signal === "string" && res.signal
+        ? { signal: res.signal }
+        : {}),
+      stdout: typeof res?.stdout === "string" ? res.stdout : "",
+      stderr: typeof res?.stderr === "string" ? res.stderr : "",
+      truncated: Boolean(res?.truncated),
+      timedOut: Boolean(res?.timedOut),
+      durationMs: typeof res?.durationMs === "number" ? res.durationMs : 0,
+    };
+  }
+
+  async fsReadInVm(params: VmFsReadParams): Promise<VmFsReadResult> {
+    const payload: Record<string, unknown> = {
+      path: params.path,
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      ...(params.offset !== undefined ? { offset: params.offset } : {}),
+      ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
+    };
+    const res = (await this.call("fsRead", payload, 15_000)) as Partial<
+      VmFsReadResult
+    > | null;
+    return {
+      content: typeof res?.content === "string" ? res.content : "",
+      encoding: typeof res?.encoding === "string" ? res.encoding : "utf8",
+      sizeBytes: typeof res?.sizeBytes === "number" ? res.sizeBytes : 0,
+      truncated: Boolean(res?.truncated),
+      isDir: Boolean(res?.isDir),
+      mtimeMs: typeof res?.mtimeMs === "number" ? res.mtimeMs : 0,
+    };
+  }
+
+  async fsWriteInVm(params: VmFsWriteParams): Promise<VmFsWriteResult> {
+    const payload: Record<string, unknown> = {
+      path: params.path,
+      content: params.content,
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      ...(params.encoding ? { encoding: params.encoding } : {}),
+      ...(params.createDirs !== undefined
+        ? { createDirs: params.createDirs }
+        : {}),
+      ...(params.allowOverwrite !== undefined
+        ? { allowOverwrite: params.allowOverwrite }
+        : {}),
+    };
+    const res = (await this.call("fsWrite", payload, 15_000)) as Partial<
+      VmFsWriteResult
+    > | null;
+    return {
+      path: typeof res?.path === "string" ? res.path : params.path,
+      bytesWritten:
+        typeof res?.bytesWritten === "number" ? res.bytesWritten : 0,
+    };
   }
 
   async writeStdinToVm(
@@ -725,9 +863,14 @@ export class VmClient {
       if (!pending) return;
       this.pending.delete(msg.id);
       if (msg.error) {
-        pending.reject(
-          new Error(`vmproto error ${msg.error.code}: ${msg.error.message}`),
-        );
+        const rpcErr = new Error(
+          `vmproto error ${msg.error.code}: ${msg.error.message}`,
+        ) as Error & { code?: number; data?: unknown };
+        rpcErr.code = msg.error.code;
+        if (msg.error.data !== undefined) {
+          rpcErr.data = msg.error.data;
+        }
+        pending.reject(rpcErr);
       } else {
         pending.resolve(msg.result);
       }

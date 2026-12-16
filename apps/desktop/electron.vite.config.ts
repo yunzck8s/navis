@@ -21,9 +21,9 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: resolve(__dirname, "src/main/index.ts"),
-          "workers/cliSpawnHostWorker": resolve(
+          "workers/agentRuntimeWorker": resolve(
             __dirname,
-            "src/workers/cliSpawnHostWorker.ts",
+            "src/workers/agentRuntimeWorker.ts",
           ),
           "workers/mcpRuntimeWorker": resolve(
             __dirname,

@@ -23,6 +23,8 @@ const ServiceVersion = "0.1.0"
 type Config struct {
 	CADir            string
 	MountRoot        string
+	SessionsRoot     string
+	ProcessReapDelay time.Duration
 	Mounter          Mounter
 	TimeSetter       TimeSetter
 	CACertUpdater    CACertUpdater
@@ -34,6 +36,8 @@ type Config struct {
 type Daemon struct {
 	caDir            string
 	mountRoot        string
+	sessionsRoot     string
+	procReapDelay    time.Duration
 	mounter          Mounter
 	timeSetter       TimeSetter
 	caUpdater        CACertUpdater
@@ -66,6 +70,14 @@ func New(cfg Config) *Daemon {
 	if mountRoot == "" {
 		mountRoot = "/mnt"
 	}
+	sessionsRoot := cfg.SessionsRoot
+	if sessionsRoot == "" {
+		sessionsRoot = defaultSessionsRoot
+	}
+	procReapDelay := cfg.ProcessReapDelay
+	if procReapDelay <= 0 {
+		procReapDelay = defaultProcessReapDelay
+	}
 	mounter := cfg.Mounter
 	if mounter == nil {
 		mounter = newDefaultMounter()
@@ -86,6 +98,8 @@ func New(cfg Config) *Daemon {
 	return &Daemon{
 		caDir:            caDir,
 		mountRoot:        mountRoot,
+		sessionsRoot:     sessionsRoot,
+		procReapDelay:    procReapDelay,
 		mounter:          mounter,
 		timeSetter:       timeSetter,
 		caUpdater:        caUpdater,
@@ -199,6 +213,12 @@ func (d *Daemon) handleRPC(ctx context.Context, peer *vmproto.Peer, method strin
 	switch method {
 	case vmproto.MethodSpawn:
 		return d.handleSpawn(ctx, peer, params)
+	case vmproto.MethodExec:
+		return d.handleExec(ctx, params)
+	case vmproto.MethodFSRead:
+		return d.handleFSRead(params)
+	case vmproto.MethodFSWrite:
+		return d.handleFSWrite(params)
 	case vmproto.MethodWriteStdin:
 		return d.handleWriteStdin(params)
 	case vmproto.MethodKill:

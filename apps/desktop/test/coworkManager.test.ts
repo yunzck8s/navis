@@ -1,35 +1,18 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { CoworkEvent } from "@navis/ipc-contract";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AuthStatus, CoworkEvent } from "@navis/ipc-contract";
-import { isModelProfileConfigured } from "../src/main/authEnvBuilder.js";
 import { CoworkManager } from "../src/main/coworkManager.js";
+import { isModelProfileConfigured } from "../src/main/modelPresets.js";
 import { OpsDaemonClient } from "../src/main/opsDaemonClient.js";
+import { SettingsStore } from "../src/main/settingsStore.js";
 import { SkillLoader } from "../src/main/skillLoader.js";
 import { VmClient } from "../src/main/vmClient.js";
 import type {
-  CliWorkerInboundMessage,
-  CliWorkerOutboundMessage,
+  AgentWorkerInboundMessage,
+  AgentWorkerOutboundMessage,
 } from "../src/workers/workerMessages.js";
-
-function makeAuthStatus(opts: { claude?: boolean; codex?: boolean } = {}): AuthStatus {
-  return {
-    claude: {
-      installed: Boolean(opts.claude),
-      authenticated: Boolean(opts.claude),
-      loginCommand: "claude /login",
-      note: opts.claude ? "已登录" : "未登录",
-    },
-    codex: {
-      installed: Boolean(opts.codex),
-      authenticated: Boolean(opts.codex),
-      loginCommand: "codex login",
-      note: opts.codex ? "已登录" : "未登录",
-    },
-    opsDaemonConnected: false,
-  };
-}
 
 const tmpDirs: string[] = [];
 
@@ -45,7 +28,7 @@ afterEach(() => {
   }
 });
 
-describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", () => {
+describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs & legacy migration", () => {
   it("manages sessions, guards system mounts, previews & exports outputs safely, and searches transcripts", async () => {
     const base = mkTemp();
     const dataDir = path.join(base, "data");
@@ -168,13 +151,12 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       expect(hits).toHaveLength(1);
       expect(hits[0].sessionId).toBe(session.id);
 
-      // Schedules CRUD
+      // Schedules CRUD (no harness / no claude-subscription default)
       const sch = mgr.createSchedule({
         name: "Daily Digest",
         cron: "0 9 * * *",
         prompt: "Summarize cluster status",
-        profileId: "claude-subscription",
-        harness: "claude",
+        profileId: "deepseek",
         readOnly: true,
       });
       expect(mgr.listSchedules()).toHaveLength(1);
@@ -188,24 +170,65 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
     }
   });
 
-  it("wires VM-mode Claude/Codex protocols with initialize-before-turn and routes fs_delete_blocked to upgrade_rwd", async () => {
+  it("bridges VM-mode agentRuntimeWorker, all host_rpc_request methods, vm_proc_event, upgrade_rwd order, and lease revocation", async () => {
     const base = mkTemp();
     const dataDir = path.join(base, "data");
     const repoDir = path.join(base, "repo");
     fs.mkdirSync(repoDir, { recursive: true });
 
     const events: CoworkEvent[] = [];
-    const spawnCalls: Array<{ command: string; args: string[] }> = [];
-    const stdinWrites: Array<{ processId: string; line: Record<string, unknown> }> = [];
-    const mountedCalls: Array<{ mode: string }> = [];
+    const workerSent: AgentWorkerInboundMessage[] = [];
+    let workerListener: ((msg: AgentWorkerOutboundMessage) => void) | undefined;
+    const callOrder: string[] = [];
+    const revokedTokens: string[] = [];
 
     const opsDaemon = new OpsDaemonClient(dataDir);
+    await opsDaemon.saveProfile({
+      id: "deepseek",
+      name: "DeepSeek",
+      track: "api-key",
+      provider: "deepseek",
+      protocol: "anthropic",
+      baseUrl: "https://api.deepseek.com/anthropic",
+      model: "deepseek-chat",
+      authHeader: "bearer",
+      apiKey: "sk-SUPER-SECRET-DEEPSEEK-RAW-KEY",
+    });
+    await opsDaemon.saveProfile({
+      id: "google-gemini",
+      name: "Google Gemini",
+      track: "api-key",
+      provider: "google",
+      protocol: "google",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-2.5-pro",
+      authHeader: "x-goog-api-key",
+      apiKey: "AIza-SUPER-SECRET-GEMINI-RAW-KEY",
+    });
+
+    let leaseSeq = 0;
+    opsDaemon.createProxyLease = async (_sid, profileId) => {
+      leaseSeq += 1;
+      const leaseToken = `lease256-${profileId}-${leaseSeq}`;
+      return {
+        leaseToken,
+        proxyBaseUrl: `http://127.0.0.1:18080/proxy/${profileId}`,
+        mcpUrl: "http://127.0.0.1:18080/mcp",
+        mcpToken: leaseToken,
+      };
+    };
+    opsDaemon.revokeLease = async (tok) => {
+      revokedTokens.push(tok);
+      return true;
+    };
+
     const skillLoader = new SkillLoader({
       skillsDirs: [path.join(base, "no-skills")],
     });
 
-    let mgrRef: CoworkManager | null = null;
     const mockVmClient = {
+      isConnected: () => true,
+      tryConnectQuietly: async () => true,
       getExecutionMode: () => ({ mode: "vm" as const, localExecConsented: false }),
       getStatus: async () => ({
         platform: "win32" as const,
@@ -224,57 +247,33 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
         actionableHint: "ready",
       }),
       mountPath: async (_sid: string, mount: { mode: string }) => {
-        mountedCalls.push({ mode: mount.mode });
+        callOrder.push(`vm.mountPath:${mount.mode}`);
         return { ok: true };
       },
-      spawnInVm: async (params: { sessionId: string; command: string; args: string[] }) => {
-        spawnCalls.push({ command: params.command, args: params.args });
-        return { processId: `vm-proc-${spawnCalls.length}` };
+      execInVm: async (params: { command: string; args?: string[] }) => ({
+        exitCode: 0,
+        stdout: `vm-exec:${params.command}:${(params.args ?? []).join(",")}`,
+        stderr: "",
+        truncated: false,
+        timedOut: false,
+        durationMs: 7,
+      }),
+      fsReadInVm: async (params: { path: string }) => ({
+        content: `content:${params.path}`,
+        encoding: "utf8",
+        sizeBytes: 20,
+        truncated: false,
+        isDir: false,
+        mtimeMs: 1700000000000,
+      }),
+      fsWriteInVm: async (params: { path: string; content: string }) => ({
+        path: params.path,
+        bytesWritten: params.content.length,
+      }),
+      spawnInVm: async () => ({ processId: "vm-proc-42" }),
+      killInVm: async (processId: string) => {
+        callOrder.push(`vm.kill:${processId}`);
       },
-      writeStdinToVm: async (processId: string, data: string) => {
-        const parsed = JSON.parse(data.trim()) as Record<string, unknown>;
-        stdinWrites.push({ processId, line: parsed });
-
-        // Simulate guest CLI responses via handleVmEvent("stdout", ...)
-        if (parsed.type === "control_request" && (parsed.request as { subtype?: string })?.subtype === "initialize") {
-          mgrRef?.handleVmEvent("stdout", {
-            processId,
-            data: `${JSON.stringify({
-              type: "control_response",
-              response: { subtype: "success", request_id: parsed.request_id, response: { ok: true } },
-            })}\n`,
-          });
-        } else if (parsed.type === "user") {
-          mgrRef?.handleVmEvent("stdout", {
-            processId,
-            data: `${JSON.stringify({
-              type: "stream_event",
-              event: { type: "content_block_delta", delta: { type: "text_delta", text: "VM reply" } },
-            })}\n`,
-          });
-        } else if (parsed.method === "initialize") {
-          mgrRef?.handleVmEvent("stdout", {
-            processId,
-            data: `${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: {} })}\n`,
-          });
-        } else if (parsed.method === "thread/start") {
-          mgrRef?.handleVmEvent("stdout", {
-            processId,
-            data: `${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { model: "gpt-5.3-codex", thread: { id: "thr-vm-1" } } })}\n`,
-          });
-        } else if (parsed.method === "mcpServerStatus/list") {
-          mgrRef?.handleVmEvent("stdout", {
-            processId,
-            data: `${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { data: [] } })}\n`,
-          });
-        } else if (parsed.method === "turn/start") {
-          mgrRef?.handleVmEvent("stdout", {
-            processId,
-            data: `${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: {} })}\n`,
-          });
-        }
-      },
-      killInVm: async () => undefined,
       dispose: () => undefined,
     } as unknown as VmClient;
 
@@ -283,74 +282,376 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       opsDaemon,
       vmClient: mockVmClient,
       skillLoader,
-      getAuthStatus: () => makeAuthStatus({ claude: true, codex: true }),
+      agentWorker: {
+        postMessage: (m) => {
+          workerSent.push(m);
+          if (m.type === "update_mounts") {
+            callOrder.push(`worker.update_mounts:${m.mounts[0]?.mode ?? "none"}`);
+          } else if (m.type === "approval_decision") {
+            callOrder.push(`worker.approval_decision:${m.decision}`);
+          }
+        },
+        onMessage: (h) => {
+          workerListener = h;
+        },
+      },
       broadcastEvent: (ev) => events.push(ev),
     });
-    mgrRef = mgr;
 
     try {
-      // 1. Claude VM session: must send initialize BEFORE user message
-      const claudeSession = await mgr.createSession({
-        title: "VM Claude",
-        harness: "claude",
+      const session = await mgr.createSession({
+        title: "VM Agent Session",
+        profileId: "deepseek",
       });
       const mount = await mgr.addFolderMount({
-        sessionId: claudeSession.id,
+        sessionId: session.id,
         hostPath: repoDir,
         mode: "rw",
       });
-      await mgr.sendMessage({ sessionId: claudeSession.id, text: "Hello VM" });
 
-      expect(spawnCalls[0].command).toBe("claude");
-      expect(spawnCalls[0].args).toContain("--await-initialize");
-      const claudeWrites = stdinWrites.filter((w) => w.processId === "vm-proc-1");
-      expect(claudeWrites[0].line.type).toBe("control_request");
-      expect((claudeWrites[0].line.request as { subtype: string }).subtype).toBe("initialize");
-      expect(claudeWrites[1].line.type).toBe("user");
-      expect(events.some((e) => e.type === "text.delta" && e.delta === "VM reply")).toBe(true);
-
-      // 2. fs_delete_blocked -> upgrade_rwd approval -> approving upgrades mount to rwd
-      mgr.handleVmEvent("fs_delete_blocked", {
-        sessionId: claudeSession.id,
-        shareName: mount.name,
-        path: `${mount.vmPath}/old.txt`,
+      const sendRes = await mgr.sendMessage({
+        sessionId: session.id,
+        text: "Inspect VM repo",
       });
-      const rwdEvt = events.find(
-        (e) => e.type === "approval.requested" && e.approval.kind === "upgrade_rwd",
+      expect(sendRes.ok).toBe(true);
+
+      // 1. start_or_update_session uses VM mode + 256-bit Lease Token (ZERO raw API keys!)
+      const startMsg = workerSent.find(
+        (m) => m.type === "start_or_update_session",
       );
-      expect(rwdEvt).toBeDefined();
-      if (rwdEvt?.type === "approval.requested") {
-        expect(rwdEvt.approval.title).toContain("升级目录");
-        await mgr.decideApproval({
-          approvalId: rwdEvt.approval.id,
-          decision: "upgrade_rwd",
+      expect(startMsg).toBeDefined();
+      if (startMsg?.type === "start_or_update_session") {
+        expect(startMsg.executionMode).toBe("vm");
+        expect(startMsg.endpoint.leaseToken).toBe("lease256-deepseek-1");
+        expect(startMsg.endpoint.proxyBaseUrl).toBe(
+          "http://127.0.0.1:18080/proxy/deepseek",
+        );
+        expect(startMsg.mcpConfig.navisMcp?.token).toBe("lease256-deepseek-1");
+        expect(startMsg.mcpConfig.internalHostServers).toEqual([
+          "cowork",
+          "scheduled-tasks",
+          "skills",
+        ]);
+      }
+      const serialized = JSON.stringify(workerSent);
+      expect(serialized).not.toContain("sk-SUPER-SECRET-DEEPSEEK-RAW-KEY");
+      expect(serialized).not.toContain("AIza-SUPER-SECRET-GEMINI-RAW-KEY");
+
+      // 2. host_rpc_request: cross-provider acquire_model_lease (google-gemini)
+      workerListener?.({
+        type: "host_rpc_request",
+        requestId: "rpc-lease-1",
+        sessionId: session.id,
+        method: "acquire_model_lease",
+        params: { profileId: "google-gemini", modelOverride: "gemini-2.5-flash" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const leaseReply = workerSent.find(
+        (m) => m.type === "host_rpc_response" && m.requestId === "rpc-lease-1",
+      );
+      expect(leaseReply).toBeDefined();
+      if (leaseReply?.type === "host_rpc_response") {
+        expect(leaseReply.error).toBeUndefined();
+        expect(leaseReply.result).toMatchObject({
+          profileId: "google-gemini",
+          protocol: "google",
+          model: "gemini-2.5-flash",
+          leaseToken: "lease256-google-gemini-2",
         });
-        expect(mgr.getSession(claudeSession.id)?.mounts[0].mode).toBe("rwd");
-        expect(mountedCalls.some((m) => m.mode === "rwd")).toBe(true);
       }
 
-      // 3. Codex VM session: must spawn codex app-server --stdio (NOT Claude flags)
-      const codexSession = await mgr.createSession({
-        title: "VM Codex",
-        harness: "codex",
-        profileId: "chatgpt-codex-subscription",
+      // 3. host_rpc_request: vm_exec, vm_fs_read, vm_fs_write, vm_spawn, vm_kill
+      workerListener?.({
+        type: "host_rpc_request",
+        requestId: "rpc-exec-1",
+        sessionId: session.id,
+        method: "vm_exec",
+        params: { command: "ls", args: ["-la"], cwd: `/sessions/${session.id}` },
       });
-      await mgr.sendMessage({ sessionId: codexSession.id, text: "Inspect repo" });
+      workerListener?.({
+        type: "host_rpc_request",
+        requestId: "rpc-read-1",
+        sessionId: session.id,
+        method: "vm_fs_read",
+        params: { path: `${mount.vmPath}/README.md` },
+      });
+      workerListener?.({
+        type: "host_rpc_request",
+        requestId: "rpc-write-1",
+        sessionId: session.id,
+        method: "vm_fs_write",
+        params: { path: `${mount.vmPath}/out.txt`, content: "abc", createDirs: true },
+      });
+      workerListener?.({
+        type: "host_rpc_request",
+        requestId: "rpc-spawn-1",
+        sessionId: session.id,
+        method: "vm_spawn",
+        params: { command: "bash", args: ["-lc", "echo hi"], cwd: `/sessions/${session.id}` },
+      });
+      await new Promise((r) => setTimeout(r, 25));
 
-      expect(spawnCalls[1].command).toBe("codex");
-      expect(spawnCalls[1].args).toContain("app-server");
-      expect(spawnCalls[1].args).toContain("--stdio");
-      expect(spawnCalls[1].args).not.toContain("--await-initialize");
+      const execReply = workerSent.find(
+        (m) => m.type === "host_rpc_response" && m.requestId === "rpc-exec-1",
+      );
+      expect(execReply?.type === "host_rpc_response" && execReply.result).toMatchObject({
+        exitCode: 0,
+        stdout: "vm-exec:ls:-la",
+      });
+      const readReply = workerSent.find(
+        (m) => m.type === "host_rpc_response" && m.requestId === "rpc-read-1",
+      );
+      expect(readReply?.type === "host_rpc_response" && readReply.result).toMatchObject({
+        content: `content:${mount.vmPath}/README.md`,
+      });
+      const writeReply = workerSent.find(
+        (m) => m.type === "host_rpc_response" && m.requestId === "rpc-write-1",
+      );
+      expect(writeReply?.type === "host_rpc_response" && writeReply.result).toMatchObject({
+        bytesWritten: 3,
+      });
+      const spawnReply = workerSent.find(
+        (m) => m.type === "host_rpc_response" && m.requestId === "rpc-spawn-1",
+      );
+      expect(spawnReply?.type === "host_rpc_response" && spawnReply.result).toEqual({
+        processId: "vm-proc-42",
+      });
+
+      // 4. VmClient stdout/stderr/exit stream events forwarded to agentWorker as vm_proc_event
+      mgr.handleVmEvent("stdout", { processId: "vm-proc-42", data: "hi\n" });
+      mgr.handleVmEvent("stderr", { processId: "vm-proc-42", data: "warn\n" });
+      mgr.handleVmEvent("exit", { processId: "vm-proc-42", exitCode: 0 });
+      expect(workerSent).toContainEqual({
+        type: "vm_proc_event",
+        processId: "vm-proc-42",
+        kind: "stdout",
+        data: "hi\n",
+      });
+      expect(workerSent).toContainEqual({
+        type: "vm_proc_event",
+        processId: "vm-proc-42",
+        kind: "stderr",
+        data: "warn\n",
+      });
+      expect(workerSent).toContainEqual({
+        type: "vm_proc_event",
+        processId: "vm-proc-42",
+        kind: "exit",
+        exitCode: 0,
+      });
+
+      workerListener?.({
+        type: "host_rpc_request",
+        requestId: "rpc-kill-1",
+        sessionId: session.id,
+        method: "vm_kill",
+        params: { processId: "vm-proc-42", signal: "SIGTERM" },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(callOrder).toContain("vm.kill:vm-proc-42");
+
+      // 5. upgrade_rwd approval order: vmClient.mountPath(rwd) -> worker.update_mounts(rwd) -> worker.approval_decision
+      callOrder.length = 0;
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "approval.requested",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          approval: {
+            id: "apr-rwd-order-1",
+            sessionId: session.id,
+            requestId: "req-rwd-1",
+            kind: "upgrade_rwd",
+            toolName: "Bash",
+            title: "升级目录权限",
+            summary: "删除受保护文件",
+            input: { command: "rm old.txt" },
+            riskLevel: "high",
+            mountId: mount.id,
+            targetPath: `${mount.vmPath}/old.txt`,
+            createdAt: new Date().toISOString(),
+          },
+        },
+      });
+      await mgr.decideApproval({
+        approvalId: "apr-rwd-order-1",
+        decision: "upgrade_rwd",
+      });
+      expect(mgr.getSession(session.id)?.mounts[0].mode).toBe("rwd");
+      expect(callOrder).toEqual([
+        "vm.mountPath:rwd",
+        "worker.update_mounts:rwd",
+        "worker.approval_decision:upgrade_rwd",
+      ]);
+
+      // 6. fs_delete_blocked event from guestd emits upgrade_rwd approval
+      mgr.handleVmEvent("fs_delete_blocked", {
+        sessionId: session.id,
+        shareName: mount.name,
+        path: `${mount.vmPath}/another.txt`,
+      });
+      expect(
+        events.some(
+          (e) =>
+            e.type === "approval.requested" &&
+            e.approval.toolName === "fsguard" &&
+            e.approval.kind === "upgrade_rwd",
+        ),
+      ).toBe(true);
+
+      // 7. deleteSession revokes ALL issued leases (main + cross-provider subagent)
+      await mgr.deleteSession(session.id);
+      expect(revokedTokens).toContain("lease256-deepseek-1");
+      expect(revokedTokens).toContain("lease256-google-gemini-2");
     } finally {
       mgr.dispose();
       opsDaemon.stop();
     }
   });
 
-  it("auto-sandbox never blocks sendMessage with LocalExecConsent when VM is unavailable, and auto-starts VM when startable", async () => {
+  it("supports auto-sandbox fallback, VM auto-start, compactSession, setModel hot-switch, and crash-free legacy migration", async () => {
     const base = mkTemp();
     const dataDir = path.join(base, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    // Seed legacy configs containing retired subscription IDs & CLI binary paths BEFORE booting
+    fs.writeFileSync(
+      path.join(dataDir, "settings.json"),
+      JSON.stringify({
+        theme: "light",
+        claudeBinPath: "C:\\legacy\\claude.cmd",
+        codexBinPath: "C:\\legacy\\codex.cmd",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dataDir, "ops-fallback-store.json"),
+      JSON.stringify({
+        profiles: [
+          {
+            profile: {
+              id: "claude-subscription",
+              name: "Claude Pro",
+              track: "subscription",
+              provider: "anthropic-cli",
+              harness: "claude",
+              protocol: "native-cli",
+              baseUrl: "",
+              model: "claude-sonnet-4-5",
+              authHeader: "none",
+              hasApiKey: true,
+              isPreset: true,
+            },
+          },
+          {
+            profile: {
+              id: "ollama-local",
+              name: "Ollama / vLLM（本地）",
+              track: "api-key",
+              provider: "ollama",
+              protocol: "openai-chat",
+              baseUrl: "http://127.0.0.1:11434/v1",
+              model: "qwen2.5-coder:32b",
+              authHeader: "none",
+              hasApiKey: false,
+              isPreset: false,
+            },
+          },
+        ],
+        usage: {
+          "claude-subscription": {
+            profileId: "claude-subscription",
+            profileName: "Claude Pro",
+            requests: 2,
+            inputTokens: 500,
+            outputTokens: 200,
+            estimatedCostUsd: 0.01,
+          },
+        },
+        agentModelConfig: {
+          subagentDefault: {
+            followMain: false,
+            profileId: "claude-subscription",
+            modelId: "claude-haiku-4-5",
+          },
+          enableRoleOverrides: false,
+          roleOverrides: {},
+        },
+      }),
+      "utf8",
+    );
+    const legacySessDir = path.join(dataDir, "sessions", "cw-legacy-1");
+    fs.mkdirSync(path.join(legacySessDir, "outputs"), { recursive: true });
+    fs.writeFileSync(
+      path.join(legacySessDir, "session.json"),
+      JSON.stringify({
+        id: "cw-legacy-1",
+        title: "Old Subscription Task",
+        harness: "claude",
+        cliSessionId: "old-cli-123",
+        profileId: "claude-subscription",
+        model: "claude-sonnet-4-5",
+        permissionMode: "acceptEdits",
+        executionMode: "local",
+        status: "idle",
+        pendingApprovals: 0,
+        mountCount: 0,
+        outputCount: 0,
+        workspaceDir: legacySessDir,
+        uploads: [],
+        mounts: [],
+        outputs: [],
+        timeline: [
+          {
+            id: "u1",
+            kind: "user",
+            text: "Earlier question",
+            timestamp: "2026-12-10T00:00:00Z",
+          },
+          {
+            id: "a1",
+            kind: "text",
+            text: "Earlier answer",
+            timestamp: "2026-12-10T00:00:05Z",
+          },
+        ],
+        createdAt: "2026-12-10T00:00:00Z",
+        updatedAt: "2026-12-10T00:00:05Z",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dataDir, "schedules.json"),
+      JSON.stringify([
+        {
+          id: "sch-legacy-1",
+          name: "Legacy Cron",
+          cron: "0 9 * * *",
+          prompt: "Check health",
+          profileId: "chatgpt-codex-subscription",
+          harness: "codex",
+          readOnly: true,
+          enabled: true,
+          lastStatus: "never",
+          createdAt: "2026-12-10T00:00:00Z",
+        },
+      ]),
+      "utf8",
+    );
+
+    // SettingsStore strips legacy claudeBinPath/codexBinPath cleanly
+    const settingsStore = new SettingsStore(dataDir);
+    expect(settingsStore.get().theme).toBe("light");
+    expect("claudeBinPath" in settingsStore.get()).toBe(false);
+
+    // OpsDaemonClient filters legacy subscription profiles & preserves historical usage ledger
     const opsDaemon = new OpsDaemonClient(dataDir);
+    const loadedProfiles = await opsDaemon.listProfiles();
+    expect(loadedProfiles.some((p) => p.id === "claude-subscription")).toBe(false);
+    expect((await opsDaemon.getUsageSummary()).totalRequests).toBe(2);
+    expect(opsDaemon.getAgentModelConfig().subagentDefault.followMain).toBe(true);
+
     const vmClient = new VmClient({
       pipePath: "\\\\.\\pipe\\navis-nonexistent-autosandbox-pipe",
       bundleDir: path.join(base, "missing-bundle"),
@@ -360,22 +661,8 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       skillsDirs: [path.join(base, "no-skills")],
     });
 
-    // Save DeepSeek API key so a configured model exists
-    await opsDaemon.saveProfile({
-      id: "deepseek",
-      name: "DeepSeek",
-      track: "api-key",
-      provider: "deepseek",
-      harness: "claude",
-      protocol: "anthropic",
-      baseUrl: "https://api.deepseek.com/anthropic",
-      model: "deepseek-chat",
-      authHeader: "bearer",
-      apiKey: "sk-deepseek-test-key",
-    });
-
-    const workerSent: CliWorkerInboundMessage[] = [];
-    const workerBus: { listener?: (msg: CliWorkerOutboundMessage) => void } = {};
+    const workerSent: AgentWorkerInboundMessage[] = [];
+    let workerListener: ((msg: AgentWorkerOutboundMessage) => void) | undefined;
     const events: CoworkEvent[] = [];
 
     const mgr = new CoworkManager({
@@ -383,65 +670,98 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       opsDaemon,
       vmClient,
       skillLoader,
-      getAuthStatus: () => makeAuthStatus({ claude: false, codex: false }),
-      cliWorker: {
-        postMessage: (m) => workerSent.push(m),
+      settingsStore,
+      agentWorker: {
+        postMessage: (m) => {
+          workerSent.push(m);
+          if (m.type === "compact_session") {
+            queueMicrotask(() => {
+              workerListener?.({
+                type: "compact_result",
+                requestId: m.requestId,
+                sessionId: m.sessionId,
+                ok: true,
+                compacted: true,
+                beforeTokens: 42000,
+                afterTokens: 9000,
+                summary: "Compacted summary",
+              });
+            });
+          }
+        },
         onMessage: (h) => {
-          workerBus.listener = h;
+          workerListener = h;
         },
       },
       broadcastEvent: (ev) => events.push(ev),
     });
 
     try {
-      // VM defaults to "vm" with localExecConsented=false
-      expect(vmClient.getExecutionMode()).toEqual({
-        mode: "vm",
-        localExecConsented: false,
+      // Legacy session & schedule silently migrated to first configured profile (`ollama-local`)
+      const migratedSess = mgr.getSession("cw-legacy-1");
+      expect(migratedSess?.profileId).toBe("ollama-local");
+      expect(migratedSess?.permissionMode).toBe("auto");
+      expect("harness" in (migratedSess ?? {})).toBe(false);
+
+      const migratedSchedules = mgr.listSchedules();
+      expect(migratedSchedules[0]?.profileId).toBe("ollama-local");
+      expect("harness" in (migratedSchedules[0] ?? {})).toBe(false);
+
+      // Resuming legacy session sends legacyTimelineSeed & transparently falls back to local without LocalExecConsent
+      const sendRes = await mgr.sendMessage({
+        sessionId: "cw-legacy-1",
+        text: "Follow-up question",
       });
-
-      const session = await mgr.createSession();
-      expect(session.title).toBe("新任务");
-      expect(session.profileId).toBe("deepseek");
-      expect(session.executionMode).toBe("vm");
-
-      // sendMessage transparently falls back to isolated per-session workspace WITHOUT LocalExecConsent error
-      const res = await mgr.sendMessage({
-        sessionId: session.id,
-        text: "帮我检查当前目录结构",
-      });
-      expect(res.ok).toBe(true);
-      expect(
-        events.some(
-          (e) =>
-            e.type === "error" &&
-            (e.code === "LOCAL_EXEC_CONSENT_REQUIRED" || e.code === "VM_NOT_RUNNING"),
-        ),
-      ).toBe(false);
-
-      const startMsg = workerSent.find((m) => m.type === "start_session");
+      expect(sendRes.ok).toBe(true);
+      const startMsg = workerSent.find(
+        (m) => m.type === "start_or_update_session",
+      );
       expect(startMsg).toBeDefined();
-      if (startMsg?.type === "start_session") {
-        expect(startMsg.cwd).toBe(session.workspaceDir);
-        expect(startMsg.appendSystemPrompt).toContain(
-          path.join(session.workspaceDir, "outputs"),
-        );
+      if (startMsg?.type === "start_or_update_session") {
+        expect(startMsg.executionMode).toBe("local");
+        expect(startMsg.endpoint.leaseToken).toBe("navis-local-no-key");
+        expect(startMsg.legacyTimelineSeed).toEqual([
+          { role: "user", text: "Earlier question" },
+          { role: "assistant", text: "Earlier answer" },
+        ]);
       }
-      expect(workerSent.some((m) => m.type === "send_message")).toBe(true);
 
-      // Auto-titled from first Chinese prompt
-      expect(mgr.getSession(session.id)?.title).toBe("帮我检查当前目录结构");
+      // compactSession EIPC round-trip works cleanly
+      const compactRes = await mgr.compactSession("cw-legacy-1");
+      expect(compactRes).toEqual({
+        ok: true,
+        compacted: true,
+        beforeTokens: 42000,
+        afterTokens: 9000,
+        summary: "Compacted summary",
+        message: undefined,
+      });
 
-      // Worker approval & dialog events are localized to crisp Simplified Chinese
-      workerBus.listener?.({
+      // setModel hot-switches via update_model without restarting session
+      await mgr.setModel({
+        sessionId: "cw-legacy-1",
+        profileId: "ollama-local",
+        model: "deepseek-r1:14b",
+      });
+      expect(
+        workerSent.some(
+          (m) =>
+            m.type === "update_model" &&
+            m.endpoint.model === "deepseek-r1:14b" &&
+            m.endpoint.leaseToken === "navis-local-no-key",
+        ),
+      ).toBe(true);
+
+      // Approval & dialog localization
+      workerListener?.({
         type: "event",
         event: {
           type: "approval.requested",
-          sessionId: session.id,
+          sessionId: "cw-legacy-1",
           timestamp: new Date().toISOString(),
           approval: {
             id: "apr-zh-1",
-            sessionId: session.id,
+            sessionId: "cw-legacy-1",
             requestId: "req-1",
             kind: "can_use_tool",
             toolName: "Bash",
@@ -453,15 +773,15 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
           },
         },
       });
-      workerBus.listener?.({
+      workerListener?.({
         type: "event",
         event: {
           type: "dialog.requested",
-          sessionId: session.id,
+          sessionId: "cw-legacy-1",
           timestamp: new Date().toISOString(),
           dialog: {
             id: "dlg-zh-1",
-            sessionId: session.id,
+            sessionId: "cw-legacy-1",
             requestId: "req-2",
             title: "Clarification requested",
             prompt: "Please provide input to continue.",
@@ -484,14 +804,23 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       vmClient.dispose();
     }
 
-    // Also verify: when VM service IS connected and bundleReady=true (vmRunning=false),
-    // sendMessage auto-starts VM and runs inside the Micro-VM transparently.
+    // Verify VM auto-start when bundleReady=true (vmRunning=false)
     const base2 = mkTemp();
     const dataDir2 = path.join(base2, "data");
     const opsDaemon2 = new OpsDaemonClient(dataDir2);
+    await opsDaemon2.saveProfile({
+      id: "ollama-local",
+      name: "Ollama / vLLM（本地）",
+      track: "api-key",
+      provider: "ollama",
+      protocol: "openai-chat",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "qwen2.5-coder:32b",
+      authHeader: "none",
+    });
+
     let startVmCalled = 0;
-    let vmSpawnCalled = 0;
-    let mgr2Ref: CoworkManager | null = null;
+    const workerSent2: AgentWorkerInboundMessage[] = [];
     const startableVmClient = {
       isConnected: () => true,
       tryConnectQuietly: async () => true,
@@ -517,22 +846,6 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
         return startableVmClient.getStatus();
       },
       mountPath: async () => ({ ok: true }),
-      spawnInVm: async () => {
-        vmSpawnCalled += 1;
-        return { processId: "vm-autostart-1" };
-      },
-      writeStdinToVm: async (processId: string, data: string) => {
-        const parsed = JSON.parse(data.trim()) as Record<string, unknown>;
-        if (parsed.type === "control_request") {
-          mgr2Ref?.handleVmEvent("stdout", {
-            processId,
-            data: `${JSON.stringify({
-              type: "control_response",
-              response: { subtype: "success", request_id: parsed.request_id, response: { ok: true } },
-            })}\n`,
-          });
-        }
-      },
       killInVm: async () => undefined,
       dispose: () => undefined,
     } as unknown as VmClient;
@@ -542,23 +855,28 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       opsDaemon: opsDaemon2,
       vmClient: startableVmClient,
       skillLoader: new SkillLoader({ skillsDirs: [path.join(base2, "no-skills")] }),
-      getAuthStatus: () => makeAuthStatus({ claude: true, codex: false }),
+      agentWorker: {
+        postMessage: (m) => workerSent2.push(m),
+        onMessage: () => undefined,
+      },
       broadcastEvent: () => undefined,
     });
-    mgr2Ref = mgr2;
     try {
       const s2 = await mgr2.createSession();
-      const sendRes = await mgr2.sendMessage({ sessionId: s2.id, text: "Run in VM" });
-      expect(sendRes.ok).toBe(true);
+      const res2 = await mgr2.sendMessage({ sessionId: s2.id, text: "Run in VM" });
+      expect(res2.ok).toBe(true);
       expect(startVmCalled).toBe(1);
-      expect(vmSpawnCalled).toBe(1);
+      const start2 = workerSent2.find((m) => m.type === "start_or_update_session");
+      expect(
+        start2?.type === "start_or_update_session" ? start2.executionMode : null,
+      ).toBe("vm");
     } finally {
       mgr2.dispose();
       opsDaemon2.stop();
     }
   });
 
-  it("enforces configured-only model selection, clean preset lifecycle, persistence, and subscription toggle", async () => {
+  it("enforces configured-only model selection, preset lifecycle, and refuses raw API key fallback when daemon is offline", async () => {
     const base = mkTemp();
     const dataDir = path.join(base, "data");
     let opsDaemon = new OpsDaemonClient(dataDir);
@@ -571,43 +889,38 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       skillsDirs: [path.resolve(process.cwd(), "../../skills")],
     });
 
-    // Verify bundled skills keep English IDs while exposing Chinese display names/descriptions
     const skills = skillLoader.listSkills();
     const wsSkill = skills.find((s) => s.id === "cowork-workspace");
     expect(wsSkill).toBeDefined();
     expect(wsSkill?.name).toContain("工作区");
     expect(wsSkill?.description).toContain("uploads/");
 
-    const noAuth = makeAuthStatus({ claude: false, codex: false });
-    const claudeAuth = makeAuthStatus({ claude: true, codex: false });
-
     try {
-      // 1. Fresh state with no CLI logins & no saved keys: ZERO presets are configured (including ollama-local!)
       const initialProfiles = await opsDaemon.listProfiles();
-      expect(initialProfiles.length).toBeGreaterThanOrEqual(10);
+      expect(initialProfiles.length).toBe(11);
+      expect(initialProfiles.some((p) => p.id === "google-gemini")).toBe(true);
       expect(
-        initialProfiles.filter((p) =>
-          isModelProfileConfigured(p, noAuth, opsDaemon.getDisabledSubscriptionIds()),
-        ),
+        initialProfiles.filter((p) => isModelProfileConfigured(p)),
       ).toHaveLength(0);
 
       const events: CoworkEvent[] = [];
-      let currentAuth = noAuth;
+      const workerSent: AgentWorkerInboundMessage[] = [];
       const mgr = new CoworkManager({
         dataDir,
         opsDaemon,
         vmClient,
         skillLoader,
-        getAuthStatus: () => currentAuth,
+        agentWorker: {
+          postMessage: (m) => workerSent.push(m),
+          onMessage: () => undefined,
+        },
         broadcastEvent: (ev) => events.push(ev),
       });
 
       try {
-        // createSession omits profileId -> gets "" instead of unconfigured preset
         const emptySess = await mgr.createSession();
         expect(emptySess.profileId).toBe("");
 
-        // sendMessage emits exact Chinese guidance error
         const res = await mgr.sendMessage({
           sessionId: emptySess.id,
           text: "你好",
@@ -618,133 +931,76 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
         );
         expect(errEvt).toBeDefined();
         if (errEvt?.type === "error") {
-          expect(errEvt.message).toBe(
-            "尚未配置可用模型，请先在「设置 → 模型与订阅」中添加 API 密钥或登录官方订阅。",
-          );
+          expect(errEvt.message).toContain("模型供应商");
         }
 
-        // 2. Saving DeepSeek with an API key marks it configured and persists across restart
+        // Save DeepSeek API key -> configured & persisted across restart
         const savedDs = await opsDaemon.saveProfile({
           id: "deepseek",
           name: "DeepSeek",
           track: "api-key",
           provider: "deepseek",
-          harness: "claude",
           protocol: "anthropic",
           baseUrl: "https://api.deepseek.com/anthropic",
           model: "deepseek-chat",
           authHeader: "bearer",
-          apiKey: "sk-live-deepseek",
+          apiKey: "sk-live-deepseek-never-leak",
         });
         expect(savedDs.hasApiKey).toBe(true);
         expect(savedDs.isPreset).toBe(false);
-        expect(isModelProfileConfigured(savedDs, noAuth)).toBe(true);
+        expect(isModelProfileConfigured(savedDs)).toBe(true);
 
-        // 3. Saving Ollama (no API key) flips isPreset=false and marks it configured
+        // Sending with ops-daemon offline MUST fail with PROXY_LEASE_UNAVAILABLE and NEVER leak raw key
+        const dsSess = await mgr.createSession({ profileId: "deepseek" });
+        const noLeaseRes = await mgr.sendMessage({
+          sessionId: dsSess.id,
+          text: "test no lease",
+        });
+        expect(noLeaseRes.ok).toBe(false);
+        expect(
+          events.some(
+            (e) => e.type === "error" && e.code === "PROXY_LEASE_UNAVAILABLE",
+          ),
+        ).toBe(true);
+        expect(JSON.stringify(workerSent)).not.toContain(
+          "sk-live-deepseek-never-leak",
+        );
+
+        // Save Ollama (keyless) -> configured
         const savedOllama = await opsDaemon.saveProfile({
           id: "ollama-local",
           name: "Ollama / vLLM（本地）",
           track: "api-key",
           provider: "ollama",
-          harness: "claude",
           protocol: "openai-chat",
           baseUrl: "http://127.0.0.1:11434/v1",
           model: "qwen2.5-coder:32b",
           authHeader: "none",
         });
         expect(savedOllama.isPreset).toBe(false);
-        expect(isModelProfileConfigured(savedOllama, noAuth)).toBe(true);
+        expect(isModelProfileConfigured(savedOllama)).toBe(true);
 
-        // Restart OpsDaemonClient -> both DeepSeek and Ollama remain configured!
+        // Restart OpsDaemonClient -> both remain configured
         opsDaemon.stop();
         opsDaemon = new OpsDaemonClient(dataDir);
         const reloadedProfiles = await opsDaemon.listProfiles();
         const configuredAfterRestart = reloadedProfiles.filter((p) =>
-          isModelProfileConfigured(p, noAuth, opsDaemon.getDisabledSubscriptionIds()),
+          isModelProfileConfigured(p),
         );
         expect(configuredAfterRestart.map((p) => p.id).sort()).toEqual([
           "deepseek",
           "ollama-local",
         ]);
 
-        // 4. Deleting presets clears key and resets hasApiKey=false, isPreset=true while keeping templates
+        // Deleting presets resets templates cleanly
         await opsDaemon.deleteProfile("deepseek");
         await opsDaemon.deleteProfile("ollama-local");
         const afterDelete = await opsDaemon.listProfiles();
-        const dsAfter = afterDelete.find((p) => p.id === "deepseek");
-        const ollamaAfter = afterDelete.find((p) => p.id === "ollama-local");
-        expect(dsAfter).toBeDefined();
-        expect(dsAfter?.hasApiKey).toBe(false);
-        expect(dsAfter?.isPreset).toBe(true);
-        expect(ollamaAfter).toBeDefined();
-        expect(ollamaAfter?.hasApiKey).toBe(false);
-        expect(ollamaAfter?.isPreset).toBe(true);
+        expect(afterDelete.find((p) => p.id === "deepseek")?.isPreset).toBe(true);
+        expect(afterDelete.find((p) => p.id === "ollama-local")?.isPreset).toBe(true);
         expect(
-          afterDelete.filter((p) =>
-            isModelProfileConfigured(p, noAuth, opsDaemon.getDisabledSubscriptionIds()),
-          ),
+          afterDelete.filter((p) => isModelProfileConfigured(p)),
         ).toHaveLength(0);
-
-        // 5. Logged-in Claude CLI auto-activates claude-subscription; deleteProfile hides it cleanly across restarts
-        currentAuth = claudeAuth;
-        const mgrAfterRestart = new CoworkManager({
-          dataDir,
-          opsDaemon,
-          vmClient,
-          skillLoader,
-          getAuthStatus: () => currentAuth,
-          broadcastEvent: () => undefined,
-        });
-        try {
-          const autoSubSession = await mgrAfterRestart.createSession();
-          expect(autoSubSession.profileId).toBe("claude-subscription");
-
-          await opsDaemon.deleteProfile("claude-subscription");
-          expect(opsDaemon.isSubscriptionDisabled("claude-subscription")).toBe(true);
-
-          // Persist check across restart
-          opsDaemon.stop();
-          const opsDaemon2 = new OpsDaemonClient(dataDir);
-          try {
-            expect(opsDaemon2.isSubscriptionDisabled("claude-subscription")).toBe(true);
-            const list2 = await opsDaemon2.listProfiles();
-            const sub2 = list2.find((p) => p.id === "claude-subscription")!;
-            expect(sub2.hasApiKey).toBe(false);
-            expect(
-              isModelProfileConfigured(
-                sub2,
-                claudeAuth,
-                opsDaemon2.getDisabledSubscriptionIds(),
-              ),
-            ).toBe(false);
-
-            // Re-enabling via saveProfile removes from disabledSubscriptionIds
-            const reEnabled = await opsDaemon2.saveProfile({
-              id: "claude-subscription",
-              name: sub2.name,
-              track: "subscription",
-              provider: sub2.provider,
-              harness: "claude",
-              protocol: "cli-native",
-              baseUrl: "",
-              model: sub2.model,
-              authHeader: "none",
-            });
-            expect(opsDaemon2.isSubscriptionDisabled("claude-subscription")).toBe(false);
-            expect(reEnabled.hasApiKey).toBe(true);
-            expect(
-              isModelProfileConfigured(
-                reEnabled,
-                claudeAuth,
-                opsDaemon2.getDisabledSubscriptionIds(),
-              ),
-            ).toBe(true);
-          } finally {
-            opsDaemon2.stop();
-          }
-        } finally {
-          mgrAfterRestart.dispose();
-        }
       } finally {
         mgr.dispose();
       }
@@ -754,7 +1010,7 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
     }
   });
 
-  it("rejects allow_always on RiskDestructive approvals without stranding pendingApprovals or mcp_mutating calls", async () => {
+  it("rejects allow_always on RiskDestructive approvals without stranding pendingApprovals or overwriting denied status", async () => {
     const base = mkTemp();
     const dataDir = path.join(base, "data");
     const opsDaemon = new OpsDaemonClient(dataDir);
@@ -778,15 +1034,15 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       return nextDecideOk;
     };
 
-    const workerBus: { listener?: (msg: CliWorkerOutboundMessage) => void } = {};
-    const workerSent: CliWorkerInboundMessage[] = [];
+    const workerBus: { listener?: (msg: AgentWorkerOutboundMessage) => void } = {};
+    const workerSent: AgentWorkerInboundMessage[] = [];
 
     const mgr = new CoworkManager({
       dataDir,
       opsDaemon,
       vmClient,
       skillLoader,
-      cliWorker: {
+      agentWorker: {
         postMessage: (m) => workerSent.push(m),
         onMessage: (h) => {
           workerBus.listener = h;
@@ -815,7 +1071,6 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       expect(mgr.listPendingApprovals().approvals).toHaveLength(1);
       expect(mgr.getSession(session.id)?.status).toBe("waiting_approval");
 
-      // Rejects allow_always immediately without deleting or calling daemon
       const bypassRes = await mgr.decideApproval({
         approvalId: "apr-mcp-dest-1",
         decision: "allow_always",
@@ -824,7 +1079,6 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       expect(decideCalls).toHaveLength(0);
       expect(mgr.listPendingApprovals().approvals).toHaveLength(1);
 
-      // Failed daemon response (e.g. HTTP 400) keeps approval pending (never strands)
       nextDecideOk = false;
       const failedAllowRes = await mgr.decideApproval({
         approvalId: "apr-mcp-dest-1",
@@ -834,7 +1088,6 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       expect(decideCalls).toHaveLength(1);
       expect(mgr.listPendingApprovals().approvals).toHaveLength(1);
 
-      // Retry with successful daemon response clears pending approval
       nextDecideOk = true;
       const okAllowRes = await mgr.decideApproval({
         approvalId: "apr-mcp-dest-1",
@@ -845,7 +1098,18 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       expect(mgr.listPendingApprovals().approvals).toHaveLength(0);
       expect(mgr.getSession(session.id)?.status).toBe("running");
 
-      // 2. Worker destructive approval also rejects allow_always without stranding
+      // 2. Worker destructive approval also rejects allow_always and preserves denied status
+      workerBus.listener?.({
+        type: "event",
+        event: {
+          type: "tool.call",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          toolId: "tc-rm-1",
+          toolName: "Bash",
+          input: { command: "rm -rf /tmp/test" },
+        },
+      });
       workerBus.listener?.({
         type: "event",
         event: {
@@ -853,9 +1117,10 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
           sessionId: session.id,
           timestamp: new Date().toISOString(),
           approval: {
-            id: "apr-cli-dest-2",
+            id: "apr-agent-dest-2",
             sessionId: session.id,
-            requestId: "req-cli-2",
+            requestId: "req-agent-2",
+            toolCallId: "tc-rm-1",
             kind: "can_use_tool",
             toolName: "Bash",
             title: "Approve tool: Bash",
@@ -868,28 +1133,202 @@ describe("CoworkManager session lifecycle, mounts, uploads, outputs & search", (
       });
 
       expect(mgr.listPendingApprovals().approvals).toHaveLength(1);
-      const cliBypass = await mgr.decideApproval({
-        approvalId: "apr-cli-dest-2",
+      const agentBypass = await mgr.decideApproval({
+        approvalId: "apr-agent-dest-2",
         decision: "allow_always",
       });
-      expect(cliBypass.ok).toBe(false);
+      expect(agentBypass.ok).toBe(false);
       expect(mgr.listPendingApprovals().approvals).toHaveLength(1);
       expect(workerSent.some((m) => m.type === "approval_decision")).toBe(false);
 
-      const cliAllow = await mgr.decideApproval({
-        approvalId: "apr-cli-dest-2",
-        decision: "allow",
+      const agentDeny = await mgr.decideApproval({
+        approvalId: "apr-agent-dest-2",
+        decision: "deny",
+        reason: "too risky",
       });
-      expect(cliAllow.ok).toBe(true);
+      expect(agentDeny.ok).toBe(true);
       expect(mgr.listPendingApprovals().approvals).toHaveLength(0);
       expect(workerSent).toContainEqual({
         type: "approval_decision",
         sessionId: session.id,
-        approvalId: "apr-cli-dest-2",
-        decision: "allow",
-        reason: undefined,
+        approvalId: "apr-agent-dest-2",
+        decision: "deny",
+        reason: "too risky",
         updatedInput: undefined,
       });
+
+      // Subsequent tool.result(isError: true) MUST NOT overwrite "denied" -> "error"
+      workerBus.listener?.({
+        type: "event",
+        event: {
+          type: "tool.result",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          toolId: "tc-rm-1",
+          output: "User denied",
+          isError: true,
+        },
+      });
+      const deniedEntry = mgr
+        .getSession(session.id)
+        ?.timeline.find((e) => e.kind === "tool" && e.toolId === "tc-rm-1");
+      expect(deniedEntry?.kind === "tool" ? deniedEntry.status : null).toBe(
+        "denied",
+      );
+    } finally {
+      mgr.dispose();
+      opsDaemon.stop();
+      vmClient.dispose();
+    }
+  });
+
+  it("never escalates rw mount to rwd on Read/Write/Edit approvals, while still prompting upgrade_rwd on delete commands", async () => {
+    const base = mkTemp();
+    const dataDir = path.join(base, "data");
+    const rwHostDir = path.join(base, "rw-project");
+    fs.mkdirSync(rwHostDir, { recursive: true });
+
+    const opsDaemon = new OpsDaemonClient(dataDir);
+    const settingsStore = new SettingsStore(dataDir);
+    const vmClient = new VmClient({
+      pipePath: "\\\\.\\pipe\\navis-nonexistent-rw-guard-pipe",
+      bundleDir: path.join(base, "missing"),
+      stateFilePath: path.join(dataDir, "vm-state.json"),
+    });
+    const skillLoader = new SkillLoader({
+      skillsDirs: [path.join(base, "no-skills")],
+    });
+
+    let workerListener: ((msg: AgentWorkerOutboundMessage) => void) | undefined;
+    const workerSent: AgentWorkerInboundMessage[] = [];
+    const events: CoworkEvent[] = [];
+
+    const mgr = new CoworkManager({
+      dataDir,
+      opsDaemon,
+      vmClient,
+      skillLoader,
+      settingsStore,
+      agentWorker: {
+        postMessage: (m) => workerSent.push(m),
+        onMessage: (h) => {
+          workerListener = h;
+        },
+      },
+      broadcastEvent: (ev) => events.push(ev),
+    });
+
+    try {
+      const session = await mgr.createSession({
+        title: "RW Mount Guard Test",
+        permissionMode: "ask",
+        initialFolderPath: rwHostDir,
+        initialFolderMode: "rw",
+      });
+      const mount = session.mounts[0];
+      expect(mount.mode).toBe("rw");
+
+      // 1. Write / Edit / Read approvals targeting an `rw` mount MUST remain `can_use_tool`
+      //    and allowing them MUST keep the mount mode strictly `rw`.
+      const nonDeleteCases = [
+        {
+          id: "apr-rw-write-1",
+          toolName: "Write",
+          targetPath: path.join(rwHostDir, "notes.txt"),
+          input: { file_path: path.join(rwHostDir, "notes.txt"), content: "hi" },
+          riskLevel: "medium" as const,
+        },
+        {
+          id: "apr-rw-edit-1",
+          toolName: "Edit",
+          targetPath: path.join(rwHostDir, ".env"),
+          input: {
+            file_path: path.join(rwHostDir, ".env"),
+            old_string: "A=1",
+            new_string: "A=2",
+          },
+          riskLevel: "high" as const,
+        },
+        {
+          id: "apr-rw-read-1",
+          toolName: "Read",
+          targetPath: path.join(rwHostDir, ".ssh", "id_rsa"),
+          input: { file_path: path.join(rwHostDir, ".ssh", "id_rsa") },
+          riskLevel: "high" as const,
+        },
+      ];
+
+      for (const tc of nonDeleteCases) {
+        workerListener?.({
+          type: "event",
+          event: {
+            type: "approval.requested",
+            sessionId: session.id,
+            timestamp: new Date().toISOString(),
+            approval: {
+              id: tc.id,
+              sessionId: session.id,
+              requestId: tc.id,
+              toolCallId: `call-${tc.id}`,
+              kind: "can_use_tool",
+              toolName: tc.toolName,
+              title: `Approve tool: ${tc.toolName}`,
+              summary: `Target: ${tc.targetPath}`,
+              input: tc.input,
+              riskLevel: tc.riskLevel,
+              targetPath: tc.targetPath,
+              createdAt: new Date().toISOString(),
+            },
+          },
+        });
+
+        const stored = mgr
+          .listPendingApprovals()
+          .approvals.find((a) => a.id === tc.id);
+        expect(stored?.kind).toBe("can_use_tool");
+
+        const res = await mgr.decideApproval({
+          approvalId: tc.id,
+          decision: "allow",
+        });
+        expect(res.ok).toBe(true);
+        expect(mgr.getSession(session.id)?.mounts[0].mode).toBe("rw");
+        expect(
+          workerSent.some(
+            (m) =>
+              m.type === "update_mounts" &&
+              m.mounts.some((mt) => mt.id === mount.id && mt.mode === "rwd"),
+          ),
+        ).toBe(false);
+      }
+
+      // 2. An actual destructive delete Bash command targeting the `rw` mount STILL enriches to `upgrade_rwd`
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "approval.requested",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          approval: {
+            id: "apr-rw-del-bash-1",
+            sessionId: session.id,
+            requestId: "apr-rw-del-bash-1",
+            toolCallId: "call-del-1",
+            kind: "can_use_tool",
+            toolName: "Bash",
+            title: "Approve tool: Bash",
+            summary: `Command: rm ${path.join(rwHostDir, "old.txt")}`,
+            input: { command: `rm ${path.join(rwHostDir, "old.txt")}` },
+            riskLevel: "high",
+            targetPath: path.join(rwHostDir, "old.txt"),
+            createdAt: new Date().toISOString(),
+          },
+        },
+      });
+      const delStored = mgr
+        .listPendingApprovals()
+        .approvals.find((a) => a.id === "apr-rw-del-bash-1");
+      expect(delStored?.kind).toBe("upgrade_rwd");
     } finally {
       mgr.dispose();
       opsDaemon.stop();

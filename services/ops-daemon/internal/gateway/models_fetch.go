@@ -69,6 +69,10 @@ var compatBaseSuffixes = []string{
 // BuildModelsProbeCandidates derives ordered deduplicated /models URL candidates
 // following Kimi Code Desktop's suffix-stripping fallback strategy.
 func BuildModelsProbeCandidates(rawBaseURL string) ([]string, error) {
+	return buildModelsProbeCandidatesForProtocol(rawBaseURL, "")
+}
+
+func buildModelsProbeCandidatesForProtocol(rawBaseURL, protocol string) ([]string, error) {
 	u, err := parseUpstreamURL(rawBaseURL)
 	if err != nil {
 		return nil, err
@@ -88,8 +92,14 @@ func BuildModelsProbeCandidates(rawBaseURL string) ([]string, error) {
 		return candidates, nil
 	}
 
+	trimmedPath := strings.TrimRight(u.Path, "/")
+	isGoogle := protocol == store.ProtocolGoogle || strings.Contains(strings.ToLower(u.Host), "googleapis.com")
+
 	// Primary candidates using raw base URL
-	if strings.HasSuffix(u.Path, "/v1") {
+	if isVersionSegment(lastPathSegment(trimmedPath)) {
+		add(base + "/models")
+	} else if isGoogle {
+		add(base + "/v1beta/models")
 		add(base + "/models")
 	} else {
 		add(base + "/v1/models")
@@ -97,16 +107,17 @@ func BuildModelsProbeCandidates(rawBaseURL string) ([]string, error) {
 	}
 
 	// Fallback candidates stripping Anthropic/Coding-Plan compat suffixes
-	strippedPath := strings.TrimRight(u.Path, "/")
-	for _, sfx := range compatBaseSuffixes {
-		if strings.HasSuffix(strings.ToLower(strippedPath), sfx) {
-			trimmedPath := strings.TrimRight(strippedPath[:len(strippedPath)-len(sfx)], "/")
-			uCopy := *u
-			uCopy.Path = trimmedPath
-			strippedBase := strings.TrimRight(uCopy.String(), "/")
-			add(strippedBase + "/v1/models")
-			add(strippedBase + "/models")
-			break
+	if !isGoogle {
+		for _, sfx := range compatBaseSuffixes {
+			if strings.HasSuffix(strings.ToLower(trimmedPath), sfx) {
+				stripped := strings.TrimRight(trimmedPath[:len(trimmedPath)-len(sfx)], "/")
+				uCopy := *u
+				uCopy.Path = stripped
+				strippedBase := strings.TrimRight(uCopy.String(), "/")
+				add(strippedBase + "/v1/models")
+				add(strippedBase + "/models")
+				break
+			}
 		}
 	}
 	return candidates, nil
@@ -242,6 +253,7 @@ func extractContextSizeFromModelItem(item map[string]any) int {
 		"max_model_len",
 		"max_input_tokens",
 		"input_token_limit",
+		"inputTokenLimit",
 		"max_prompt_tokens",
 		"max_seq_len",
 		"n_ctx",
@@ -330,7 +342,11 @@ func (g *Gateway) FetchDraftModels(ctx context.Context, req FetchModelsDraftReq)
 		p.Protocol = store.ProtocolAnthropic
 	}
 	if p.AuthHeader == "" {
-		p.AuthHeader = store.AuthBearer
+		if p.Protocol == store.ProtocolGoogle {
+			p.AuthHeader = store.AuthXGoogAPIKey
+		} else {
+			p.AuthHeader = store.AuthBearer
+		}
 	}
 	return g.fetchWithProfile(ctx, p)
 }
@@ -346,7 +362,7 @@ func (g *Gateway) fetchWithProfile(ctx context.Context, p store.ModelProfile) Fe
 			Message:   "API key is not configured",
 		}
 	}
-	candidates, err := BuildModelsProbeCandidates(p.BaseURL)
+	candidates, err := buildModelsProbeCandidatesForProtocol(p.BaseURL, p.Protocol)
 	if err != nil {
 		return FetchModelsResult{
 			OK:        false,

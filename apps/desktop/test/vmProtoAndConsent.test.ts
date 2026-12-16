@@ -118,4 +118,32 @@ describe("vmproto length-prefixed framing & LocalExecConsent gate", () => {
       client.dispose();
     }
   });
+
+  it("frames exec, fsRead, fsWrite RPC requests and domain error responses (-32022 / -32023) losslessly", () => {
+    const decoder = new VmProtoFrameDecoder();
+    const frames = Buffer.concat([
+      encodeVmProtoFrame({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "exec",
+        params: { sessionId: "cw-1", command: "rg", args: ["--json", "foo"], cwd: "/sessions/cw-1" },
+      }),
+      encodeVmProtoFrame({
+        jsonrpc: "2.0",
+        id: 11,
+        error: { code: -32022, message: "read-only mount" },
+      }),
+      encodeVmProtoFrame({
+        jsonrpc: "2.0",
+        id: 12,
+        error: { code: -32023, message: "path blocked" },
+      }),
+    ]);
+
+    const decoded = decoder.push(frames);
+    expect(decoded).toHaveLength(3);
+    expect(decoded[0].method).toBe("exec");
+    expect(decoded[1].error?.code).toBe(-32022);
+    expect(decoded[2].error?.code).toBe(-32023);
+  });
 });

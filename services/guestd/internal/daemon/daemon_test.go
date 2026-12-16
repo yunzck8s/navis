@@ -83,6 +83,20 @@ func TestHelperProcess(t *testing.T) {
 		fmt.Fprint(os.Stdout, "bye-stdout\n")
 		fmt.Fprint(os.Stderr, "bye-stderr\n")
 		os.Exit(code)
+	case "flood":
+		count := 200
+		if idx+1 < len(args) {
+			if n, err := strconv.Atoi(args[idx+1]); err == nil && n > 0 {
+				count = n
+			}
+		}
+		line := strings.Repeat("A", 64) + "\n"
+		errLine := strings.Repeat("E", 32) + "\n"
+		for i := 0; i < count; i++ {
+			fmt.Fprint(os.Stdout, line)
+			fmt.Fprint(os.Stderr, errLine)
+		}
+		os.Exit(0)
 	default:
 		os.Exit(2)
 	}

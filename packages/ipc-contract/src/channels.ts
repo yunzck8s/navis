@@ -45,6 +45,7 @@ export const EIPC_CHANNELS = {
     readOutputPreview: eipcMessageChannel("cowork", "readOutputPreview"),
     exportOutput: eipcMessageChannel("cowork", "exportOutput"),
     searchTranscripts: eipcMessageChannel("cowork", "searchTranscripts"),
+    compactSession: eipcMessageChannel("cowork", "compactSession"),
     onEvent: eipcEventChannel("cowork", "onEvent"),
   },
   approval: {
@@ -60,8 +61,7 @@ export const EIPC_CHANNELS = {
     fetchModels: eipcMessageChannel("models", "fetchModels"),
     getAgentConfig: eipcMessageChannel("models", "getAgentConfig"),
     saveAgentConfig: eipcMessageChannel("models", "saveAgentConfig"),
-    getAuthStatus: eipcMessageChannel("models", "getAuthStatus"),
-    triggerOfficialLogin: eipcMessageChannel("models", "triggerOfficialLogin"),
+    getGatewayStatus: eipcMessageChannel("models", "getGatewayStatus"),
     getUsageSummary: eipcMessageChannel("models", "getUsageSummary"),
   },
   vm: {

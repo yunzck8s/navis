@@ -35,8 +35,8 @@ import type {
   PtyWorkerOutboundMessage,
 } from "../workers/ptyHostWorker.js";
 import type {
-  CliWorkerInboundMessage,
-  CliWorkerOutboundMessage,
+  AgentWorkerInboundMessage,
+  AgentWorkerOutboundMessage,
   McpWorkerInboundMessage,
   McpWorkerOutboundMessage,
   SearchWorkerInboundMessage,
@@ -276,10 +276,10 @@ if (!gotSingleInstanceLock) {
     await opsDaemon.start().catch(() => false);
 
     // Spawn dedicated Utility Process workers
-    const cliWorker = wrapUtilityProcess<
-      CliWorkerInboundMessage,
-      CliWorkerOutboundMessage
-    >("workers/cliSpawnHostWorker.js", "navis-cli-spawn-host");
+    const agentWorker = wrapUtilityProcess<
+      AgentWorkerInboundMessage,
+      AgentWorkerOutboundMessage
+    >("workers/agentRuntimeWorker.js", "navis-agent-runtime");
 
     const mcpWorker = wrapUtilityProcess<
       McpWorkerInboundMessage,
@@ -341,7 +341,7 @@ if (!gotSingleInstanceLock) {
           desktopIntegration.notifyUser(settingsStore.get(), payload);
         }
       },
-      cliWorker,
+      agentWorker,
       mcpWorker,
       searchWorker,
       selectFolder: async (opts) => {
@@ -458,17 +458,14 @@ if (!gotSingleInstanceLock) {
         );
       }
     });
-    win.webContents.on(
-      "console-message",
-      (_ev, level, message, line, sourceId) => {
-        if (level >= 2) {
-          devLogger.log(
-            "renderer",
-            `level=${level} ${sourceId}:${line} ${message}`,
-          );
-        }
-      },
-    );
+    win.webContents.on("console-message", (event) => {
+      if (event.level === "warning" || event.level === "error") {
+        devLogger.log(
+          "renderer",
+          `level=${event.level} ${event.sourceId}:${event.lineNumber} ${event.message}`,
+        );
+      }
+    });
     win.webContents.on("render-process-gone", (_ev, details) => {
       devLogger.log(
         "renderer",

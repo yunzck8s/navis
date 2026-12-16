@@ -540,7 +540,7 @@ export function DeveloperTab({
               }}
             >
               <span style={{ color: "var(--text-secondary)" }}>
-                Cowork 内置工具信道（sdkMcpServers）：cowork · scheduled-tasks · skills
+                Cowork 内置宿主工具：cowork · scheduled-tasks · skills
               </span>
               <span
                 className="rounded-full px-2 py-0.5 text-[11px] font-medium"

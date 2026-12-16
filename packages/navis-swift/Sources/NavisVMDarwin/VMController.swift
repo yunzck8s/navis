@@ -273,6 +273,27 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
         return .object([
             "totalBytes": .int(Int64(totalBytes)),
             "totalMB": .int(Int64(totalBytes / (1024 * 1024))),
+            "totalMb": .int(Int64(totalBytes / (1024 * 1024))),
+        ])
+    }
+
+    func diagnostics() -> JSONValue {
+        let runningObj = isRunning().objectValue
+        let vmState = runningObj?["state"]?.stringValue ?? "stopped"
+
+        stateLock.lock()
+        let connected = (guestConnection != nil)
+        let activeShares = sharedDirectories.count
+        let bundleReady = (currentConfig != nil)
+        stateLock.unlock()
+
+        return .object([
+            "serviceVersion": .string(VMProtoConstants.daemonVersion),
+            "platform": .string("darwin"),
+            "vmState": .string(vmState),
+            "guestConnected": .bool(connected),
+            "activeShares": .int(Int64(activeShares)),
+            "bundleReady": .bool(bundleReady),
         ])
     }
 
@@ -287,35 +308,65 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
             )
         }
 
-        let shareKey = params.shareName
-        guard !shareKey.isEmpty, !shareKey.contains("/"), shareKey != ".", shareKey != ".." else {
+        let shareKey = params.resolvedShareName
+        guard !shareKey.isEmpty, !shareKey.contains("/"), !shareKey.contains("\\"), shareKey != ".", shareKey != ".." else {
             throw VMProtoError.rpcError(
                 code: RPCErrorCode.invalidParams,
                 message: "invalid share name '\(shareKey)'"
             )
         }
 
+        var canonicalHostPath = params.hostPath ?? ""
         if mode == "off" {
             updateDirectoryShare(key: shareKey, directory: nil, mode: "off")
         } else {
-            let resolvedURL = try validateHostSharePath(params.hostPath)
+            guard let rawHostPath = params.hostPath, !rawHostPath.isEmpty else {
+                throw VMProtoError.rpcError(
+                    code: RPCErrorCode.invalidParams,
+                    message: "hostPath is required when mode is '\(mode)'"
+                )
+            }
+            let resolvedURL = try validateHostSharePath(rawHostPath)
+            canonicalHostPath = resolvedURL.path
             // Enforce read-only at hypervisor VirtioFS boundary for "ro";
             // "rw" (write-without-delete) and "rwd" are further enforced by navis-fsguard in guest.
             let sharedDir = VZSharedDirectory(url: resolvedURL, readOnly: mode == "ro")
             updateDirectoryShare(key: shareKey, directory: sharedDir, mode: mode)
         }
 
+        let effectiveGuestPath: String
+        if let gp = params.guestPath, !gp.isEmpty {
+            effectiveGuestPath = gp
+        } else {
+            effectiveGuestPath = "/sessions/mnt/\(shareKey)"
+        }
+
         // Notify navis-guestd over vsock if already connected so navis-fsguard applies ro/rw/rwd/hidefs
         if isGuestCurrentlyConnected() {
-            let guestPayload = try encodeToJSONValue(params)
-            _ = try? forwardToGuest(method: "mountPath", params: guestPayload, timeoutSec: 15)
+            var guestObj: [String: JSONValue] = [
+                "shareName": .string(shareKey),
+                "guestPath": .string(effectiveGuestPath),
+                "mode": .string(mode),
+            ]
+            if let sessionId = params.sessionId, !sessionId.isEmpty {
+                guestObj["sessionId"] = .string(sessionId)
+            }
+            if !canonicalHostPath.isEmpty {
+                guestObj["hostPath"] = .string(canonicalHostPath)
+            }
+            if let globs = params.resolvedHideGlobs, !globs.isEmpty {
+                guestObj["hideGlobs"] = .array(globs.map { .string($0) })
+            }
+            _ = try forwardToGuest(method: "mountPath", params: .object(guestObj), timeoutSec: 15)
         }
 
         return .object([
             "mounted": .bool(mode != "off"),
+            "shareName": .string(shareKey),
             "name": .string(shareKey),
+            "hostPath": .string(canonicalHostPath),
             "mode": .string(mode),
-            "guestPath": .string(params.guestPath ?? "/sessions/mnt/\(shareKey)"),
+            "guestPath": .string(effectiveGuestPath),
         ])
     }
 
@@ -430,7 +481,7 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
             throw err
         case .success(let reply):
             if let rpcErr = reply.error {
-                throw VMProtoError.rpcError(code: rpcErr.code, message: rpcErr.message)
+                throw VMProtoError.rpcError(code: rpcErr.code, message: rpcErr.message, data: rpcErr.data)
             }
             return reply.result ?? .object([:])
         }
@@ -557,11 +608,13 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
     }
 
     private func syncInitialTime() {
-        let nowSec = Int64(Date().timeIntervalSince1970)
+        var ts = timespec()
+        clock_gettime(CLOCK_REALTIME, &ts)
+        let nowNano = Int64(ts.tv_sec) * 1_000_000_000 + Int64(ts.tv_nsec)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             _ = try? self?.forwardToGuest(
                 method: "syncTime",
-                params: .object(["unixSeconds": .int(nowSec)]),
+                params: .object(["unixNano": .int(nowNano)]),
                 timeoutSec: 5
             )
         }
@@ -696,7 +749,17 @@ final class VMController {
         return .object(["connected": .bool(false)])
     }
     func getHostMemory() -> JSONValue {
-        return .object(["totalBytes": .int(0), "totalMB": .int(0)])
+        return .object(["totalBytes": .int(0), "totalMB": .int(0), "totalMb": .int(0)])
+    }
+    func diagnostics() -> JSONValue {
+        return .object([
+            "serviceVersion": .string(VMProtoConstants.daemonVersion),
+            "platform": .string("unsupported"),
+            "vmState": .string("stopped"),
+            "guestConnected": .bool(false),
+            "activeShares": .int(0),
+            "bundleReady": .bool(false),
+        ])
     }
     func mountPath(_ params: MountPathParams) throws -> JSONValue {
         throw VMProtoError.rpcError(code: RPCErrorCode.internalError, message: "navis-vm-darwin requires macOS 13+")

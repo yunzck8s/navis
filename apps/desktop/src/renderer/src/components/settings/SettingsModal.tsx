@@ -114,9 +114,7 @@ export function SettingsModal() {
   const jumpToItem = (item: (typeof SETTINGS_SEARCH_CATALOG)[number]) => {
     setSettingsTab(item.tab);
     if (item.tab === "models") {
-      setShowAddProvider(
-        item.id === "official-subs" || item.id === "api-templates",
-      );
+      setShowAddProvider(item.id === "api-templates");
     }
     if (item.tab === "customize" && (item.subTab === "mcp" || item.subTab === "skills")) {
       setCustomizeSubTab(item.subTab);
@@ -148,8 +146,8 @@ export function SettingsModal() {
   const paneTitle =
     settingsTab === "models"
       ? showAddProvider
-        ? "添加供应商与订阅"
-        : "已添加的供应商与订阅"
+        ? "添加模型供应商"
+        : "已添加的模型供应商"
       : (activeNav?.label ?? "设置");
 
   const waitingColdSettle = !initialized && profiles.length === 0;

@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { CoworkEvent } from "@navis/ipc-contract";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AuthStatus, CoworkEvent } from "@navis/ipc-contract";
 import { CoworkManager } from "../src/main/coworkManager.js";
 import { createCoworkInternalServers } from "../src/main/internalMcp/coworkSdkServer.js";
 import {
@@ -13,10 +13,9 @@ import {
 import { OpsDaemonClient } from "../src/main/opsDaemonClient.js";
 import { SkillLoader } from "../src/main/skillLoader.js";
 import { VmClient } from "../src/main/vmClient.js";
-import { ClaudeControlProtocol } from "../src/workers/protocol/claudeControlProtocol.js";
 import type {
-  CliWorkerInboundMessage,
-  CliWorkerOutboundMessage,
+  AgentWorkerInboundMessage,
+  AgentWorkerOutboundMessage,
   McpWorkerInboundMessage,
   McpWorkerOutboundMessage,
 } from "../src/workers/workerMessages.js";
@@ -29,31 +28,13 @@ function mkTemp(prefix = "navis-sdk-mcp-"): string {
   return dir;
 }
 
-function makeAuthStatus(claude = true): AuthStatus {
-  return {
-    claude: {
-      installed: claude,
-      authenticated: claude,
-      loginCommand: "claude /login",
-      note: claude ? "已登录" : "未登录",
-    },
-    codex: {
-      installed: false,
-      authenticated: false,
-      loginCommand: "codex login",
-      note: "未登录",
-    },
-    opsDaemonConnected: false,
-  };
-}
-
 afterEach(() => {
   while (tmpDirs.length > 0) {
     fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
   }
 });
 
-describe("In-process SdkMcpHost & Cowork internal servers", () => {
+describe("In-process SdkMcpHost & Cowork internal servers bridged via agentRuntimeWorker", () => {
   it("handles JSON-RPC 2.0 initialize, notifications/initialized, ping, tools/list, and tools/call errors cleanly", async () => {
     const srv = createSdkMcpServer({
       name: "test-sdk",
@@ -137,7 +118,7 @@ describe("In-process SdkMcpHost & Cowork internal servers", () => {
     expect(callErr.result.content[0].text).toContain("simulated failure");
   });
 
-  it("supports present_files, request_cowork_directory, allow_cowork_file_delete, scheduled-tasks, skills, and external proxy", async () => {
+  it("supports present_files, request_cowork_directory, allow_cowork_file_delete, scheduled-tasks, skills, and external mcp_rpc proxy", async () => {
     const base = mkTemp();
     const dataDir = path.join(base, "data");
     const repoDir = path.join(base, "my-repo");
@@ -148,12 +129,23 @@ describe("In-process SdkMcpHost & Cowork internal servers", () => {
     fs.writeFileSync(outsideFile, "do not leak");
 
     const events: CoworkEvent[] = [];
-    const cliSent: CliWorkerInboundMessage[] = [];
+    const agentSent: AgentWorkerInboundMessage[] = [];
     const mcpSent: McpWorkerInboundMessage[] = [];
-    let cliListener: ((msg: CliWorkerOutboundMessage) => void) | undefined;
+    let agentListener: ((msg: AgentWorkerOutboundMessage) => void) | undefined;
     let mcpListener: ((msg: McpWorkerOutboundMessage) => void) | undefined;
 
     const opsDaemon = new OpsDaemonClient(dataDir);
+    await opsDaemon.saveProfile({
+      id: "ollama-local",
+      name: "Ollama / vLLM（本地）",
+      track: "api-key",
+      provider: "ollama",
+      protocol: "openai-chat",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "qwen2.5-coder:32b",
+      authHeader: "none",
+    });
+
     const vmClient = new VmClient({
       pipePath: "\\\\.\\pipe\\navis-nonexistent-sdk-mcp-pipe",
       bundleDir: path.join(base, "bundle"),
@@ -169,12 +161,11 @@ describe("In-process SdkMcpHost & Cowork internal servers", () => {
       opsDaemon,
       vmClient,
       skillLoader,
-      getAuthStatus: () => makeAuthStatus(true),
       selectFolder: async () => pickedDir,
-      cliWorker: {
-        postMessage: (m) => cliSent.push(m),
+      agentWorker: {
+        postMessage: (m) => agentSent.push(m),
         onMessage: (h) => {
-          cliListener = h;
+          agentListener = h;
         },
       },
       mcpWorker: {
@@ -245,23 +236,22 @@ describe("In-process SdkMcpHost & Cowork internal servers", () => {
       expect(listed[0].tools).toHaveLength(1);
       expect(events.some((e) => e.type === "mcp.status" && e.toolCount === 1)).toBe(true);
 
-      // 3. Create session & send message -> Claude starts with sdkMcpServers (NO temp mcpServers)
+      // 3. Create session & send message -> agentWorker receives internalHostServers + externalMcpServers
       const session = await mgr.createSession({ title: "SDK MCP Test" });
       await mgr.sendMessage({ sessionId: session.id, text: "Run task" });
 
-      const startMsg = cliSent.find((m) => m.type === "start_session");
+      const startMsg = agentSent.find((m) => m.type === "start_or_update_session");
       expect(startMsg).toBeDefined();
-      if (startMsg?.type === "start_session") {
-        expect(startMsg.sdkMcpServers).toEqual([
+      if (startMsg?.type === "start_or_update_session") {
+        expect(startMsg.mcpConfig.internalHostServers).toEqual([
           "cowork",
           "scheduled-tasks",
           "skills",
-          "github",
         ]);
-        expect(startMsg.mcpServers).toBeUndefined();
+        expect(startMsg.mcpConfig.externalMcpServers).toEqual(["github"]);
       }
 
-      // 4. present_files promotes scratchpad file into outputs/ and blocks out-of-root files
+      // 4. present_files promotes scratchpad file into outputs/ with non-empty presentedPaths & blocks escape
       const scratchFile = path.join(session.workspaceDir, "draft.md");
       fs.writeFileSync(scratchFile, "# Report\nDone.");
       const presentOk = (await mgr.handleSessionMcpMessage(session.id, "cowork", {
@@ -276,7 +266,8 @@ describe("In-process SdkMcpHost & Cowork internal servers", () => {
         events.some(
           (e) =>
             e.type === "output.updated" &&
-            e.presentedPaths?.includes("draft.md"),
+            Array.isArray(e.presentedPaths) &&
+            e.presentedPaths.includes("draft.md"),
         ),
       ).toBe(true);
 
@@ -333,7 +324,7 @@ describe("In-process SdkMcpHost & Cowork internal servers", () => {
       expect(pickerRes.result.content[0].text).toContain('"mounted":true');
       expect(mgr.getSession(session.id)?.mounts).toHaveLength(2);
 
-      // 6. allow_cowork_file_delete upgrades rw mount -> rwd on approval
+      // 6. allow_cowork_file_delete upgrades rw mount -> rwd on approval and notifies worker update_mounts
       const targetInRepo = path.join(repoDir, "old.txt");
       const delPromise = mgr.handleSessionMcpMessage(session.id, "cowork", {
         jsonrpc: "2.0",
@@ -358,61 +349,76 @@ describe("In-process SdkMcpHost & Cowork internal servers", () => {
       const delRes = await delPromise;
       expect(delRes.result.content[0].text).toContain('"mode":"rwd"');
       expect(mgr.getSession(session.id)?.mounts[0].mode).toBe("rwd");
+      expect(
+        agentSent.some(
+          (m) => m.type === "update_mounts" && m.mounts[0]?.mode === "rwd",
+        ),
+      ).toBe(true);
 
-      // 7. scheduled-tasks & skills internal servers work over mcp_request worker bridge
-      cliListener?.({
-        type: "mcp_request",
-        requestId: "cli-mcp-1",
+      // 7. scheduled-tasks & external github server work over host_rpc_request("mcp_rpc")
+      agentListener?.({
+        type: "host_rpc_request",
+        requestId: "agent-mcp-1",
         sessionId: session.id,
-        serverName: "scheduled-tasks",
-        message: {
-          jsonrpc: "2.0",
-          id: 20,
-          method: "tools/call",
-          params: {
-            name: "create_scheduled_task",
-            arguments: { name: "Nightly", cron: "0 2 * * *", prompt: "Check status" },
+        method: "mcp_rpc",
+        params: {
+          serverName: "scheduled-tasks",
+          message: {
+            jsonrpc: "2.0",
+            id: 20,
+            method: "tools/call",
+            params: {
+              name: "create_scheduled_task",
+              arguments: { name: "Nightly", cron: "0 2 * * *", prompt: "Check status" },
+            },
           },
         },
       });
       await new Promise((r) => setTimeout(r, 20));
-      const mcpReply1 = cliSent.find(
-        (m) => m.type === "mcp_response" && m.requestId === "cli-mcp-1",
+      const mcpReply1 = agentSent.find(
+        (m) => m.type === "host_rpc_response" && m.requestId === "agent-mcp-1",
       );
       expect(mcpReply1).toBeDefined();
-      expect(mgr.listSchedules()).toHaveLength(1);
+      const schedules = mgr.listSchedules();
+      expect(schedules).toHaveLength(1);
+      expect(schedules[0].profileId).toBe("ollama-local");
+      expect(schedules[0].profileId).not.toBe("claude-subscription");
 
-      cliListener?.({
-        type: "mcp_request",
-        requestId: "cli-mcp-2",
+      agentListener?.({
+        type: "host_rpc_request",
+        requestId: "agent-mcp-2",
         sessionId: session.id,
-        serverName: "github",
-        message: {
-          jsonrpc: "2.0",
-          id: 21,
-          method: "tools/call",
-          params: { name: "search_issues", arguments: { q: "navis" } },
+        method: "mcp_rpc",
+        params: {
+          serverName: "github",
+          message: {
+            jsonrpc: "2.0",
+            id: 21,
+            method: "tools/call",
+            params: { name: "search_issues", arguments: { q: "navis" } },
+          },
         },
       });
       await new Promise((r) => setTimeout(r, 20));
-      const mcpReply2 = cliSent.find(
-        (m) => m.type === "mcp_response" && m.requestId === "cli-mcp-2",
+      const mcpReply2 = agentSent.find(
+        (m) => m.type === "host_rpc_response" && m.requestId === "agent-mcp-2",
       );
       expect(mcpReply2).toBeDefined();
-      if (mcpReply2?.type === "mcp_response") {
-        expect(JSON.stringify(mcpReply2.response)).toContain("proxied-github-ok");
+      if (mcpReply2?.type === "host_rpc_response") {
+        expect(JSON.stringify(mcpReply2.result)).toContain("proxied-github-ok");
       }
 
-      // 8. Toggling external MCP pushes mcp_set_servers hot-reload to live Claude sessions
+      // 8. Toggling external MCP pushes update_mcp_config hot-reload to live agentWorker sessions
       mgr.toggleMcpServer(extSrv.id, false);
-      const hotReload = cliSent.find((m) => m.type === "mcp_set_servers");
+      const hotReload = agentSent.find((m) => m.type === "update_mcp_config");
       expect(hotReload).toBeDefined();
-      if (hotReload?.type === "mcp_set_servers") {
-        expect(Object.keys(hotReload.servers)).toEqual([
+      if (hotReload?.type === "update_mcp_config") {
+        expect(hotReload.mcpConfig.internalHostServers).toEqual([
           "cowork",
           "scheduled-tasks",
           "skills",
         ]);
+        expect(hotReload.mcpConfig.externalMcpServers).toEqual([]);
       }
 
       // Reload still works cleanly
@@ -425,9 +431,8 @@ describe("In-process SdkMcpHost & Cowork internal servers", () => {
     }
   });
 
-  it("wires ClaudeControlProtocol sdkMcpServers, mcp_message requests/notifications, sendMcpSetServers, and autoAllowTools", async () => {
-    const outbound: Array<Record<string, unknown>> = [];
-    const events: CoworkEvent[] = [];
+  it("exposes clean manifests, auto-allow tool names, and creates schedules without claude-subscription defaults", async () => {
+    const createdPayloads: Array<Record<string, unknown>> = [];
     const internal = createCoworkInternalServers({
       getSession: () => null,
       addFolderMount: async () => {
@@ -439,8 +444,19 @@ describe("In-process SdkMcpHost & Cowork internal servers", () => {
       requestHostApproval: async () => ({ decision: "deny" }),
       onFilesPresented: () => undefined,
       listSchedules: () => [],
-      createSchedule: () => {
-        throw new Error("unused");
+      createSchedule: (req) => {
+        createdPayloads.push(req as unknown as Record<string, unknown>);
+        return {
+          id: "sch-1",
+          name: req.name,
+          cron: req.cron,
+          prompt: req.prompt,
+          profileId: req.profileId ?? "",
+          readOnly: req.readOnly,
+          enabled: true,
+          lastStatus: "never",
+          createdAt: new Date().toISOString(),
+        };
       },
       toggleSchedule: () => {
         throw new Error("unused");
@@ -448,101 +464,28 @@ describe("In-process SdkMcpHost & Cowork internal servers", () => {
       listSkills: () => [],
     });
 
-    const proto = new ClaudeControlProtocol("cw-proto-sdk", {
-      writeLine: (line) => outbound.push(JSON.parse(line) as Record<string, unknown>),
-      emitEvent: (ev) => events.push(ev),
-      autoAllowTools: INTERNAL_AUTO_ALLOW_MCP_TOOLS,
-      handleMcpMessage: (serverName, message) =>
-        internal.dispatch({ sessionId: "cw-proto-sdk" }, serverName, message),
+    expect(internal.listServerNames()).toEqual([
+      "cowork",
+      "scheduled-tasks",
+      "skills",
+    ]);
+    const manifests = internal.captureManifests();
+    expect(manifests.cowork.toolsListResult.tools.map((t) => t.name)).toContain(
+      "present_files",
+    );
+    expect(INTERNAL_AUTO_ALLOW_MCP_TOOLS).toContain("mcp__cowork__present_files");
+
+    await internal.dispatch({ sessionId: "cw-none" }, "scheduled-tasks", {
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: {
+        name: "create_scheduled_task",
+        arguments: { name: "Check", cron: "0 * * * *", prompt: "Status" },
+      },
     });
-
-    const initPromise = proto.sendInitialize({
-      sdkMcpServers: internal.listServerNames(),
-      sdkMcpServerManifests: internal.captureManifests(),
-    });
-    const initReq = outbound[0].request as {
-      sdkMcpServers: string[];
-      sdkMcpServerManifests: Record<string, unknown>;
-    };
-    expect(initReq.sdkMcpServers).toEqual(["cowork", "scheduled-tasks", "skills"]);
-    expect(initReq.sdkMcpServerManifests.cowork).toBeDefined();
-
-    proto.handleLine(
-      JSON.stringify({
-        type: "control_response",
-        response: { subtype: "success", request_id: outbound[0].request_id, response: {} },
-      }),
-    );
-    await initPromise;
-
-    // CLI queries cowork tools/list via mcp_message
-    proto.handleLine(
-      JSON.stringify({
-        type: "control_request",
-        request_id: "cli-mcp-list",
-        request: {
-          subtype: "mcp_message",
-          server_name: "cowork",
-          message: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-        },
-      }),
-    );
-    await new Promise((r) => setTimeout(r, 10));
-    const listResp = outbound[outbound.length - 1] as {
-      response: { response: { mcp_response: { result: { tools: Array<{ name: string }> } } } };
-    };
-    expect(
-      listResp.response.response.mcp_response.result.tools.map((t) => t.name),
-    ).toContain("present_files");
-
-    // Notification returns immediate ack
-    proto.handleLine(
-      JSON.stringify({
-        type: "control_request",
-        request_id: "cli-mcp-notif",
-        request: {
-          subtype: "mcp_message",
-          server_name: "cowork",
-          message: { jsonrpc: "2.0", method: "notifications/initialized" },
-        },
-      }),
-    );
-    await new Promise((r) => setTimeout(r, 10));
-    expect(
-      (outbound[outbound.length - 1] as { response: { request_id: string } }).response
-        .request_id,
-    ).toBe("cli-mcp-notif");
-
-    // Auto-allowed internal tools do not emit duplicate approval cards
-    proto.handleLine(
-      JSON.stringify({
-        type: "control_request",
-        request_id: "cli-allow-present",
-        request: {
-          subtype: "can_use_tool",
-          tool_name: "mcp__cowork__present_files",
-          input: { filepaths: ["report.md"] },
-        },
-      }),
-    );
-    expect(events.some((e) => e.type === "approval.requested")).toBe(false);
-    expect(
-      (outbound[outbound.length - 1] as { response: { response: { behavior: string } } })
-        .response.response.behavior,
-    ).toBe("allow");
-
-    // sendMcpSetServers emits subtype: "mcp_set_servers"
-    const setPromise = proto.sendMcpSetServers({
-      cowork: { type: "sdk", name: "cowork" },
-    });
-    const setReq = outbound[outbound.length - 1];
-    expect((setReq.request as { subtype: string }).subtype).toBe("mcp_set_servers");
-    proto.handleLine(
-      JSON.stringify({
-        type: "control_response",
-        response: { subtype: "success", request_id: setReq.request_id, response: {} },
-      }),
-    );
-    await expect(setPromise).resolves.toEqual({});
+    expect(createdPayloads).toHaveLength(1);
+    expect(createdPayloads[0].profileId).toBeUndefined();
+    expect("harness" in createdPayloads[0]).toBe(false);
   });
 });

@@ -25,13 +25,13 @@ export interface SettingsNavItem {
 
 /**
  * 1:1 Claude Desktop 4-group sidebar structure (adapted to Navis local-first stack):
- * Group 0: 模型与订阅 / 用量 / Agent 调度
+ * Group 0: 模型供应商 / 用量 / Agent 调度
  * Group 1: 外观 / 个性化 / 功能能力 / 通知 / 隐私与数据
  * Group 2: Cowork / 自定义 / Kubernetes / SSH 与终端
  * Group 3: 桌面应用 / 开发者
  */
 export const SETTINGS_NAV: SettingsNavItem[] = [
-  { id: "models", label: "模型与订阅", icon: KeyRound, group: 0 },
+  { id: "models", label: "模型供应商", icon: KeyRound, group: 0 },
   { id: "usage", label: "用量", icon: Activity, group: 0 },
   { id: "agents", label: "Agent 调度", icon: Bot, group: 0 },
 
@@ -67,16 +67,11 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchItem[] = [
     keywords: "models enabled active 模型 已启用 上下文 能力",
   },
   {
-    id: "official-subs",
-    tab: "models",
-    title: "官方订阅（Claude / Codex CLI）",
-    keywords: "claude codex oauth cli 订阅 登录",
-  },
-  {
     id: "api-templates",
     tab: "models",
     title: "API 密钥与编程套餐模板",
-    keywords: "api key deepseek kimi glm qwen minimax openrouter ollama",
+    keywords:
+      "api key anthropic openai google gemini deepseek kimi glm qwen minimax openrouter ollama",
   },
   {
     id: "usage-summary",
@@ -88,13 +83,7 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchItem[] = [
     id: "agent-routing",
     tab: "agents",
     title: "主 / 子 Agent 模型分层调度",
-    keywords: "subagent agent explore plan review 子agent 调度 分层",
-  },
-  {
-    id: "cli-binaries",
-    tab: "agents",
-    title: "CLI 可执行文件路径覆盖（Claude / Codex）",
-    keywords: "cli binary path claude codex 可执行文件 路径",
+    keywords: "subagent agent explore plan review 子agent 调度 分层 跨供应商",
   },
   {
     id: "theme-appearance",

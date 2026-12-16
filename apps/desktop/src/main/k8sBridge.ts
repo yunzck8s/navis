@@ -1103,7 +1103,7 @@ export class K8sBridge {
           ok: false,
           sessionId: session.id,
           error:
-            "未能启动 AI 诊断：请先在「设置 → 模型与订阅」配置可用模型后重试。",
+            "未能启动 AI 诊断：请先在「设置 → 模型供应商」配置可用模型后重试。",
         };
       }
       return { ok: true, sessionId: session.id };

@@ -16,7 +16,7 @@ export type SettingsChangeListener = (
 /**
  * Main-process authoritative persistence for all Navis user settings
  * (`<dataDir>/settings.json`). Replaces scattered renderer localStorage keys so
- * OS integrations, VM config, CLI paths, and storage relocation share one source
+ * OS integrations, VM config, and storage relocation share one source
  * of truth.
  */
 export class SettingsStore {

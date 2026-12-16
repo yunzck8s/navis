@@ -179,8 +179,8 @@ export function CommandPalette() {
       },
       {
         id: "models-settings",
-        label: "配置模型与订阅",
-        keywords: "模型 订阅 api key claude deepseek kimi glm",
+        label: "配置模型供应商",
+        keywords: "模型 供应商 api key claude openai gemini deepseek kimi glm",
         icon: KeyRound,
         run: () => openSettings("models"),
       },

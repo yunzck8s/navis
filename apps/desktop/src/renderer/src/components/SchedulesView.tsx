@@ -30,7 +30,6 @@ function formatScheduleStatus(status: string): string {
 export function SchedulesView() {
   const schedules = useAppStore((s) => s.schedules);
   const profiles = useAppStore((s) => s.profiles);
-  const authStatus = useAppStore((s) => s.authStatus);
   const createSchedule = useAppStore((s) => s.createSchedule);
   const toggleSchedule = useAppStore((s) => s.toggleSchedule);
   const deleteSchedule = useAppStore((s) => s.deleteSchedule);
@@ -38,8 +37,8 @@ export function SchedulesView() {
   const openSettings = useAppStore((s) => s.openSettings);
 
   const configuredProfiles = useMemo(
-    () => getConfiguredProfiles(profiles, authStatus),
-    [profiles, authStatus],
+    () => getConfiguredProfiles(profiles),
+    [profiles],
   );
 
   const [name, setName] = useState("");
@@ -69,7 +68,7 @@ export function SchedulesView() {
       cron: cron.trim(),
       prompt: prompt.trim(),
       profileId: chosen.id,
-      harness: chosen.harness,
+      model: chosen.model || undefined,
       readOnly,
     });
     setName("");

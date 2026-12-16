@@ -99,6 +99,18 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
                   hasApiKey: true,
                   enabled: true,
                 },
+                {
+                  id: "google-gemini",
+                  name: "Google Gemini",
+                  track: "api-key",
+                  provider: "google",
+                  protocol: "google",
+                  baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+                  model: "gemini-2.5-pro",
+                  authHeader: "x-goog-api-key",
+                  hasApiKey: true,
+                  enabled: true,
+                },
               ],
             }),
           );
@@ -152,12 +164,12 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
             JSON.stringify({
-              ok: true,
+              ok: false,
               track: "subscription",
               protocol: "native-cli",
               latencyMs: 1,
               message:
-                "Native CLI subscription profile (handled directly by official CLI; no API key required)",
+                "Legacy CLI subscription profile is deprecated; configure an API key or external gateway profile",
             }),
           );
           return;
@@ -303,12 +315,10 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
       const health = await client.healthz();
       expect(health?.status).toBe("ok");
 
-      // 1. GET /api/profiles unwrapping & normalization
+      // 1. GET /api/profiles filters out legacy subscription rows and normalizes google-gemini & coding-plan
       const profiles = await client.listProfiles();
       expect(profiles).toHaveLength(3);
-      const claudeSub = profiles.find((p) => p.id === "claude-subscription");
-      expect(claudeSub?.protocol).toBe("cli-native");
-      expect(claudeSub?.hasApiKey).toBe(true);
+      expect(profiles.find((p) => p.id === "claude-subscription")).toBeUndefined();
       const kimi = profiles.find((p) => p.id === "kimi");
       expect(kimi?.track).toBe("api-key");
       expect(kimi?.codingPlanTag).toBe("Coding Plan");
@@ -316,14 +326,22 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
       expect(ds?.track).toBe("api-key");
       expect(ds?.codingPlanTag).toBe("Anthropic 兼容");
       expect(ds?.hasApiKey).toBe(true);
+      const gemini = profiles.find((p) => p.id === "google-gemini");
+      expect(gemini?.protocol).toBe("google");
+      expect(gemini?.authHeader).toBe("x-goog-api-key");
 
-      // 2. POST /api/profiles sends Go-compatible payload
+      const gwStatus = await client.getGatewayStatus();
+      expect(gwStatus).toEqual({
+        opsDaemonConnected: true,
+        opsDaemonAddr: addrStr,
+      });
+
+      // 2. POST /api/profiles sends Go-compatible payload (zero harness)
       await client.saveProfile({
         id: "custom-glm",
         name: "Custom GLM",
         track: "api-key",
         provider: "zhipu",
-        harness: "claude",
         protocol: "anthropic",
         baseUrl: "https://open.bigmodel.cn/api/anthropic",
         model: "glm-4.5",
@@ -346,9 +364,9 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
       expect(authFailRes.message).toContain("鉴权失败");
       expect(authFailRes.message).toContain("HTTP 401");
 
-      const subTestRes = await client.testProfile("claude-subscription");
-      expect(subTestRes.ok).toBe(true);
-      expect(subTestRes.message).toContain("官方 CLI 订阅");
+      const legacySubTestRes = await client.testProfile("claude-subscription");
+      expect(legacySubTestRes.ok).toBe(false);
+      expect(legacySubTestRes.message).toContain("已下线");
 
       const noKeyRes = await client.testProfile("anthropic-api");
       expect(noKeyRes.ok).toBe(false);
@@ -486,6 +504,39 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
               guestPath: params.guestPath,
               mode: params.mode,
             };
+          } else if (msg.method === "exec") {
+            result = {
+              exitCode: 0,
+              stdout: `ran:${String(params.command)}`,
+              stderr: "",
+              truncated: false,
+              timedOut: false,
+              durationMs: 12,
+            };
+          } else if (msg.method === "fsRead") {
+            if (String(params.path).startsWith("/run/navis/9p")) {
+              sock.write(
+                encodeVmProtoFrame({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  error: { code: -32023, message: "path blocked outside /sessions" },
+                }),
+              );
+              continue;
+            }
+            result = {
+              content: "hello from guestd",
+              encoding: "utf8",
+              sizeBytes: 17,
+              truncated: false,
+              isDir: false,
+              mtimeMs: 1700000000000,
+            };
+          } else if (msg.method === "fsWrite") {
+            result = {
+              path: String(params.path),
+              bytesWritten: String(params.content ?? "").length,
+            };
           }
 
           sock.write(
@@ -534,6 +585,42 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
       const mountCall = receivedCalls.find((c) => c.method === "mountPath");
       expect(mountCall?.params.shareName).toBe("my-repo");
       expect(mountCall?.params.name).toBe("my-repo");
+
+      // Verify new vmproto exec / fsRead / fsWrite RPCs & ErrCodePathBlocked propagation
+      const execRes = await client.execInVm({
+        sessionId: "cw-1",
+        command: "rg",
+        args: ["--json", "hello"],
+        cwd: "/sessions/cw-1",
+        timeoutMs: 15_000,
+      });
+      expect(execRes.exitCode).toBe(0);
+      expect(execRes.stdout).toBe("ran:rg");
+
+      const readRes = await client.fsReadInVm({
+        sessionId: "cw-1",
+        path: "/sessions/cw-1/mnt/my-repo/README.md",
+      });
+      expect(readRes.content).toBe("hello from guestd");
+      expect(readRes.encoding).toBe("utf8");
+
+      await expect(
+        client.fsReadInVm({
+          sessionId: "cw-1",
+          path: "/run/navis/9p/escape",
+        }),
+      ).rejects.toThrow(/-32023/);
+
+      const writeRes = await client.fsWriteInVm({
+        sessionId: "cw-1",
+        path: "/sessions/cw-1/outputs/result.txt",
+        content: "done!",
+        createDirs: true,
+      });
+      expect(writeRes).toEqual({
+        path: "/sessions/cw-1/outputs/result.txt",
+        bytesWritten: 5,
+      });
 
       // Verify server-pushed notification (no id) reaches onEvent
       serverSockets[0]?.write(
@@ -844,7 +931,6 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
           createSession: async () => ({
             id: "cw-diag-1",
             title: "Diag",
-            harness: "claude",
             profileId: "deepseek",
             model: "deepseek-chat",
             permissionMode: "auto",

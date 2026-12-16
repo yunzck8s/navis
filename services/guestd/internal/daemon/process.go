@@ -18,6 +18,8 @@ import (
 	"github.com/yunzck8s/navis/services/pkg/vmproto"
 )
 
+const defaultProcessReapDelay = 60 * time.Second
+
 type managedProcess struct {
 	id  string
 	pid int
@@ -27,10 +29,11 @@ type managedProcess struct {
 	stdin       io.WriteCloser
 	stdinClosed bool
 
-	stateMu  sync.RWMutex
-	running  bool
-	exitCode *int
-	doneCh   chan struct{}
+	stateMu   sync.RWMutex
+	running   bool
+	exitCode  *int
+	doneCh    chan struct{}
+	reapTimer *time.Timer
 }
 
 func (p *managedProcess) isRunning() bool {
@@ -108,7 +111,12 @@ func (d *Daemon) handleSpawn(_ context.Context, ownerPeer *vmproto.Peer, raw jso
 	}
 	d.procMu.RUnlock()
 
+	if params.Cwd != "" && isBlockedBackingPath(params.Cwd) {
+		return nil, pathBlockedErr(fmt.Sprintf("spawn: access to host backing path %q is blocked; use /sessions/ via fsguard", params.Cwd))
+	}
+
 	cmd := exec.Command(params.Command, params.Args...)
+	configureProcessGroup(cmd)
 	if params.Cwd != "" {
 		cmd.Dir = params.Cwd
 	}
@@ -196,6 +204,8 @@ func (d *Daemon) handleSpawn(_ context.Context, ownerPeer *vmproto.Peer, raw jso
 			Error:     errStr,
 			Timestamp: d.now().UnixMilli(),
 		})
+
+		d.scheduleProcessReap(procID, proc)
 	}()
 
 	return vmproto.SpawnResult{
@@ -350,25 +360,61 @@ func (d *Daemon) handleIsProcessRunning(raw json.RawMessage) (any, error) {
 	}, nil
 }
 
+func (d *Daemon) scheduleProcessReap(procID string, proc *managedProcess) {
+	if d.closed.Load() {
+		return
+	}
+	delay := d.procReapDelay
+	if delay <= 0 {
+		delay = defaultProcessReapDelay
+	}
+	timer := time.AfterFunc(delay, func() {
+		d.procMu.Lock()
+		if cur, ok := d.procs[procID]; ok && cur == proc {
+			delete(d.procs, procID)
+		}
+		d.procMu.Unlock()
+	})
+
+	proc.stateMu.Lock()
+	proc.reapTimer = timer
+	proc.stateMu.Unlock()
+
+	if d.closed.Load() {
+		timer.Stop()
+	}
+}
+
 func (d *Daemon) killAllProcesses() {
 	d.procMu.RLock()
-	procs := make([]*managedProcess, 0, len(d.procs))
+	allProcs := make([]*managedProcess, 0, len(d.procs))
+	runningProcs := make([]*managedProcess, 0, len(d.procs))
 	for _, p := range d.procs {
+		allProcs = append(allProcs, p)
 		if p.isRunning() {
-			procs = append(procs, p)
+			runningProcs = append(runningProcs, p)
 		}
 	}
 	d.procMu.RUnlock()
 
-	for _, p := range procs {
+	for _, p := range allProcs {
+		p.stateMu.Lock()
+		if p.reapTimer != nil {
+			p.reapTimer.Stop()
+			p.reapTimer = nil
+		}
+		p.stateMu.Unlock()
+	}
+
+	for _, p := range runningProcs {
 		p.closeStdin()
 		if p.cmd != nil && p.cmd.Process != nil {
-			_ = p.cmd.Process.Kill()
+			_ = forceKillProcessGroup(p.cmd.Process)
 		}
 	}
 	deadline := time.NewTimer(2 * time.Second)
 	defer deadline.Stop()
-	for _, p := range procs {
+	for _, p := range runningProcs {
 		select {
 		case <-p.doneCh:
 		case <-deadline.C:

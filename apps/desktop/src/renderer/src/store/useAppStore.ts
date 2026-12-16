@@ -4,7 +4,7 @@ import {
   ApprovalDecision,
   AppSettings,
   AppSettingsPatch,
-  AuthStatus,
+  CompactSessionResult,
   CoworkEvent,
   CoworkSession,
   CoworkSessionSummary,
@@ -13,6 +13,7 @@ import {
   DEFAULT_APP_SETTINGS,
   FetchProfileModelsRequest,
   FetchProfileModelsResult,
+  GatewayStatus,
   McpServerConfig,
   ModelProfile,
   MountMode,
@@ -40,7 +41,11 @@ import {
   VmStatus,
 } from "@navis/ipc-contract";
 import { create } from "zustand";
-import { getConfiguredProfiles, getProfileDisplayName } from "../lib/modelConfig";
+import {
+  formatCompactTokens,
+  getConfiguredProfiles,
+  getProfileDisplayName,
+} from "../lib/modelConfig";
 import { getNavisApi } from "../lib/navisClient";
 import { type ToastTone, useToastStore } from "./useToastStore";
 
@@ -181,7 +186,7 @@ interface AppState {
   pendingDialogs: PendingDialog[];
 
   profiles: ModelProfile[];
-  authStatus: AuthStatus | null;
+  gatewayStatus: GatewayStatus | null;
   agentModelConfig: AgentModelConfig;
   usageSummary: UsageSummary | null;
   vmStatus: VmStatus | null;
@@ -235,6 +240,7 @@ interface AppState {
   deleteSession(sessionId: string): Promise<void>;
   sendMessage(text: string, attachments?: string[]): Promise<void>;
   interruptActiveSession(): Promise<void>;
+  compactSession(sessionId?: string): Promise<CompactSessionResult | null>;
   setSessionModel(profileId: string, model?: string): Promise<void>;
   setSessionPermissionMode(mode: PermissionMode): Promise<void>;
   addFolderMount(hostPath?: string, mode?: MountMode): Promise<void>;
@@ -268,7 +274,6 @@ interface AppState {
     req: FetchProfileModelsRequest,
   ): Promise<FetchProfileModelsResult>;
   saveAgentModelConfig(config: AgentModelConfig): Promise<AgentModelConfig>;
-  triggerOfficialLogin(provider: "claude" | "codex"): Promise<string>;
 
   refreshVmStatus(): Promise<void>;
   startVm(): Promise<void>;
@@ -330,9 +335,9 @@ function foldTimeline(
         {
           id: `init-${Date.now()}-${Math.random()}`,
           kind: "session_init",
-          harness: event.harness,
+          engine: event.engine,
+          provider: event.provider,
           model: event.model,
-          cliSessionId: event.cliSessionId,
           mcpStatus: event.mcpStatus,
           timestamp: event.timestamp,
         },
@@ -398,21 +403,41 @@ function foldTimeline(
               ...e,
               output: event.output,
               isError: event.isError,
-              status: event.isError ? "error" : "done",
+              status:
+                e.status === "denied"
+                  ? "denied"
+                  : event.isError
+                    ? "error"
+                    : "done",
             }
           : e,
       );
     case "approval.requested": {
       let targetIdx = -1;
-      for (let i = next.length - 1; i >= 0; i--) {
-        const entry = next[i];
-        if (entry.kind === "tool" && entry.status === "running") {
-          if (entry.toolName === event.approval.toolName) {
+      if (event.approval.toolCallId) {
+        for (let i = next.length - 1; i >= 0; i--) {
+          const entry = next[i];
+          if (
+            entry.kind === "tool" &&
+            entry.toolId === event.approval.toolCallId &&
+            entry.status === "running"
+          ) {
             targetIdx = i;
             break;
           }
-          if (targetIdx === -1) {
-            targetIdx = i;
+        }
+      }
+      if (targetIdx === -1) {
+        for (let i = next.length - 1; i >= 0; i--) {
+          const entry = next[i];
+          if (entry.kind === "tool" && entry.status === "running") {
+            if (entry.toolName === event.approval.toolName) {
+              targetIdx = i;
+              break;
+            }
+            if (targetIdx === -1) {
+              targetIdx = i;
+            }
           }
         }
       }
@@ -575,7 +600,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   pendingDialogs: [],
 
   profiles: [],
-  authStatus: null,
+  gatewayStatus: null,
   agentModelConfig: {
     subagentDefault: { followMain: true },
     enableRoleOverrides: false,
@@ -837,7 +862,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       sessions,
       pending,
       profiles,
-      authStatus,
+      gatewayStatus,
       agentModelConfig,
       usageSummary,
       vmStatus,
@@ -852,7 +877,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       safeIpcCall(() => api.cowork.listSessions(), []),
       safeIpcCall(() => api.approval.listPending(), { approvals: [], dialogs: [] }),
       safeIpcCall(() => api.models.listProfiles(), []),
-      safeIpcCall(() => api.models.getAuthStatus(), state.authStatus),
+      safeIpcCall(() => api.models.getGatewayStatus(), state.gatewayStatus),
       safeIpcCall(() => api.models.getAgentConfig(), state.agentModelConfig),
       safeIpcCall(() => api.models.getUsageSummary(), state.usageSummary),
       safeIpcCall(() => api.vm.getStatus(), state.vmStatus),
@@ -892,7 +917,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       pendingApprovals: pending.approvals,
       pendingDialogs: pending.dialogs,
       profiles,
-      authStatus,
+      gatewayStatus,
       agentModelConfig,
       usageSummary,
       vmStatus,
@@ -931,7 +956,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const api = getNavisApi();
     try {
       const state = get();
-      const configured = getConfiguredProfiles(state.profiles, state.authStatus);
+      const configured = getConfiguredProfiles(state.profiles);
       const firstConfigured = configured[0];
       const payload: CreateSessionRequest = {
         permissionMode: state.defaultPermissionMode,
@@ -941,7 +966,6 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? {
               profileId: firstConfigured.id,
               model: firstConfigured.model,
-              harness: firstConfigured.harness,
             }
           : {}),
         ...req,
@@ -989,9 +1013,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   async sendMessage(text, attachments) {
     const api = getNavisApi();
     const state = get();
-    const configured = getConfiguredProfiles(state.profiles, state.authStatus);
+    const configured = getConfiguredProfiles(state.profiles);
     if (configured.length === 0) {
-      get().showToast("尚未配置可用模型，请先添加 API 密钥或登录官方订阅。");
+      get().showToast("尚未配置可用模型，请先添加 API 密钥或外部网关。");
       set({ settingsOpen: true, settingsTab: "models" });
       return;
     }
@@ -1011,7 +1035,6 @@ export const useAppStore = create<AppState>((set, get) => ({
           sessionId: session.id,
           profileId: configured[0].id,
           model: configured[0].model,
-          harness: configured[0].harness,
         });
         set({ activeSession: session });
       } catch {
@@ -1074,16 +1097,57 @@ export const useAppStore = create<AppState>((set, get) => ({
     await get().refreshSessions();
   },
 
+  async compactSession(sessionId) {
+    const targetId = sessionId ?? get().activeSessionId;
+    if (!targetId) {
+      get().showToast("当前暂无活动会话，无需压缩上下文");
+      return null;
+    }
+    const active = get().activeSession;
+    if (active && active.id === targetId && active.status === "running") {
+      get().showToast("当前回合正在执行，请等待结束后再压缩上下文");
+      return null;
+    }
+    try {
+      const res = await getNavisApi().cowork.compactSession({
+        sessionId: targetId,
+      });
+      if (!res.ok) {
+        get().showToast(res.message || "压缩会话上下文失败");
+        return res;
+      }
+      if (!res.compacted) {
+        get().showToast(res.message || "当前上下文较精简，暂无需压缩");
+        return res;
+      }
+      const beforeLabel =
+        formatCompactTokens(res.beforeTokens) || String(res.beforeTokens);
+      const afterLabel =
+        formatCompactTokens(res.afterTokens) || String(res.afterTokens);
+      const tokenDetail =
+        res.beforeTokens > 0 ? `（${beforeLabel} → ${afterLabel} tokens）` : "";
+      get().showToast(
+        res.message && /token/i.test(res.message)
+          ? res.message
+          : `已完成上下文压缩${tokenDetail}`,
+      );
+      return res;
+    } catch (err) {
+      get().showToast(
+        `压缩上下文失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  },
+
   async setSessionModel(profileId, model) {
     const chosen = get().profiles.find((p) => p.id === profileId);
     const session = get().activeSession;
     const targetModel = model ?? chosen?.model ?? "";
-    const targetHarness = chosen?.harness ?? session?.harness ?? "claude";
     if (!session) {
       await get().createSession({
         profileId,
         model: targetModel || undefined,
-        harness: chosen?.harness,
       });
       return;
     }
@@ -1097,7 +1161,6 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...s.activeSession,
               profileId,
               model: targetModel || s.activeSession.model,
-              harness: targetHarness,
             }
           : s.activeSession,
       sessions: s.sessions.map((item) =>
@@ -1106,7 +1169,6 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...item,
               profileId,
               model: targetModel || item.model,
-              harness: targetHarness,
             }
           : item,
       ),
@@ -1117,7 +1179,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         sessionId: session.id,
         profileId,
         model: targetModel || undefined,
-        harness: chosen?.harness,
       });
       // Only sync backend response if user hasn't switched to a newer model in the meantime
       set((s) => {
@@ -1349,15 +1410,30 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (nextActive && (!target || nextActive.id === target.sessionId)) {
         const nextTimeline = [...nextActive.timeline];
         let matchedIdx = -1;
-        for (let i = nextTimeline.length - 1; i >= 0; i--) {
-          const entry = nextTimeline[i];
-          if (entry.kind === "tool" && entry.status === "awaiting_approval") {
-            if (!target || entry.toolName === target.toolName) {
+        if (target?.toolCallId) {
+          for (let i = nextTimeline.length - 1; i >= 0; i--) {
+            const entry = nextTimeline[i];
+            if (
+              entry.kind === "tool" &&
+              entry.toolId === target.toolCallId &&
+              entry.status === "awaiting_approval"
+            ) {
               matchedIdx = i;
               break;
             }
-            if (matchedIdx === -1) {
-              matchedIdx = i;
+          }
+        }
+        if (matchedIdx === -1) {
+          for (let i = nextTimeline.length - 1; i >= 0; i--) {
+            const entry = nextTimeline[i];
+            if (entry.kind === "tool" && entry.status === "awaiting_approval") {
+              if (!target || entry.toolName === target.toolName) {
+                matchedIdx = i;
+                break;
+              }
+              if (matchedIdx === -1) {
+                matchedIdx = i;
+              }
             }
           }
         }
@@ -1415,13 +1491,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   async refreshModelsAndAuth() {
     const api = getNavisApi();
     const prev = get();
-    const [profiles, authStatus, agentModelConfig, usageSummary] = await Promise.all([
-      safeIpcCall(() => api.models.listProfiles(), prev.profiles),
-      safeIpcCall(() => api.models.getAuthStatus(), prev.authStatus),
-      safeIpcCall(() => api.models.getAgentConfig(), prev.agentModelConfig),
-      safeIpcCall(() => api.models.getUsageSummary(), prev.usageSummary),
-    ]);
-    set({ profiles, authStatus, agentModelConfig, usageSummary });
+    const [profiles, gatewayStatus, agentModelConfig, usageSummary] =
+      await Promise.all([
+        safeIpcCall(() => api.models.listProfiles(), prev.profiles),
+        safeIpcCall(() => api.models.getGatewayStatus(), prev.gatewayStatus),
+        safeIpcCall(() => api.models.getAgentConfig(), prev.agentModelConfig),
+        safeIpcCall(() => api.models.getUsageSummary(), prev.usageSummary),
+      ]);
+    set({ profiles, gatewayStatus, agentModelConfig, usageSummary });
   },
 
   async saveModelProfile(req) {
@@ -1432,12 +1509,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   async deleteModelProfile(id) {
-    const target = get().profiles.find((p) => p.id === id);
     await getNavisApi().models.deleteProfile({ id });
     await get().refreshModelsAndAuth();
-    get().showToast(
-      target?.track === "subscription" ? "已停用该官方订阅" : "已移除该模型配置",
-    );
+    get().showToast("已移除该模型配置");
   },
 
   async testModelProfile(id) {
@@ -1457,12 +1531,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ agentModelConfig: saved });
     get().showToast("已保存 Agent 调度模型配置");
     return saved;
-  },
-
-  async triggerOfficialLogin(provider) {
-    const res = await getNavisApi().models.triggerOfficialLogin({ provider });
-    get().showToast(res.instructions);
-    return res.instructions;
   },
 
   async refreshVmStatus() {

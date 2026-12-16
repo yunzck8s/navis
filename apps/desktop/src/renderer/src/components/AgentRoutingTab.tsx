@@ -1,12 +1,5 @@
-import { useMemo, useState } from "react";
-import {
-  AlertTriangle,
-  ChevronRight,
-  Cpu,
-  GitBranch,
-  Layers,
-  Terminal,
-} from "lucide-react";
+import { useMemo } from "react";
+import { ArrowRight, Cpu, GitBranch, Layers, Route } from "lucide-react";
 import type {
   AgentModelConfig,
   ModelProfile,
@@ -27,35 +20,30 @@ const SUBAGENT_ROLES: Array<{
   role: SubagentRole;
   title: string;
   desc: string;
-  envVar: string;
   badgeColor: string;
 }> = [
   {
     role: "Explore",
     title: "Explore · 快速检索探索",
     desc: "高频只读文件定位、搜索符号与目录结构分析，建议选用快速高性价比模型。",
-    envVar: "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     badgeColor: "#6DC997",
   },
   {
     role: "Plan",
     title: "Plan · 架构与方案规划",
     desc: "拆解需求、设计实施路线图与重构步骤，建议均衡或高思考模型。",
-    envVar: "ANTHROPIC_DEFAULT_SONNET_MODEL",
     badgeColor: "#7BA7F7",
   },
   {
     role: "Review",
     title: "Review · 审校与安全审计",
     desc: "深层并发与边界漏洞审校，建议开启较高推理强度的旗舰模型。",
-    envVar: "ANTHROPIC_DEFAULT_OPUS_MODEL",
     badgeColor: "#B18CFF",
   },
   {
     role: "General",
     title: "General · 通用后台任务",
     desc: "未标明专门角色的常规子任务委派，默认回退全局子 Agent 设定。",
-    envVar: "CLAUDE_CODE_SUBAGENT_MODEL",
     badgeColor: "var(--accent)",
   },
 ];
@@ -92,8 +80,6 @@ export function AgentRoutingTab({
   agentModelConfig,
   onSaveConfig,
 }: AgentRoutingTabProps) {
-  const [showEnvPreview, setShowEnvPreview] = useState(false);
-
   const mainSpec = useMemo(
     () => getModelSpecForProfile(activeProfile, activeModelId || activeProfile?.model || ""),
     [activeProfile, activeModelId],
@@ -147,42 +133,72 @@ export function AgentRoutingTab({
   const globalSupportedEfforts: ThinkingEffortLevel[] =
     globalSpec.supportedEfforts ?? ["off", "low", "med", "high"];
 
-  const isCrossProvider =
-    !globalDef.followMain &&
-    Boolean(globalDef.profileId) &&
-    Boolean(activeProfile) &&
-    globalDef.profileId !== activeProfile?.id &&
-    activeProfile?.track !== "external-gateway";
+  // Real-time Role -> Profile / Model / Effort routing resolution preview
+  const resolvedRoutes = useMemo(() => {
+    const resolveProfileById = (profileId?: string) =>
+      configuredProfiles.find((p) => p.id === profileId) ?? activeProfile;
+    const mainEffortLabel = thinkingEnabled
+      ? (EFFORT_LABELS_ZH[thinkingEffort as ThinkingEffortLevel] ??
+        thinkingEffort)
+      : EFFORT_LABELS_ZH.off;
+    const mainModelName = activeModelId || activeProfile?.model || "未选择";
 
-  // Live CLI environment mapping preview
-  const envPreviewLines = useMemo(() => {
-    const lines: Array<{ key: string; value: string; note?: string }> = [];
-    if (!globalDef.followMain && globalDef.modelId) {
-      lines.push({
-        key: "CLAUDE_CODE_SUBAGENT_MODEL",
-        value: globalDef.modelId,
-        note: isCrossProvider ? "跨供应商需经外部网关转发" : "当前通道直连生效",
-      });
-    } else {
-      lines.push({
-        key: "CLAUDE_CODE_SUBAGENT_MODEL",
-        value: `(跟随主模型: ${activeModelId || activeProfile?.model || "未选择"})`,
-      });
-    }
-    if (agentModelConfig.enableRoleOverrides) {
-      for (const r of SUBAGENT_ROLES) {
-        if (r.role === "General") continue;
-        const ov = agentModelConfig.roleOverrides?.[r.role];
-        if (ov && !ov.followMain && ov.modelId) {
-          lines.push({
-            key: r.envVar,
-            value: ov.modelId,
-          });
-        }
+    return SUBAGENT_ROLES.map((item) => {
+      const ov = agentModelConfig.enableRoleOverrides
+        ? agentModelConfig.roleOverrides?.[item.role]
+        : undefined;
+      if (ov && !ov.followMain && ov.modelId) {
+        const prof = resolveProfileById(ov.profileId);
+        const spec = getModelSpecForProfile(prof, ov.modelId);
+        const eff = ov.effort ?? spec.defaultEffort ?? "med";
+        return {
+          role: item.role,
+          badgeColor: item.badgeColor,
+          profileName: prof ? getProfileShortName(prof) : (ov.profileId ?? "默认"),
+          modelId: ov.modelId,
+          effortLabel: EFFORT_LABELS_ZH[eff] ?? eff,
+          source: "角色覆写",
+          crossProvider:
+            Boolean(prof && activeProfile && prof.id !== activeProfile.id),
+        };
       }
-    }
-    return lines;
-  }, [agentModelConfig, globalDef, activeModelId, activeProfile, isCrossProvider]);
+      if (!globalDef.followMain && globalDef.modelId) {
+        const prof = resolveProfileById(globalDef.profileId);
+        const spec = getModelSpecForProfile(prof, globalDef.modelId);
+        const eff = globalDef.effort ?? spec.defaultEffort ?? "med";
+        return {
+          role: item.role,
+          badgeColor: item.badgeColor,
+          profileName: prof
+            ? getProfileShortName(prof)
+            : (globalDef.profileId ?? "默认"),
+          modelId: globalDef.modelId,
+          effortLabel: EFFORT_LABELS_ZH[eff] ?? eff,
+          source: "全局子 Agent",
+          crossProvider:
+            Boolean(prof && activeProfile && prof.id !== activeProfile.id),
+        };
+      }
+      return {
+        role: item.role,
+        badgeColor: item.badgeColor,
+        profileName: activeProfile ? getProfileShortName(activeProfile) : "默认",
+        modelId: mainModelName,
+        effortLabel: mainEffortLabel,
+        source: "跟随主模型",
+        crossProvider: false,
+      };
+    });
+  }, [
+    agentModelConfig.enableRoleOverrides,
+    agentModelConfig.roleOverrides,
+    globalDef,
+    configuredProfiles,
+    activeProfile,
+    activeModelId,
+    thinkingEnabled,
+    thinkingEffort,
+  ]);
 
   return (
     <div data-testid="agent-routing-tab" className="space-y-6">
@@ -259,7 +275,7 @@ export function AgentRoutingTab({
             className="mt-0.5 text-[12px]"
             style={{ color: "var(--text-muted)" }}
           >
-            决定 Explore / Task 等后台子 Agent 默认使用的模型与思考强度；选定模型后仅显示其实际支持的推理档位。
+            决定 Explore / Plan / Review / General 等后台子 Agent 默认使用的模型与思考强度，原生支持跨供应商自由混搭路由。
           </p>
         </div>
 
@@ -378,21 +394,6 @@ export function AgentRoutingTab({
               </div>
             </div>
           </div>
-
-          {isCrossProvider && (
-            <div
-              className="flex items-start gap-2 rounded-lg px-3 py-2 text-[11.5px]"
-              style={{
-                backgroundColor: "var(--warning-soft)",
-                color: "var(--warning)",
-              }}
-            >
-              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-              <span>
-                所选子 Agent 模型来自另一供应商（{globalDef.profileId}），当主会话未运行在外部聚合网关上时，CLI 子进程无法跨密钥直连，运行时将自动提示并回退到当前通道模型。
-              </span>
-            </div>
-          )}
         </div>
       </section>
 
@@ -562,40 +563,93 @@ export function AgentRoutingTab({
         )}
       </section>
 
-      {/* Collapsible CLI Env Mapping Preview */}
-      <section>
-        <button
-          type="button"
-          onClick={() => setShowEnvPreview((v) => !v)}
-          className="cds-ghost-btn flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px]"
-          style={{ color: "var(--text-secondary)" }}
-        >
-          <ChevronRight
-            className={`size-3.5 transition-transform ${showEnvPreview ? "rotate-90" : ""}`}
-          />
-          <Terminal className="size-3.5" />
-          <span>查看运行时 CLI 环境变量映射预览</span>
-        </button>
-
-        {showEnvPreview && (
-          <div
-            className="mt-2 space-y-1.5 rounded-xl p-3 font-mono text-[11.5px]"
-            style={{
-              backgroundColor: "var(--bg-code)",
-              boxShadow: "inset 0 0 0 1px var(--border-hairline)",
-            }}
+      {/* Live Role -> Profile / Model / Effort Routing Resolution Preview */}
+      <section className="space-y-2.5" data-testid="agent-routing-preview">
+        <div className="flex items-center gap-2">
+          <Route className="size-4" style={{ color: "var(--accent)" }} />
+          <h3
+            className="text-[13px] font-semibold"
+            style={{ color: "var(--text-primary)" }}
           >
-            {envPreviewLines.map((row) => (
-              <div
-                key={row.key}
-                className="flex flex-wrap items-center justify-between gap-2"
-              >
-                <span style={{ color: "var(--accent)" }}>{row.key}</span>
-                <span style={{ color: "var(--text-primary)" }}>{row.value}</span>
+            实时路由解析预览
+          </h3>
+        </div>
+
+        <div
+          className="divide-y rounded-xl px-3.5 py-1.5"
+          style={{
+            backgroundColor: "var(--bg-elevated)",
+            boxShadow: "inset 0 0 0 1px var(--border-hairline)",
+            borderColor: "var(--border-hairline)",
+          }}
+        >
+          {resolvedRoutes.map((row) => (
+            <div
+              key={row.role}
+              data-testid={`routing-preview-${row.role}`}
+              className="flex flex-wrap items-center justify-between gap-2 py-2 text-[12px]"
+              style={{ borderColor: "var(--border-hairline)" }}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  className="rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold"
+                  style={{
+                    backgroundColor: "var(--bg-hover)",
+                    color: row.badgeColor,
+                  }}
+                >
+                  {row.role}
+                </span>
+                <ArrowRight
+                  className="size-3 shrink-0"
+                  style={{ color: "var(--text-muted)" }}
+                />
+                <span
+                  className="truncate text-[11.5px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  {row.profileName}
+                </span>
+                <span style={{ color: "var(--text-muted)" }}>·</span>
+                <span
+                  className="truncate font-mono text-[11.5px] font-medium"
+                  style={{ color: "var(--text-primary)" }}
+                >
+                  {row.modelId}
+                </span>
               </div>
-            ))}
-          </div>
-        )}
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                {row.crossProvider && (
+                  <span
+                    className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor: "var(--success-soft)",
+                      color: "var(--success)",
+                    }}
+                  >
+                    跨供应商直连
+                  </span>
+                )}
+                <span
+                  className="rounded px-1.5 py-0.5 font-mono text-[10.5px]"
+                  style={{
+                    backgroundColor: "var(--accent-soft)",
+                    color: "var(--accent)",
+                  }}
+                >
+                  {row.effortLabel}
+                </span>
+                <span
+                  className="text-[10.5px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {row.source}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
       </section>
     </div>
   );

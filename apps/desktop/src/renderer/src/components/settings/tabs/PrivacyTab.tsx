@@ -89,7 +89,7 @@ export function PrivacyTab({
               本地优先与零遥测架构
             </div>
             <p style={{ color: "var(--text-secondary)" }}>
-              所有对话记录、API 密钥（DPAPI 加密）、MCP 凭据与审计日志均保存在你的本地存储目录中。Navis 不采集用户聊天内容，也不抓取或代理官方 CLI 的 OAuth 令牌。
+              所有对话记录、API 密钥（DPAPI 加密）、MCP 凭据与审计日志均保存在你的本地存储目录中。Navis 不采集用户聊天内容，API 密钥通过本机隔离代理按短效租约受控转发。
             </p>
           </div>
         </div>

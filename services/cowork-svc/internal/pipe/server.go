@@ -29,18 +29,35 @@ type queuedEvent struct {
 }
 
 type clientSession struct {
-	id         uint64
-	conn       net.Conn
-	peer       *vmproto.Peer
-	identity   *PeerIdentity
-	token      *ClientToken
+	id       uint64
+	conn     net.Conn
+	peer     *vmproto.Peer
+	identity *PeerIdentity
+	token    *ClientToken
 
 	subMu       sync.RWMutex
 	subscribed  bool
 	eventFilter map[string]bool
 
-	eventCh   chan queuedEvent
+	queueMu     sync.Mutex
+	queue       []queuedEvent
+	queueHead   int
+	dataCount   int
+	queueClosed bool
+	queueNotify chan struct{}
+
 	closeOnce sync.Once
+}
+
+// isControlEvent identifies critical lifecycle/security notifications that must
+// never be dropped when high-throughput stdout/stderr saturates the data budget.
+func isControlEvent(event string) bool {
+	switch event {
+	case vmproto.EventExit, vmproto.EventFSDeleteBlocked, vmproto.EventVMStateChanged:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *clientSession) setSubscription(events []string) {
@@ -74,28 +91,89 @@ func (s *clientSession) enqueueEvent(event string, payload any) {
 	if !s.wantsEvent(event) {
 		return
 	}
-	select {
-	case s.eventCh <- queuedEvent{name: event, payload: payload}:
-	default:
-		// Drop if subscriber cannot keep up to avoid stalling other clients.
+	ctrl := isControlEvent(event)
+
+	s.queueMu.Lock()
+	if s.queueClosed {
+		s.queueMu.Unlock()
+		return
 	}
+	if !ctrl {
+		if s.dataCount >= subscriberQueueSize {
+			// Drop backpressured stdout/stderr data chunks so slow clients
+			// cannot stall broadcast or starve critical control events.
+			s.queueMu.Unlock()
+			return
+		}
+		s.dataCount++
+	}
+	s.queue = append(s.queue, queuedEvent{name: event, payload: payload})
+	s.queueMu.Unlock()
+
+	select {
+	case s.queueNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (s *clientSession) popEvent() (queuedEvent, bool) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.queueHead >= len(s.queue) {
+		s.queue = s.queue[:0]
+		s.queueHead = 0
+		return queuedEvent{}, false
+	}
+	ev := s.queue[s.queueHead]
+	s.queue[s.queueHead] = queuedEvent{}
+	s.queueHead++
+	if !isControlEvent(ev.name) && s.dataCount > 0 {
+		s.dataCount--
+	}
+	if s.queueHead >= len(s.queue) {
+		s.queue = s.queue[:0]
+		s.queueHead = 0
+	} else if s.queueHead >= subscriberQueueSize && s.queueHead*2 >= len(s.queue) {
+		remaining := copy(s.queue, s.queue[s.queueHead:])
+		clear(s.queue[remaining:])
+		s.queue = s.queue[:remaining]
+		s.queueHead = 0
+	}
+	return ev, true
 }
 
 func (s *clientSession) runEventWriter(done <-chan struct{}) {
 	for {
+		ev, ok := s.popEvent()
+		if !ok {
+			select {
+			case <-done:
+				return
+			case <-s.queueNotify:
+				continue
+			}
+		}
 		select {
 		case <-done:
 			return
-		case ev := <-s.eventCh:
-			if err := s.peer.Notify(ev.name, ev.payload); err != nil {
-				return
-			}
+		default:
+		}
+		if err := s.peer.Notify(ev.name, ev.payload); err != nil {
+			return
 		}
 	}
 }
 
 func (s *clientSession) close() {
 	s.closeOnce.Do(func() {
+		s.queueMu.Lock()
+		s.queueClosed = true
+		clear(s.queue)
+		s.queue = nil
+		s.queueHead = 0
+		s.dataCount = 0
+		s.queueMu.Unlock()
+
 		if s.peer != nil {
 			_ = s.peer.Close()
 		} else if s.conn != nil {
@@ -249,11 +327,11 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 
 	sessID := s.nextSessionID.Add(1)
 	sess := &clientSession{
-		id:       sessID,
-		conn:     conn,
-		identity: id,
-		token:    callerTok,
-		eventCh:  make(chan queuedEvent, subscriberQueueSize),
+		id:          sessID,
+		conn:        conn,
+		identity:    id,
+		token:       callerTok,
+		queueNotify: make(chan struct{}, 1),
 	}
 
 	reqCtx := ContextWithPeerIdentity(ctx, id)
