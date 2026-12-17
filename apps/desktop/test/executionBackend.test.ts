@@ -4,6 +4,7 @@ import path from "node:path";
 import type { FolderMount } from "@navis/ipc-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  fallbackValidatePathWithinRoot,
   getNativeBridge,
   type NavisNativeAddon,
 } from "../src/main/nativeBridge.js";
@@ -126,6 +127,30 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
     expect(clean.GEMINI_API_KEY).toBeUndefined();
     expect(clean.NAVIS_LEASE_TOKEN).toBeUndefined();
     expect(clean.MY_SERVICE_SECRET_KEY).toBeUndefined();
+  });
+
+  it("keeps paths relative to the real workspace when its parent is a directory alias", async () => {
+    const alias = path.join(tmpRoot, "alias");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(workspaceDir, alias, linkType);
+    fs.symlinkSync(outsideDir, path.join(workspaceDir, "escape"), linkType);
+    const backend = new LocalExecutionBackend({
+      sessionId: "sess-alias",
+      workspaceDir: alias,
+      mounts: [],
+      hideGlobs: [],
+      nativeBridge: {
+        ...getNativeBridge(),
+        validatePathWithinRoot: fallbackValidatePathWithinRoot,
+      },
+    });
+
+    expect((await backend.readFile("uploads/input.txt")).content).toBe("uploaded content");
+    await backend.writeFile("outputs/new.txt", "output");
+    expect(fs.readFileSync(path.join(workspaceDir, "outputs/new.txt"), "utf8")).toBe("output");
+    await expect(backend.writeFile("uploads/input.txt", "changed")).rejects.toMatchObject({ code: "EROFS" });
+    await expect(backend.readFile("escape/secret.txt")).rejects.toMatchObject({ code: "PATH_BLOCKED" });
+    await expect(backend.writeFile("escape/new.txt", "outside")).rejects.toMatchObject({ code: "PATH_BLOCKED" });
   });
 
   it("LocalExecutionBackend enforces safe_fs containment, mount modes, uploads RO, and hideGlobs", async () => {

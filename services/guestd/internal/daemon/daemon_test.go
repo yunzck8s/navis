@@ -267,13 +267,21 @@ func TestStatusDiagnosticsAndProxyRefresh(t *testing.T) {
 	if !strings.Contains(gotOut, "CUSTOM=cowork-ok") {
 		t.Errorf("expected custom env var in output, got %q", gotOut)
 	}
-	// Resolve symlinks on temp dir for clean comparison.
-	wantWD := workDir
-	if eval, err := filepath.EvalSymlinks(workDir); err == nil {
-		wantWD = eval
+	// Compare directory identities across short names and symlink aliases.
+	_, cwd, ok := strings.Cut(gotOut, "|CWD=")
+	if !ok || !filepath.IsAbs(cwd) {
+		t.Fatalf("expected absolute cwd in output, got %q", gotOut)
 	}
-	if !strings.Contains(strings.ToLower(gotOut), strings.ToLower(wantWD)) {
-		t.Errorf("expected cwd %q in output, got %q", wantWD, gotOut)
+	wantWD, err := os.Stat(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotWD, err := os.Stat(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(wantWD, gotWD) {
+		t.Errorf("expected cwd %q, got %q", workDir, cwd)
 	}
 }
 

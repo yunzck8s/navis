@@ -83,7 +83,9 @@ export function fallbackValidatePathWithinRoot(
     ? path.resolve(target)
     : path.resolve(realRoot, target);
 
-  if (!isInsideRoot(realRoot, candidate)) {
+  // Absolute callers may use the configured root (e.g. /var on macOS).
+  // The existing ancestor must still resolve inside the canonical root below.
+  if (!isInsideRoot(realRoot, candidate) && !isInsideRoot(resolvedRoot, candidate)) {
     throw new Error(`Path escapes workspace root: ${target}`);
   }
 

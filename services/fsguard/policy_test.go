@@ -453,6 +453,33 @@ func TestBackingDirSymlinkContainment(t *testing.T) {
 	if !slices.Equal(visible, want) {
 		t.Fatalf("FilterDirEntries with symlinks = %v, want %v", visible, want)
 	}
+
+	t.Run("absolute targets under an aliased root", func(t *testing.T) {
+		alias := filepath.Join(base, "alias")
+		if err := os.Symlink(root, alias); err != nil {
+			t.Fatal(err)
+		}
+		aliased, err := fsguard.NewPolicyEngine(fsguard.Config{RootDir: alias, ShareName: "workspace"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			target string
+			want   error
+		}{
+			{"README.md", nil},
+			{".env", fsguard.ErrNotFound},
+			{"escape.txt", fsguard.ErrPathTraversal},
+		} {
+			name := "link-" + tc.target
+			if err := os.Symlink(filepath.Join(alias, tc.target), filepath.Join(root, name)); err != nil {
+				t.Fatal(err)
+			}
+			if err := aliased.CheckRead(name); !errors.Is(err, tc.want) {
+				t.Errorf("CheckRead(%q) = %v, want %v", name, err, tc.want)
+			}
+		}
+	})
 }
 
 func TestLiveModeHotSwitchAndConcurrency(t *testing.T) {

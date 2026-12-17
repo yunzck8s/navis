@@ -325,7 +325,7 @@ describe("In-process SdkMcpHost & Cowork internal servers bridged via agentRunti
       expect(mgr.getSession(session.id)?.mounts).toHaveLength(2);
 
       // 6. allow_cowork_file_delete upgrades rw mount -> rwd on approval and notifies worker update_mounts
-      const targetInRepo = path.join(repoDir, "old.txt");
+      const targetInRepo = path.join(JSON.parse(dirRes.result.content[0].text).hostPath, "old.txt");
       const delPromise = mgr.handleSessionMcpMessage(session.id, "cowork", {
         jsonrpc: "2.0",
         id: 15,
