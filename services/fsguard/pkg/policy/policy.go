@@ -365,7 +365,7 @@ func (e *PolicyEngine) validatePath(op Operation, relPath string, mode vmproto.M
 	}
 
 	if rootCanonical != "" && norm != "" {
-		if err := checkBackingSymlinks(op, norm, mode, globs, rootCanonical); err != nil {
+		if err := checkBackingSymlinks(op, norm, mode, globs, rootCanonical, e.rootDir); err != nil {
 			return "", err
 		}
 	}
@@ -374,7 +374,7 @@ func (e *PolicyEngine) validatePath(op Operation, relPath string, mode vmproto.M
 
 // checkBackingSymlinks walks components under rootCanonical to ensure neither
 // intermediate nor leaf symlinks escape rootCanonical or resolve to a hidden file.
-func checkBackingSymlinks(op Operation, normRel string, mode vmproto.MountMode, globs []compiledGlob, rootCanonical string) error {
+func checkBackingSymlinks(op Operation, normRel string, mode vmproto.MountMode, globs []compiledGlob, rootCanonical, rootDir string) error {
 	cur := rootCanonical
 	segs := strings.Split(normRel, "/")
 	for i, seg := range segs {
@@ -413,7 +413,10 @@ func checkBackingSymlinks(op Operation, normRel string, mode vmproto.MountMode, 
 			} else {
 				resolvedDirect = filepath.Clean(filepath.Join(cur, rawTarget))
 			}
-			if !isWithinRoot(rootCanonical, resolvedDirect) {
+			// An absolute link may use the configured root spelling (e.g. a
+			// Windows short name or macOS /var). Require canonical proof below.
+			aliased := !isWithinRoot(rootCanonical, resolvedDirect)
+			if aliased && !isWithinRoot(rootDir, resolvedDirect) {
 				return &PolicyError{
 					Sentinel:  ErrPathTraversal,
 					Operation: op,
@@ -424,7 +427,17 @@ func checkBackingSymlinks(op Operation, normRel string, mode vmproto.MountMode, 
 			}
 
 			resolved := resolvedDirect
-			if eval, err := filepath.EvalSymlinks(candidate); err == nil {
+			eval, err := filepath.EvalSymlinks(candidate)
+			if err != nil && aliased {
+				return &PolicyError{
+					Sentinel:  ErrPathTraversal,
+					Operation: op,
+					Path:      normRel,
+					Mode:      mode,
+					Reason:    "unable to resolve aliased symlink target",
+				}
+			}
+			if err == nil {
 				resolved = filepath.Clean(eval)
 				if !isWithinRoot(rootCanonical, resolved) {
 					return &PolicyError{

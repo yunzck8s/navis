@@ -78,10 +78,15 @@ describe("StorageManager", () => {
     expect(mgr.validateTargetRoot("\\\\server\\share\\navis").errorCode).toBe(
       "target-unc",
     );
-    expect(mgr.validateTargetRoot("C:\\Windows\\Navis").errorCode).toBe(
+    const windows = process.platform === "win32";
+    const systemDir = windows ? "C:\\Windows\\Navis" : "/System/Navis";
+    expect(mgr.validateTargetRoot(systemDir).errorCode).toBe(
       "target-system-path",
     );
-    expect(mgr.validateTargetRoot("D:\\").errorCode).toBe("target-system-path");
+    expect(mgr.validateTargetRoot(windows ? "D:\\" : "/").errorCode).toBe(
+      "target-system-path",
+    );
+    expect(mgr.validateTargetRoot("relative/path").errorCode).toBe("invalid-path");
     expect(
       mgr.validateTargetRoot(path.join(userDataDir, "navis-data", "sub"))
         .errorCode,

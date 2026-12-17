@@ -322,7 +322,7 @@ export class LocalExecutionBackend implements ExecutionBackend {
       );
     }
 
-    let resolved: ResolvedLocalTarget | null = null;
+    let match: Omit<ResolvedLocalTarget, "relativePath"> | null = null;
 
     if (trimmed.startsWith("/sessions/")) {
       let mapped: ReturnType<SessionPathTranslator["vmToHost"]>;
@@ -345,10 +345,9 @@ export class LocalExecutionBackend implements ExecutionBackend {
         root,
         mapped.hostPath,
       );
-      resolved = {
+      match = {
         hostPath: safePath,
         matchedRoot: root,
-        relativePath: path.relative(root, safePath),
         zone: mapped.zone,
         mount: mapped.mount,
       };
@@ -360,38 +359,35 @@ export class LocalExecutionBackend implements ExecutionBackend {
       // 1. Check uploads/ (strictly read-only for agent)
       const inUploads = this.tryValidateInRoot(this.uploadsDir, candidate);
       if (inUploads) {
-        resolved = {
+        match = {
           hostPath: inUploads,
           matchedRoot: this.uploadsDir,
-          relativePath: path.relative(this.uploadsDir, inUploads),
           zone: "uploads",
         };
       }
 
       // 2. Check outputs/ (read/write/delete allowed)
-      if (!resolved) {
+      if (!match) {
         const inOutputs = this.tryValidateInRoot(this.outputsDir, candidate);
         if (inOutputs) {
-          resolved = {
+          match = {
             hostPath: inOutputs,
             matchedRoot: this.outputsDir,
-            relativePath: path.relative(this.outputsDir, inOutputs),
             zone: "outputs",
           };
         }
       }
 
       // 3. Check configured folder mounts
-      if (!resolved) {
+      if (!match) {
         for (const mount of this.mounts) {
           if (!mount.hostPath) continue;
           const mountRoot = path.resolve(mount.hostPath);
           const inMount = this.tryValidateInRoot(mountRoot, candidate);
           if (inMount) {
-            resolved = {
+            match = {
               hostPath: inMount,
               matchedRoot: mountRoot,
-              relativePath: path.relative(mountRoot, inMount),
               zone: "mount",
               mount,
             };
@@ -401,26 +397,34 @@ export class LocalExecutionBackend implements ExecutionBackend {
       }
 
       // 4. Check workspace root itself
-      if (!resolved) {
+      if (!match) {
         const inWorkspace = this.tryValidateInRoot(this.rootDir, candidate);
         if (inWorkspace) {
-          resolved = {
+          match = {
             hostPath: inWorkspace,
             matchedRoot: this.rootDir,
-            relativePath: path.relative(this.rootDir, inWorkspace),
             zone: "workspace",
           };
         }
       }
     }
 
-    if (!resolved) {
+    if (!match) {
       throw new ExecutionAccessError(
         "PATH_BLOCKED",
         `Path escapes allowed workspace and mounted directories: ${targetPath}`,
         { targetPath },
       );
     }
+
+    // The validator returns a canonical host path. Use the same spelling for
+    // its root so relative paths cannot acquire spurious ".." segments.
+    const matchedRoot = fs.realpathSync(match.matchedRoot);
+    const resolved: ResolvedLocalTarget = {
+      ...match,
+      matchedRoot,
+      relativePath: path.relative(matchedRoot, match.hostPath),
+    };
 
     // Enforce zone & mount mode policies
     if (resolved.zone === "uploads" && operation !== "read") {

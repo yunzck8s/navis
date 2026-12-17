@@ -224,7 +224,7 @@ export function createCoworkInternalServers(
             }
 
             if (resolved.zone === "outputs") {
-              const rel = path.relative(outputsDir, resolved.hostPath).split(path.sep).join("/");
+              const rel = path.relative(fs.realpathSync(outputsDir), resolved.hostPath).split(path.sep).join("/");
               presentedRelPaths.push(rel);
               notes.push(`outputs/${rel} (ready in Outputs)`);
             } else {
