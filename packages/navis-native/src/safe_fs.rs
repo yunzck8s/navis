@@ -963,7 +963,7 @@ mod platform {
     }
 
     let mut buf = Vec::new();
-    let mut limited = file.by_ref().take((limit as u64).saturating_add(1));
+    let mut limited = Read::by_ref(&mut file).take((limit as u64).saturating_add(1));
     limited
       .read_to_end(&mut buf)
       .map_err(|e| fs_err(format!("read failed: {e}")))?;
