@@ -62,13 +62,14 @@ jobs:
         shell: bash
         run: |
           npx --no-install electron-builder --${{ matrix.platform }} ${{ matrix.target }} --"$ARCH" --publish never \
-            --config electron-builder.yml '-c.artifactName=Navis-${version}-${{ matrix.platform }}-${arch}.${ext}'
+            --config electron-builder.yml -c.mac.identity=- '-c.artifactName=Navis-${version}-${{ matrix.platform }}-${arch}.${ext}'
+          echo "output=apps/desktop/release/${TAG#v}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
-            apps/desktop/release/*/Navis-*.dmg
-            apps/desktop/release/*/Navis-*.exe
+            ${{ env.output }}/Navis-*.dmg
+            ${{ env.output }}/Navis-*.exe
           if-no-files-found: error
           compression-level: 0
 
