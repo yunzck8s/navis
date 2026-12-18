@@ -32,9 +32,11 @@ const (
 // LeaseClaims carries the trusted server-side identity bound to an active
 // /api/leases or /api/mcp-leases token (R03).
 type LeaseClaims struct {
-	WorkspaceSessionID string `json:"workspaceSessionId"`
-	TaskScope          string `json:"taskScope"`
-	ReadOnly           bool   `json:"readOnly"`
+	WorkspaceSessionID string              `json:"workspaceSessionId"`
+	TaskScope          string              `json:"taskScope"`
+	ReadOnly           bool                `json:"readOnly"`
+	Investigation      *InvestigationScope `json:"investigation,omitempty"`
+	ExpiresAt          time.Time           `json:"-"`
 }
 
 var (
@@ -124,6 +126,7 @@ func New(version, token, defaultWorkspace string, st *store.Store, gate *policy.
 	}
 
 	srv := sdk.NewServer(&sdk.Implementation{Name: ServerName, Version: version}, nil)
+	srv.AddReceivingMiddleware(restrictInvestigation)
 	// R07: Extract per-invocation _meta.navisInvocationId and _meta.navisToolCallId into ctx.
 	// If _meta.navisInvocationId is absent, synthesize a fresh random ID per request
 	// (never falling back to model toolCallId).
@@ -298,6 +301,16 @@ func (s *Server) Handler() http.Handler {
 			claims.TaskScope,
 			claims.ReadOnly || rootReadOnly,
 		)
+		if scope := claims.Investigation; scope != nil {
+			if !claims.ReadOnly || !scope.Valid() || !time.Now().Before(claims.ExpiresAt) {
+				http.Error(w, errInvestigationDenied.Error(), http.StatusForbidden)
+				return
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, claims.ExpiresAt)
+			defer cancel()
+			ctx = context.WithValue(ctx, investigationKey{}, scope)
+		}
 		s.httpHandler.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

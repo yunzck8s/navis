@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
+import { executeManaged } from "./managedRuntime.js";
 import path from "node:path";
 import {
   app,
@@ -68,6 +70,8 @@ export interface Phase0SmokeReport {
   arch: string;
   userDataDir: string;
   reportPath: string;
+  managedTools: { search: boolean; diagnostics: boolean };
+  updatesOffline: boolean;
   checkA_piAsarRuntime: PiSmokeWorkerReport;
   checkB_offlineFonts: {
     passed: boolean;
@@ -920,9 +924,39 @@ export async function runPhase0PackagedSmoke(
     );
   }
 
+  // These fixtures exercise app.asar with production fuses and no external I/O.
+  const managedTools = { search: false, diagnostics: false };
+  try {
+    const result = await executeManaged({
+      action: "search",
+      query: "offline fixture",
+      response: JSON.stringify({ jsonrpc: "2.0", id: 1, result: {
+        content: [{ type: "text", text: "Title: Fixture\nURL: https://example.org\nText: Example" }],
+      } }),
+    }, randomUUID(), new AbortController().signal);
+    managedTools.search = result.includes("https://example.org");
+  } catch { /* A failed check is recorded below. */ }
+  try {
+    const result = await executeManaged({
+      action: "diagnose", name: "fixture.ts",
+      text: "// TODO: fixture\nconst code: number = 'offline';",
+    }, randomUUID(), new AbortController().signal);
+    managedTools.diagnostics = result.includes("[TODO]") && result.includes("TS2322");
+  } catch { /* A failed check is recorded below. */ }
+  if (!managedTools.search) errors.push("Managed search parser unavailable");
+  if (!managedTools.diagnostics) errors.push("Managed lens or TypeScript unavailable");
+
+  const updatesOffline = await mainWindow.webContents.executeJavaScript(
+    "(async () => { const u = window.navis.updates; return (await u.getState()).status === 'disabled' && (await u.check()).status === 'disabled'; })()",
+  ).catch(() => false);
+  if (!updatesOffline) errors.push("Update IPC unavailable or enabled in offline smoke");
+
   const report: Phase0SmokeReport = {
+    managedTools,
+    updatesOffline,
     timestamp: new Date().toISOString(),
-    passed: checkA.passed && checkBPassed && checkCResult.passed && checkDPassed,
+    passed: checkA.passed && checkBPassed && checkCResult.passed && checkDPassed &&
+      updatesOffline && managedTools.search && managedTools.diagnostics,
     isPackaged: app.isPackaged,
     appVersion: app.getVersion(),
     electronVersion: process.versions.electron ?? "",

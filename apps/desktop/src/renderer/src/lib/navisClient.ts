@@ -3,7 +3,25 @@ import {
   type NavisPreloadApi,
 } from "@navis/ipc-contract";
 
+async function unavailableLibrary(): Promise<never> {
+  throw new Error("请在桌面应用中使用本地资料库。");
+}
+
+const updatesUnavailable = async () => ({
+  status: "disabled" as const,
+  platform: "other" as const,
+  currentVersion: "",
+  message: "请在新版桌面应用中检查更新。",
+});
+
 const noopFallback: NavisPreloadApi = {
+  updates: {
+    getState: updatesUnavailable,
+    check: updatesUnavailable,
+    download: updatesUnavailable,
+    install: updatesUnavailable,
+    onChanged: () => () => undefined,
+  },
   window: {
     minimize: async () => undefined,
     maximize: async () => false,
@@ -26,6 +44,9 @@ const noopFallback: NavisPreloadApi = {
     getPathForFile: (file) => file.path ?? "",
   },
   cowork: {
+    onAgentRunsChanged: () => () => undefined,
+    managedTool: async () => { throw new Error("请重启桌面端以使用受管工具"); },
+    agentRuns: async () => { throw new Error("请重启桌面端以使用只读调查"); },
     listSessions: async () => [],
     createSession: async () => {
       throw new Error("未检测到桌面端通信通道");
@@ -203,6 +224,15 @@ const noopFallback: NavisPreloadApi = {
     setExecutionMode: async () => noopFallback.vm.getStatus(),
     configure: async () => noopFallback.vm.getStatus(),
     refreshProxy: async () => ({ ok: false, error: "当前为预览模式" }),
+  },
+  library: {
+    listSkills: async () => [],
+    previewSkill: unavailableLibrary,
+    changeSkill: unavailableLibrary,
+    memory: async (req) => req.op === "approved"
+      ? { enabled: false, scopeId: "", projectId: null, projects: [], facts: [] }
+      : unavailableLibrary(),
+    selectMemory: unavailableLibrary,
   },
   skills: {
     listSkills: async () => [],
@@ -566,11 +596,13 @@ export function getNavisApi(): NavisPreloadApi {
     return noopFallback;
   }
   return {
+    updates: { ...noopFallback.updates, ...(bridge.updates ?? {}) },
     window: { ...noopFallback.window, ...(bridge.window ?? {}) },
     cowork: { ...noopFallback.cowork, ...(bridge.cowork ?? {}) },
     approval: { ...noopFallback.approval, ...(bridge.approval ?? {}) },
     models: { ...noopFallback.models, ...(bridge.models ?? {}) },
     vm: { ...noopFallback.vm, ...(bridge.vm ?? {}) },
+    library: { ...noopFallback.library, ...(bridge.library ?? {}) },
     skills: { ...noopFallback.skills, ...(bridge.skills ?? {}) },
     mcp: { ...noopFallback.mcp, ...(bridge.mcp ?? {}) },
     schedules: { ...noopFallback.schedules, ...(bridge.schedules ?? {}) },

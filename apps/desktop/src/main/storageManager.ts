@@ -328,6 +328,10 @@ export class StorageManager {
     );
   }
 
+  isRelocating(): boolean {
+    return this.relocating;
+  }
+
   getPaths(): ResolvedStoragePaths {
     return { ...this.current };
   }
@@ -430,7 +434,12 @@ export class StorageManager {
         }
       }
     }
-    const metadataAndDbBytes = daemonBytes + rootMetaBytes + sessionsOtherBytes;
+    const agentBytes = ["agent-runs", "agent-skills", "agent-memory"].reduce((sum, name) => {
+      const folder = path.join(dataDir, name);
+      return fs.lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()
+        ? sum + getDirTotalBytes(folder) : sum;
+    }, 0);
+    const metadataAndDbBytes = daemonBytes + rootMetaBytes + sessionsOtherBytes + agentBytes;
     const coworkTasksTotal =
       transcriptsBytes + uploadsBytes + outputsBytes + metadataAndDbBytes;
 

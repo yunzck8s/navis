@@ -48,7 +48,58 @@ export interface TurnHistoryEntry {
   attachments?: string[];
 }
 
+export type InvestigationRequest =
+  | {
+      type: "investigate";
+      sessionId: string;
+      attemptId: string;
+      runId: string;
+      leafId: string;
+      targetId: string;
+      clusterId: string;
+      namespace: string;
+      profile: import("@navis/ipc-contract").InvestigationProfile;
+      goal: string;
+      instructions: string;
+      allowedRefs: string[];
+      deadline: number;
+    }
+  | {
+      type: "investigation_lease";
+      attemptId: string;
+      endpoint: LeasedModelEndpoint;
+      mcpEndpoint?: { url: string; token: string };
+    }
+  | { type: "investigation_stop"; attemptId: string }
+  | { type: "investigation_steer"; attemptId: string; text: string }
+  | { type: "investigation_preview"; attemptId: string; ref: string; requestId: string }
+  | { type: "investigation_clear"; sessionId: string; runId?: string };
+
+export type InvestigationReply =
+  | { type: "investigation_preview_result"; requestId: string; text?: string }
+  | { type: "investigation_ready"; attemptId: string }
+  | {
+      type: "investigation_progress";
+      attemptId: string;
+      seq: number;
+      toolCount?: number;
+      tokens?: number;
+      instruction?: string;
+    }
+  | {
+      type: "investigation_result";
+      attemptId: string;
+      seq: number;
+      status: "done" | "stopped" | "error" | "truncated";
+      summary: string;
+      evidenceRefs: string[];
+      toolCount: number;
+      tokens: number;
+      costUsd?: number;
+    };
+
 export type AgentWorkerInboundMessage =
+  | InvestigationRequest
   | {
       type: "start_or_update_session";
       sessionId: string;
@@ -268,6 +319,7 @@ export type AgentWorkerInboundMessage =
     };
 
 export type AgentWorkerOutboundMessage =
+  | InvestigationReply
   | { type: "background_task"; task: import("@navis/ipc-contract").BackgroundTask }
   | {
       type: "steer_result";

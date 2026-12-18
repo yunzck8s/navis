@@ -18,6 +18,13 @@ export function eipcEventChannel<
 }
 
 export const EIPC_CHANNELS = {
+  updates: {
+    getState: eipcMessageChannel("updates", "getState"),
+    check: eipcMessageChannel("updates", "check"),
+    download: eipcMessageChannel("updates", "download"),
+    install: eipcMessageChannel("updates", "install"),
+    onChanged: eipcEventChannel("updates", "onChanged"),
+  },
   window: {
     minimize: eipcMessageChannel("window", "minimize"),
     maximize: eipcMessageChannel("window", "maximize"),
@@ -30,6 +37,9 @@ export const EIPC_CHANNELS = {
     selectFiles: eipcMessageChannel("window", "selectFiles"),
   },
   cowork: {
+    onAgentRunsChanged: eipcEventChannel("cowork","onAgentRunsChanged"),
+    managedTool: eipcMessageChannel("cowork", "managedTool"),
+    agentRuns: eipcMessageChannel("cowork","agentRuns"),
     listSessions: eipcMessageChannel("cowork", "listSessions"),
     createSession: eipcMessageChannel("cowork", "createSession"),
     getSession: eipcMessageChannel("cowork", "getSession"),
@@ -94,6 +104,13 @@ export const EIPC_CHANNELS = {
     setExecutionMode: eipcMessageChannel("vm", "setExecutionMode"),
     configure: eipcMessageChannel("vm", "configure"),
     refreshProxy: eipcMessageChannel("vm", "refreshProxy"),
+  },
+  library: {
+    listSkills: eipcMessageChannel("library", "listSkills"),
+    previewSkill: eipcMessageChannel("library", "previewSkill"),
+    changeSkill: eipcMessageChannel("library", "changeSkill"),
+    memory: eipcMessageChannel("library", "memory"),
+    selectMemory: eipcMessageChannel("library", "selectMemory"),
   },
   skills: {
     listSkills: eipcMessageChannel("skills", "listSkills"),

@@ -13,6 +13,7 @@ import {
 import type { TSchema } from "typebox";
 import type { SessionMcpRuntimeConfig } from "../workerMessages.js";
 import { formatMcpToolResultForPi } from "./mcpModelOutput.js";
+import { authorizedEvidence, type EvidenceAccess } from "./evidenceStore.js";
 import { KEYLESS_LOCAL_MODEL_SENTINEL } from "./piModelBridge.js";
 import { tagControlledTool } from "./piSubagentOrchestrator.js";
 import { INTERNAL_AUTO_ALLOW_MCP_TOOLS } from "./toolRiskPolicy.js";
@@ -357,6 +358,7 @@ const READ_ONLY_INTERNAL_HOST_TOOLS = new Set<string>([
  */
 export class PiMcpToolAggregator {
   private readonly sessionId: string;
+  private evidenceForCall?: (name: string, input: Record<string, unknown>, callId: string) => EvidenceAccess | undefined;
   private readonly taskScope: string;
   private readonly bridge: PiMcpRpcBridge;
   private readonly createOpsClient: typeof createNavisOpsMcpClient;
@@ -378,6 +380,10 @@ export class PiMcpToolAggregator {
     this.bridge = opts.bridge;
     this.createOpsClient = opts.createOpsClient ?? createNavisOpsMcpClient;
     this.loopbackFetch = opts.loopbackFetch;
+  }
+
+  setEvidenceResolver(resolve: NonNullable<PiMcpToolAggregator["evidenceForCall"]>): void {
+    this.evidenceForCall = resolve;
   }
 
   getToolAnnotations(qualifiedName: string): McpToolAnnotations | undefined {
@@ -515,6 +521,11 @@ export class PiMcpToolAggregator {
           parameters: schema,
           ...(annotations ? { annotations } : {}),
           execute: async (toolCallId, params, signal) => {
+            if (rawToolName === "k8s_get_pod_logs" && client !== this.navisClient) {
+              throw new Error("Pod log authorization changed. Reload the session.");
+            }
+            const evidence = this.evidenceForCall?.(rawToolName, asRecord(params), toolCallId);
+            checkEvidenceAccess(evidence, this.sessionId, this.taskScope, signal);
             const rawResult = await callNavisOpsMcpTool({
               client,
               toolName: rawToolName,
@@ -532,11 +543,16 @@ export class PiMcpToolAggregator {
                   })
                   .catch(() => undefined);
               },
+            }).catch((error: unknown) => {
+              if (evidence) throw new Error("Pod log request failed.");
+              throw error;
             });
+            checkEvidenceAccess(evidence, this.sessionId, this.taskScope, signal);
             const formatted = formatMcpToolResultForPi(
               qualifiedName,
               params,
               rawResult,
+              evidence && { ...evidence, toolCallId },
             );
             if (rawResult.isError) {
               const errText = formatted.content
@@ -720,14 +736,22 @@ export class PiMcpToolAggregator {
   }
 }
 
-/**
- * Helper used by subagents to build Pi `ToolDefinition[]` from a scoped `ops-daemon /mcp` client.
- */
+function checkEvidenceAccess(
+  access: EvidenceAccess | undefined, sessionId: string, taskScope: string, signal?: AbortSignal,
+): void {
+  if (access && (access.store.sessionId !== sessionId || access.scope.taskScope !== taskScope ||
+      signal?.aborted || !authorizedEvidence(access.scope))) {
+    throw new Error("Evidence access denied.");
+  }
+}
+
+/** Build tools from a scoped ops-daemon client. */
 export async function listScopedNavisMcpTools(opts: {
   client: McpClient;
   sessionId: string;
   taskScope: string;
   readOnly: boolean;
+  evidence?: EvidenceAccess;
   onAbortFallbackCancel?: (target: AbortFallbackCancelTarget) => void;
 }): Promise<NavisControlledToolDefinition[]> {
   const listedTools = await opts.client.listTools();
@@ -736,7 +760,9 @@ export async function listScopedNavisMcpTools(opts: {
     if (!rawDef?.name?.trim()) continue;
     const rawToolName = rawDef.name.trim();
     const annotations = parseAnnotations(rawDef.annotations);
-    if (opts.readOnly) {
+    if (opts.evidence &&
+        !["k8s_get_pod_logs", "k8s_get_events", "k8s_list_resources"].includes(rawToolName)) continue;
+    if (opts.readOnly || opts.evidence) {
       if (
         annotations?.readOnlyHint !== true ||
         annotations?.destructiveHint === true
@@ -753,19 +779,38 @@ export async function listScopedNavisMcpTools(opts: {
       parameters: schema,
       ...(annotations ? { annotations } : {}),
       execute: async (toolCallId, params, signal) => {
+        checkEvidenceAccess(opts.evidence, opts.sessionId, opts.taskScope, signal);
+        const clusterId = opts.evidence?.scope.clusterId;
+        const supplied = asRecord(params);
+        if (clusterId && supplied.clusterId !== "authorized-cluster") {
+          throw new Error("Only the authorized-cluster alias is allowed.");
+        }
+        const namespace = opts.evidence?.scope.namespace;
+        if (namespace && (rawToolName === "k8s_list_resources"
+          ? !Array.isArray(supplied.namespaces) || supplied.namespaces.length !== 1 ||
+            supplied.namespaces[0] !== namespace
+          : supplied.namespace !== namespace)) {
+          throw new Error("Outside the authorized namespace.");
+        }
+        const args = clusterId ? { ...supplied, clusterId } : supplied;
         const rawResult = await callNavisOpsMcpTool({
           client: opts.client,
           toolName: rawToolName,
-          args: asRecord(params),
+          args,
           toolCallId,
           taskScope: opts.taskScope,
           signal,
           onAbortFallbackCancel: opts.onAbortFallbackCancel,
+        }).catch((error: unknown) => {
+          if (opts.evidence) throw new Error("Investigation tool failed.");
+          throw error;
         });
+        checkEvidenceAccess(opts.evidence, opts.sessionId, opts.taskScope, signal);
         const formatted = formatMcpToolResultForPi(
           qualifiedName,
-          params,
+          args,
           rawResult,
+          opts.evidence && { ...opts.evidence, toolCallId },
         );
         if (rawResult.isError) {
           const errText = formatted.content

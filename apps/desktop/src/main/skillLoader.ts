@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SkillInfo } from "@navis/ipc-contract";
+import { documentDigest, RoleSkills, type RoleSkill } from "./roleSkills.js";
+import { ProjectMemory } from "./projectMemory.js";
 
 const skillLoaderDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -116,6 +118,31 @@ function stripFrontmatter(md: string): string {
 }
 
 export class SkillLoader {
+  private imported?: RoleSkills;
+  private memoryStore?: ProjectMemory;
+
+  get roleSkills(): RoleSkills {
+    if (!this.imported) throw new Error("未配置本地资料目录。");
+    return this.imported;
+  }
+
+  get memory(): ProjectMemory | undefined {
+    return this.memoryStore;
+  }
+
+  private bindLibrary(dataDir: string): void {
+    this.imported = new RoleSkills(dataDir, (id) =>
+      this.cache.some((s) => s.id === id) || Object.hasOwn(BUNDLED_SKILL_ZH, id));
+    this.memoryStore = new ProjectMemory(dataDir);
+  }
+
+  readRoleSkill(id: string, prompt?: string): RoleSkill | null {
+    const builtin = this.cache.find((s) => s.id === id);
+    if (!builtin) return this.imported?.read(id, prompt) ?? null;
+    if (!builtin.enabled) return null;
+    return { id, digest: documentDigest(builtin.body), text: builtin.body };
+  }
+
   private readonly skillsDirs: string[];
   private toggleStatePath?: string;
   private disabledIds = new Set<string>();
@@ -131,6 +158,7 @@ export class SkillLoader {
       ...(process.resourcesPath ? [path.join(process.resourcesPath, "skills")] : []),
     ];
     this.toggleStatePath = opts.toggleStatePath;
+    if (opts.toggleStatePath) this.bindLibrary(path.dirname(opts.toggleStatePath));
     this.loadToggleState();
     this.reload();
   }
@@ -296,6 +324,7 @@ export class SkillLoader {
   }
 
   rebindDataDir(newDataDir: string): void {
+    this.bindLibrary(newDataDir);
     this.toggleStatePath = path.join(newDataDir, "skills-state.json");
     this.disabledIds.clear();
     this.loadToggleState();

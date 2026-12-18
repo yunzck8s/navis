@@ -1,4 +1,5 @@
 import { useChat } from "@ai-sdk/react";
+import { InvestigationPanel } from "./InvestigationPanel";
 import type {
   QueuedMessageItem,
   SessionTreeNode,
@@ -495,6 +496,8 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
   const restoreRejectedTurn = useCallback(
     (reason: string) => {
       if (!activeSession) return;
+      const current = useAppStore.getState().activeSession;
+      const last = current?.id === activeSession.id ? current.timeline.at(-1) : undefined;
       useAppStore.setState((s) =>
         s.activeSession?.id === activeSession.id
           ? {
@@ -506,7 +509,9 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
             }
           : s,
       );
-      useAppStore.getState().showToast(reason);
+      // The gateway error event already provides a toast with a diagnostics action.
+      if (last?.kind === "error" && last.code === "PROXY_LEASE_UNAVAILABLE" && last.message === reason) return;
+      navisToast.error(reason, { id: `navis:replay:${activeSession.id}` });
     },
     [activeSession],
   );
@@ -903,6 +908,10 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
           : "mx-auto max-w-[var(--navis-chat-max-w,760px)]",
       )}
     >
+      {activeSession && !activeSession.readOnlySession && (
+        <InvestigationPanel key={activeSession.id} session={activeSession}
+          onClaim={(text) => setDraft((value) => [value, text].filter(Boolean).join("\n\n"))} />
+      )}
       <TaskActivity />
       <ComposerCard
         draft={draft}

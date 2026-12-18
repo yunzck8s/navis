@@ -205,7 +205,14 @@ function createMockNavisApi(opts?: {
     updatedAt: "2026-12-13T10:05:00.000Z",
   };
 
+  const getUpdate = async () => ({
+    status: "idle" as const, platform: "win32" as const, currentVersion: "0.0.1",
+  });
   const api: NavisPreloadApi = {
+    updates: {
+      getState: getUpdate, check: getUpdate, download: getUpdate, install: getUpdate,
+      onChanged: () => () => undefined,
+    },
     window: {
       minimize: vi.fn(async () => undefined),
       maximize: vi.fn(async () => false),
@@ -227,6 +234,8 @@ function createMockNavisApi(opts?: {
       selectFiles: vi.fn(async () => []),
     },
     cowork: {
+      managedTool: vi.fn(async () => ({})),
+      agentRuns: vi.fn(async () => ({})),
       listSessions: vi.fn(async () => [
         {
           id: mockSession.id,
@@ -409,6 +418,15 @@ function createMockNavisApi(opts?: {
       setExecutionMode: vi.fn(async () => api.vm.getStatus()),
       configure: vi.fn(async () => api.vm.getStatus()),
       refreshProxy: vi.fn(async () => ({ ok: true })),
+    },
+    library: {
+      listSkills: vi.fn(async () => []),
+      previewSkill: vi.fn(async () => null),
+      changeSkill: vi.fn(async () => []),
+      memory: vi.fn(async () => ({
+        enabled: false, scopeId: "", projectId: null, projects: [], facts: [],
+      })),
+      selectMemory: vi.fn(async () => ""),
     },
     skills: {
       listSkills: vi.fn(async () => [

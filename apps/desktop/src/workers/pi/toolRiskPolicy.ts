@@ -24,7 +24,7 @@ export const CLIENT_AUTO_ALLOW_ORCHESTRATION_TOOLS = new Set<string>([
 ]);
 
 export const SENSITIVE_PATH_PATTERN =
-  /(\.ssh[/\\]id_|[/\\]etc[/\\]shadow|\.aws[/\\]credentials)/i;
+  /(\.ssh[/\\]id_|[/\\]etc[/\\]shadow|\.aws[/\\]credentials)|(?:^|[/\\\s=:@])(?:\.env(?:\.[\w.-]+)?|\.kube[/\\]config|\.docker[/\\]config\.json|\.netrc|\.npmrc|\.git-credentials|id_(?:rsa|dsa|ed25519|ecdsa)|kubeconfig|proc[/\\][^/\\\s]+[/\\]environ)(?=$|[\s:;'"\x60|&<>])/i;
 
 export const SENSITIVE_EDIT_PATTERN =
   /(^|[/\\])(\.env($|\.)|\.ssh([/\\]|$)|kubeconfig|\.kube[/\\]config|id_rsa|credentials|\.git[/\\]config|\.bashrc$|\.zshrc$)|^\/etc\/|^[A-Za-z]:\\Windows\\/i;
@@ -64,6 +64,8 @@ const CANONICAL_TOOL_ALIASES: Record<string, string> = {
 };
 
 const READ_ONLY_AUTO_TOOLS = new Set([
+  "evidence_search",
+  "evidence_read",
   "read",
   "ls",
   "find",
@@ -636,13 +638,36 @@ export function isSafeSegment(rawTokens: string[]): boolean {
   return false;
 }
 
+// Use the same token boundaries as the read-only allowlist. The fallback only
+// raises risk for syntax outside the supported lexer (including PowerShell).
+function normalizedCommand(command: string): string {
+  const scanned = scanShellScript(command);
+  const plain = scanned?.segments.map((args) => args.join(" ")).join("; ") ?? command;
+  return plain.replace(/['"\x60]/g, "").replace(/\\\r?\n/g, "").replace(/[\\/]+/g, "/");
+}
+
+function readsCredentials(command: string): boolean {
+  const normalized = normalizedCommand(command);
+  // A POSIX lexer consumes backslashes that PowerShell treats as separators.
+  return SENSITIVE_PATH_PATTERN.test(command.replace(/['"\x60]/g, "")) ||
+    SENSITIVE_PATH_PATTERN.test(normalized) ||
+    /\bkubectl(?:\.exe)?\b[^;&|\n]*\b(?:get|describe)\s+(?:\S+\s+)*?secrets?\b|\bkubectl\b[^;&|\n]*\bconfig\s+view\b[^;&|\n]*--raw\b/i.test(normalized);
+}
+
+function destructiveCommand(command: string): boolean {
+  const normalized = normalizedCommand(command);
+  return DESTRUCTIVE_COMMAND_PATTERN.test(command) ||
+    DESTRUCTIVE_COMMAND_PATTERN.test(normalized) ||
+    /(?:^|[;&|\s/])(?:rm|shred|truncate|wipefs|unlink|rmdir|mkfs|del|erase|rd|ri|clear-content|format-volume|clear-disk)(?:\.exe)?\s|\bgit\s+(?:clean|reset\s+--hard)\b|\bfind\b.*\s-delete\b/i.test(normalized);
+}
+
 export function isSafeReadOnlyBashCommand(command: string): boolean {
+  if (readsCredentials(command) || destructiveCommand(command)) return false;
   const web = parseSafeWebCommand(command);
   if (web) return !web.output;
   const trimmed = command.trim();
   if (
     !trimmed ||
-    DESTRUCTIVE_COMMAND_PATTERN.test(trimmed) ||
     SHELL_SECRET.test(trimmed) ||
     SENSITIVE_PATH_PATTERN.test(trimmed)
   ) {
@@ -727,12 +752,7 @@ function classifyBash(
   reason?: string;
 } {
   const command = typeof input.command === "string" ? input.command : "";
-  if (
-    DESTRUCTIVE_COMMAND_PATTERN.test(command) ||
-    /(?:^|[;&|\s/])(?:rm|shred|truncate|wipefs|unlink|rmdir|mkfs|del)\s|\bgit\s+(?:clean|reset\s+--hard)\b|\bfind\b.*\s-delete\b/i.test(
-      command,
-    )
-  ) {
+  if (destructiveCommand(command)) {
     return { riskLevel: "destructive", reason: "可能删除数据或重置系统状态" };
   }
   const controlled = controlledWebCommand(input, ctx);
@@ -910,8 +930,27 @@ export function evaluateToolRisk(
   toolName: string,
   input: Record<string, unknown>,
   ctx: ToolPolicyContext,
-): ToolRiskDecision {
+): ToolRiskDecision & { blocked?: boolean; ruleId?: string } {
   const canonical = normalizePolicyToolName(toolName);
+
+  const credentialRead = canonical === "bash"
+    ? readsCredentials(String(input.command ?? "")) ||
+      SENSITIVE_PATH_PATTERN.test(String(input.cwd ?? ""))
+    : READ_ONLY_AUTO_TOOLS.has(canonical) &&
+      SENSITIVE_PATH_PATTERN.test(extractTargetPath(input) ?? "");
+  if (credentialRead) {
+    return {
+      blocked: true,
+      ruleId: "credential.read",
+      needsApproval: true,
+      riskLevel: canonical === "bash" && destructiveCommand(String(input.command ?? ""))
+        ? "destructive" : "high",
+      kind: "can_use_tool",
+      title: "拒绝读取凭据",
+      summary: "敏感凭据路径或密钥查询",
+      reason: "credential.read：禁止直接读取敏感凭据，请使用受管凭据接口。",
+    };
+  }
 
   if (canonical === "webfetch") {
     const url = typeof input.url === "string" ? input.url : "";
@@ -943,6 +982,7 @@ export function evaluateToolRisk(
       (ctx.permissionMode === "ask" || riskLevel !== "low");
     return {
       riskLevel,
+      ...(riskLevel === "destructive" ? { ruleId: "shell.destructive" } : {}),
       needsApproval,
       kind: "can_use_tool",
       reason: needsApproval

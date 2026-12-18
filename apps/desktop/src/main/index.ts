@@ -8,6 +8,7 @@ import {
   net,
   protocol,
   session,
+  shell,
   utilityProcess,
   type UtilityProcess,
 } from "electron";
@@ -16,6 +17,7 @@ import {
   type CoworkEvent,
   type StorageMigrationProgress,
 } from "@navis/ipc-contract";
+import { AppUpdater } from "./appUpdater.js";
 import { CoworkManager, type WorkerPortLike } from "./coworkManager.js";
 import { DesktopIntegrationManager } from "./desktopIntegration.js";
 import { createDevLogger } from "./devLogger.js";
@@ -415,6 +417,9 @@ if (!gotSingleInstanceLock) {
     });
 
     coworkManager = new CoworkManager({
+      onAgentRunsChanged: (id) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(EIPC_CHANNELS.cowork.onAgentRunsChanged,id);
+      },
       dataDir,
       opsDaemon,
       vmClient,
@@ -512,7 +517,48 @@ if (!gotSingleInstanceLock) {
     registerSafeNavisFileProtocol(coworkManager);
 
     const material = getWindowMaterial();
+    const updates = new AppUpdater({
+      currentVersion: app.getVersion(),
+      platform: process.platform,
+      arch: process.arch,
+      packaged: app.isPackaged && !isPhase0Smoke,
+      store: Boolean(process.windowsStore || process.mas),
+      directory: path.join(userDataDir, "desktop-updates"),
+      changed: (state) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(EIPC_CHANNELS.updates.onChanged, state);
+        }
+      },
+      busy: () => Boolean(
+        storageManager.isRelocating() ||
+        coworkManager?.hasActiveSessions() ||
+        coworkManager?.agentRuns.hasActive() ||
+        coworkManager?.listBackgroundTasks().some((task) => task.status === "running"),
+      ),
+      confirm: async (version) => {
+        if (!mainWindow || mainWindow.isDestroyed()) return false;
+        const mac = process.platform === "darwin";
+        const result = await dialog.showMessageBox(mainWindow, {
+          type: "warning",
+          buttons: ["稍后", mac ? "退出并打开磁盘映像" : "退出并安装"],
+          defaultId: 0,
+          cancelId: 0,
+          message: `安装 Navis v${version}？`,
+          detail: [
+            "安装包来自 GitHub（yunzck8s/navis），已核对 SHA-256，未使用发行者证书签名。",
+            "Navis 将退出，终端和远程连接会断开。请先保存工作。",
+            mac ? "请将新版 Navis 拖入「应用程序」并替换旧版。" : "请按照安装向导完成升级。",
+          ].join("\n\n"),
+        });
+        return result.response === 1;
+      },
+      open: (file) => shell.openPath(file),
+      quit: () => app.quit(),
+    });
+    updates.start();
+    app.once("will-quit", () => updates.dispose());
     registerAllEipcHandlers({
+      updates,
       getMainWindow: () => mainWindow,
       cowork: coworkManager,
       opsDaemon,
@@ -641,11 +687,11 @@ if (!gotSingleInstanceLock) {
   let draining = false;
   let drained = false;
   app.on("before-quit", (event) => {
-    if (!drained && (draining || coworkManager?.listBackgroundTasks().some((task) => task.status === "running"))) {
+    if (!drained && (draining || coworkManager?.agentRuns.hasActive() || coworkManager?.listBackgroundTasks().some((task) => task.status === "running"))) {
       event.preventDefault();
       if (!draining && coworkManager) {
         draining = true;
-        void coworkManager.drainBackgroundTasks().finally(() => {
+        void Promise.allSettled([coworkManager.drainBackgroundTasks(), coworkManager.agentRuns.shutdown()]).finally(() => {
           drained = true;
           app.quit();
         });

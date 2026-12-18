@@ -202,6 +202,12 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchItem[] = [
     keywords: "ssh vault dpapi keychain lock screen keepassxc 1password 密钥库 锁屏 凭据 安全",
   },
   {
+    id: "desktop-updates",
+    tab: "desktop",
+    title: "检查更新与升级 Navis",
+    keywords: "update upgrade version 下载 安装 版本 应用更新",
+  },
+  {
     id: "desktop-startup-tray",
     tab: "desktop",
     title: "开机自启、系统托盘常驻与全局唤起热键",

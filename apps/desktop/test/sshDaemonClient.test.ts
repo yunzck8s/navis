@@ -306,6 +306,7 @@ describe("registerAllEipcHandlers — SSH Channel Registration & Zod Validation"
     const syncCtxSpy = vi.fn(() => ({ ok: true }));
 
     registerAllEipcHandlers({
+      updates: {} as never,
       getMainWindow: () => null,
       cowork: {} as never,
       opsDaemon: {

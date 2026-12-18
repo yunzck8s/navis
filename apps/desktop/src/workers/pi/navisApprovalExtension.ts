@@ -584,6 +584,9 @@ export function createNavisApprovalExtension(
         const policyCtx = deps.getPolicyContext(annotations);
         const decision = evaluateToolRisk(toolName, inputObj, policyCtx);
 
+        if (decision.blocked) {
+          return { block: true, reason: decision.reason };
+        }
         if (!decision.needsApproval) {
           return undefined;
         }
@@ -837,6 +840,12 @@ export function createNavisApprovalExtension(
             ...policyCtx,
             alwaysAllowedTools: undefined,
           });
+          if (recomputedDecision.blocked) {
+            const msg = recomputedDecision.reason ?? "修改后的参数违反安全策略";
+            ackDecision?.({ ok: false, errorCode: "validation_error", message: msg });
+            emitUpdated("validation_error", msg);
+            continue;
+          }
 
           // Step 3: Risk escalation / target change -> revision++, rotate confirmToken, reconfirm_required!
           if (

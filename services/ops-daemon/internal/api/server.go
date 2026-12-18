@@ -138,7 +138,7 @@ func (s *Server) validMCPLeaseToken(tok string) (mcp.LeaseClaims, bool) {
 	if !ok {
 		return mcp.LeaseClaims{}, false
 	}
-	if !entry.expiresAt.IsZero() && s.nowTime().After(entry.expiresAt) {
+	if !entry.expiresAt.IsZero() && !s.nowTime().Before(entry.expiresAt) {
 		s.leaseMu.Lock()
 		delete(s.mcpLeases, tok)
 		s.leaseMu.Unlock()
@@ -147,6 +147,7 @@ func (s *Server) validMCPLeaseToken(tok string) (mcp.LeaseClaims, bool) {
 		}
 		return mcp.LeaseClaims{}, false
 	}
+	entry.claims.ExpiresAt = entry.expiresAt
 	return entry.claims, true
 }
 
@@ -443,15 +444,32 @@ func (s *Server) validateRootSessionForLease(ctx context.Context, sessionID stri
 	return sess, http.StatusOK, nil
 }
 
-func (s *Server) handleIssueLease(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ProfileID          string  `json:"profileId"`
-		SessionID          string  `json:"sessionId"`
-		WorkspaceSessionID string  `json:"workspaceSessionId"`
-		TaskScope          string  `json:"taskScope"`
-		ReadOnly           bool    `json:"readOnly"`
-		TTLSeconds         float64 `json:"ttlSeconds"`
+type leaseRequest struct {
+	ProfileID          string          `json:"profileId"`
+	SessionID          string          `json:"sessionId"`
+	WorkspaceSessionID string          `json:"workspaceSessionId"`
+	TaskScope          string          `json:"taskScope"`
+	ReadOnly           bool            `json:"readOnly"`
+	TTLSeconds         float64         `json:"ttlSeconds"`
+	Investigation      json.RawMessage `json:"investigation"`
+}
+
+// An explicitly null or malformed scope must not silently mint an ordinary lease.
+func (req leaseRequest) investigationScope(sessionID string) (*mcp.InvestigationScope, error) {
+	if req.Investigation == nil {
+		return nil, nil
 	}
+	var scope mcp.InvestigationScope
+	if sessionID == "" || strings.TrimSpace(req.TaskScope) == "" ||
+		req.TTLSeconds < 1 || req.TTLSeconds > 900 || req.TTLSeconds != float64(int(req.TTLSeconds)) ||
+		json.Unmarshal(req.Investigation, &scope) != nil || !scope.Valid() {
+		return nil, errors.New("invalid investigation scope or lifetime")
+	}
+	return &scope, nil
+}
+
+func (s *Server) handleIssueLease(w http.ResponseWriter, r *http.Request) {
+	var req leaseRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -459,6 +477,11 @@ func (s *Server) handleIssueLease(w http.ResponseWriter, r *http.Request) {
 	sessID := strings.TrimSpace(req.SessionID)
 	if sessID == "" {
 		sessID = strings.TrimSpace(req.WorkspaceSessionID)
+	}
+	scope, err := req.investigationScope(sessID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
 	var rootReadOnly bool
 	if sessID != "" {
@@ -474,16 +497,17 @@ func (s *Server) handleIssueLease(w http.ResponseWriter, r *http.Request) {
 	if taskScope == "" {
 		taskScope = sessID
 	}
-	effectiveReadOnly := rootReadOnly || req.ReadOnly
+	effectiveReadOnly := rootReadOnly || req.ReadOnly || scope != nil
 	var ttl time.Duration
 	if req.TTLSeconds > 0 {
 		ttl = time.Duration(req.TTLSeconds * float64(time.Second))
 	}
 
 	lease, err := s.gateway.IssueLeaseWithOptions(r.Context(), req.ProfileID, sessID, gateway.LeaseOptions{
-		TaskScope: taskScope,
-		ReadOnly:  effectiveReadOnly,
-		TTL:       ttl,
+		TaskScope:     taskScope,
+		ReadOnly:      effectiveReadOnly,
+		TTL:           ttl,
+		Investigation: scope != nil,
 	})
 	if err != nil {
 		status := http.StatusBadRequest
@@ -495,7 +519,9 @@ func (s *Server) handleIssueLease(w http.ResponseWriter, r *http.Request) {
 	}
 	if sessID != "" {
 		var exp time.Time
-		if ttl > 0 {
+		if scope != nil {
+			exp = *lease.ExpiresAt
+		} else if ttl > 0 {
 			exp = s.nowTime().Add(ttl)
 		}
 		s.leaseMu.Lock()
@@ -504,22 +530,24 @@ func (s *Server) handleIssueLease(w http.ResponseWriter, r *http.Request) {
 				WorkspaceSessionID: sessID,
 				TaskScope:          taskScope,
 				ReadOnly:           effectiveReadOnly,
+				Investigation:      scope,
 			},
 			expiresAt: exp,
 		}
 		s.leaseMu.Unlock()
 	}
+	if scope != nil {
+		writeJSON(w, http.StatusOK, struct {
+			gateway.Lease
+			InvestigationVersion int `json:"investigationVersion"`
+		}{lease, 1})
+		return
+	}
 	writeJSON(w, http.StatusOK, lease)
 }
 
 func (s *Server) handleIssueMCPLease(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		SessionID          string  `json:"sessionId"`
-		WorkspaceSessionID string  `json:"workspaceSessionId"`
-		TaskScope          string  `json:"taskScope"`
-		ReadOnly           bool    `json:"readOnly"`
-		TTLSeconds         float64 `json:"ttlSeconds"`
-	}
+	var req leaseRequest
 	if err := decodeOptionalJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -532,6 +560,11 @@ func (s *Server) handleIssueMCPLease(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, store.ErrInvalidSessionIdentity)
 		return
 	}
+	scope, err := req.investigationScope(sessID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
 	sess, status, err := s.validateRootSessionForLease(r.Context(), sessID)
 	if err != nil {
 		writeErr(w, status, err)
@@ -542,7 +575,7 @@ func (s *Server) handleIssueMCPLease(w http.ResponseWriter, r *http.Request) {
 	if taskScope == "" {
 		taskScope = sessID
 	}
-	effectiveReadOnly := sess.ReadOnly || req.ReadOnly
+	effectiveReadOnly := sess.ReadOnly || req.ReadOnly || scope != nil
 	var exp time.Time
 	if req.TTLSeconds > 0 {
 		exp = s.nowTime().Add(time.Duration(req.TTLSeconds * float64(time.Second)))
@@ -558,6 +591,7 @@ func (s *Server) handleIssueMCPLease(w http.ResponseWriter, r *http.Request) {
 		WorkspaceSessionID: sessID,
 		TaskScope:          taskScope,
 		ReadOnly:           effectiveReadOnly,
+		Investigation:      scope,
 	}
 	s.leaseMu.Lock()
 	s.mcpLeases[tok] = mcpLeaseEntry{
@@ -572,6 +606,9 @@ func (s *Server) handleIssueMCPLease(w http.ResponseWriter, r *http.Request) {
 		"workspaceSessionId": sessID,
 		"taskScope":          taskScope,
 		"readOnly":           effectiveReadOnly,
+	}
+	if scope != nil {
+		resp["investigationVersion"] = 1
 	}
 	if !exp.IsZero() {
 		resp["expiresAt"] = exp.Format(time.RFC3339Nano)

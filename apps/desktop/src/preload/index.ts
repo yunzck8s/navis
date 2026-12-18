@@ -1,4 +1,5 @@
 import {
+  type AppUpdateState,
   type CoworkEvent,
   EIPC_CHANNELS,
   type K8sClusterStateEvent,
@@ -39,6 +40,17 @@ function invokeTyped<TResult>(channel: string, payload?: unknown): Promise<TResu
 }
 
 const navisApi: NavisPreloadApi = {
+  updates: {
+    getState: () => invokeTyped(EIPC_CHANNELS.updates.getState),
+    check: () => invokeTyped(EIPC_CHANNELS.updates.check),
+    download: () => invokeTyped(EIPC_CHANNELS.updates.download),
+    install: () => invokeTyped(EIPC_CHANNELS.updates.install),
+    onChanged: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: AppUpdateState) => listener(state);
+      ipcRenderer.on(EIPC_CHANNELS.updates.onChanged, handler);
+      return () => { ipcRenderer.removeListener(EIPC_CHANNELS.updates.onChanged, handler); };
+    },
+  },
   window: {
     minimize: () => invokeTyped(EIPC_CHANNELS.window.minimize),
     maximize: () => invokeTyped(EIPC_CHANNELS.window.maximize),
@@ -60,6 +72,13 @@ const navisApi: NavisPreloadApi = {
     },
   },
   cowork: {
+    onAgentRunsChanged: (listener) => {
+      const handler=(_event:unknown,id:string)=>listener(id);
+      ipcRenderer.on(EIPC_CHANNELS.cowork.onAgentRunsChanged,handler);
+      return ()=>{ipcRenderer.removeListener(EIPC_CHANNELS.cowork.onAgentRunsChanged,handler);};
+    },
+    managedTool: (request) => invokeTyped(EIPC_CHANNELS.cowork.managedTool, request),
+    agentRuns: (cmd) => invokeTyped(EIPC_CHANNELS.cowork.agentRuns, cmd),
     listSessions: () => invokeTyped(EIPC_CHANNELS.cowork.listSessions),
     createSession: (req) => invokeTyped(EIPC_CHANNELS.cowork.createSession, req),
     getSession: (req) => invokeTyped(EIPC_CHANNELS.cowork.getSession, req),
@@ -152,6 +171,13 @@ const navisApi: NavisPreloadApi = {
       invokeTyped(EIPC_CHANNELS.vm.setExecutionMode, req),
     configure: (req) => invokeTyped(EIPC_CHANNELS.vm.configure, req),
     refreshProxy: (req) => invokeTyped(EIPC_CHANNELS.vm.refreshProxy, req),
+  },
+  library: {
+    listSkills: () => invokeTyped(EIPC_CHANNELS.library.listSkills),
+    previewSkill: (source) => invokeTyped(EIPC_CHANNELS.library.previewSkill, source),
+    changeSkill: (req) => invokeTyped(EIPC_CHANNELS.library.changeSkill, req),
+    memory: (req) => invokeTyped(EIPC_CHANNELS.library.memory, req),
+    selectMemory: (req) => invokeTyped(EIPC_CHANNELS.library.selectMemory, req),
   },
   skills: {
     listSkills: () => invokeTyped(EIPC_CHANNELS.skills.listSkills),

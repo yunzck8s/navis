@@ -1,4 +1,5 @@
-import type { AgentWorkerInboundMessage } from "./workerMessages.js";
+import type { AgentWorkerInboundMessage, InvestigationRequest } from "./workerMessages.js";
+import { Investigations } from "./pi/investigations.js";
 import {
   PiWorkerHostToolBridge,
   type WorkerPortSender,
@@ -34,6 +35,7 @@ export function createAgentRuntimeWorkerController(
   port: WorkerPortSender,
   options?: AgentWorkerControllerOptions,
 ): PiAgentWorkerController {
+  const investigations = new Investigations(msg=>port.postMessage(msg));
   const bridge = new PiWorkerHostToolBridge(port);
   const host = new PiSessionHost({
     bridge,
@@ -42,9 +44,11 @@ export function createAgentRuntimeWorkerController(
 
   return {
     engine: "pi",
-    handleMessage: (msg) => host.handleMessage(msg),
+    handleMessage: (msg) => msg.type.startsWith("investigat")
+      ? investigations.handle(msg as InvestigationRequest)
+      : host.handleMessage(msg),
     getSession: (sessionId) => host.getSession(sessionId),
-    shutdown: () => host.shutdown(),
+    shutdown: () => { investigations.shutdown(); return host.shutdown(); },
   };
 }
 

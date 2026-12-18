@@ -92,6 +92,11 @@ func resourceRow(item types.CompactItem, gvr, detail string) any {
 	}
 	keys := []string{"ready", "replicas", "available", "type", "clusterIP", "dataCount", "capacity", "reason"}
 	switch gvr {
+	case "discovery.k8s.io/v1/endpointslices":
+		keys = []string{"endpointsCount", "readyCount", "ports"}
+		if service := item.Labels["kubernetes.io/service-name"]; service != "" {
+			row["service"] = service
+		}
 	case "v1/nodes":
 		keys = []string{"roles", "version", "internalIP", "osImage", "arch", "cpu", "memory", "taintsCount"}
 	case "v1/pods":

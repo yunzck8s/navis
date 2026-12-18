@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { InvestigationProfiles } from "../../InvestigationPanel";
 import { getConfiguredProfiles } from "../../../lib/modelConfig";
 import { useAppStore } from "../../../store/useAppStore";
 import { AgentRoutingTab } from "../../AgentRoutingTab";
@@ -28,6 +29,7 @@ export function AgentsTab({
 
   return (
     <div className="space-y-6">
+      <InvestigationProfiles />
       <div
         id="settings-anchor-agent-routing"
         className={`rounded-xl transition-colors ${highlightedAnchor === "agent-routing" ? "cds-anchor-washed -m-2 p-2" : ""}`}

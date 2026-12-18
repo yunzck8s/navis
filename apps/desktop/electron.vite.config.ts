@@ -16,7 +16,8 @@ export default defineConfig({
     build: {
       outDir: "out/main",
       externalizeDeps: {
-        exclude: ["@navis/ipc-contract"],
+        // Inline the selected lib.*.d.ts?raw strings. Keep only the TS API external.
+        exclude: ["@navis/ipc-contract", "typescript"],
         include: [
           "@earendil-works/pi-coding-agent",
           "@earendil-works/pi-agent-core",
@@ -27,12 +28,14 @@ export default defineConfig({
         ],
       },
       rollupOptions: {
+        external: ["typescript"],
         input: {
           index: resolve(__dirname, "src/main/index.ts"),
           "workers/agentRuntimeWorker": resolve(
             __dirname,
             "src/workers/agentRuntimeWorker.ts",
           ),
+          "workers/managedToolWorker": resolve(__dirname, "src/workers/managedToolWorker.ts"),
           "workers/mcpRuntimeWorker": resolve(
             __dirname,
             "src/workers/mcpRuntimeWorker.ts",

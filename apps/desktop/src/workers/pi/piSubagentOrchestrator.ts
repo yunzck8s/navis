@@ -96,8 +96,14 @@ export function assertSubagentActiveTools(
   role: SubagentRole,
   readOnly: boolean,
   backendMode: ExecutionMode,
+  investigationTools?: readonly string[],
 ): void {
-  const requiredTools = ROLE_REQUIRED_TOOLS[role];
+  const requiredTools = investigationTools ?? ROLE_REQUIRED_TOOLS[role];
+  if (investigationTools && (!readOnly || investigationTools.length !== expectedTools.length ||
+      expectedTools.some(t => !investigationTools.includes(t.name) ||
+        (t[NAVIS_TOOL_ORIGIN] !== (t.name.startsWith("mcp__navis__") ? "mcp-navis" : "navis-host"))))) {
+    throw new Error("Investigation tool grant mismatch");
+  }
   if (!requiredTools || requiredTools.length === 0) {
     throw new Error(
       `Unknown or empty required tool baseline for subagent role "${String(role)}"`,
@@ -248,6 +254,7 @@ export interface PiSubagentOrchestratorConfig {
   backendMode: ExecutionMode;
   ephemeralAgentDir: string;
   maxConcurrent?: number;
+  investigation?: { attemptId: string; tools: readonly string[] };
   maxSteps?: number;
   getBaseSystemPrompt: () => string;
   settingsManager?: SettingsManager;
@@ -371,15 +378,17 @@ function summarizeToolArg(args: unknown): string | undefined {
   return undefined;
 }
 
+// All orchestrators of one session share the four slots, including investigations.
+type SlotPool = {
+  active: number;
+  queue: Array<{ resolve: () => void; reject: (err: Error) => void }>;
+};
+const sessionPools = new Map<string, SlotPool>();
+
 export class PiSubagentOrchestrator {
   private readonly cfg: PiSubagentOrchestratorConfig;
   private readonly maxConcurrent: number;
   private readonly maxSteps: number;
-  private activeSlots = 0;
-  private readonly waitQueue: Array<{
-    resolve: () => void;
-    reject: (err: Error) => void;
-  }> = [];
   private readonly activeSessions = new Map<
     string,
     { abort: () => Promise<void>; session?: AgentSession }
@@ -403,7 +412,7 @@ export class PiSubagentOrchestrator {
   }
 
   getActiveSlotCount(): number {
-    return this.activeSlots;
+    return sessionPools.get(this.cfg.sessionId)?.active ?? 0;
   }
 
   getPendingLeaseRevocations(): PendingLeaseRevocationEntry[] {
@@ -428,15 +437,20 @@ export class PiSubagentOrchestrator {
     if (signal?.aborted) {
       throw new SubagentAbortedBeforeStartError("queued");
     }
-    if (this.activeSlots < this.maxConcurrent) {
-      this.activeSlots += 1;
+    let pool = sessionPools.get(this.cfg.sessionId);
+    if (!pool) {
+      pool = { active: 0, queue: [] };
+      sessionPools.set(this.cfg.sessionId, pool);
+    }
+    if (pool.active < this.maxConcurrent) {
+      pool.active += 1;
       return;
     }
     return new Promise<void>((resolve, reject) => {
       const waiter = {
         resolve: () => {
           signal?.removeEventListener("abort", onAbort);
-          this.activeSlots += 1;
+          pool.active += 1;
           resolve();
         },
         reject: (err: Error) => {
@@ -445,23 +459,23 @@ export class PiSubagentOrchestrator {
         },
       };
       const onAbort = () => {
-        const idx = this.waitQueue.indexOf(waiter);
+        const idx = pool.queue.indexOf(waiter);
         if (idx >= 0) {
-          this.waitQueue.splice(idx, 1);
+          pool.queue.splice(idx, 1);
         }
         waiter.reject(new SubagentAbortedBeforeStartError("queued"));
       };
-      this.waitQueue.push(waiter);
+      pool.queue.push(waiter);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
   private releaseSlot(): void {
-    this.activeSlots = Math.max(0, this.activeSlots - 1);
-    const next = this.waitQueue.shift();
-    if (next) {
-      next.resolve();
-    }
+    const pool = sessionPools.get(this.cfg.sessionId);
+    if (!pool) return;
+    pool.active--;
+    pool.queue.shift()?.resolve();
+    if (pool.active === 0) sessionPools.delete(this.cfg.sessionId);
   }
 
   private async revokeTaskScopeWithRetry(
@@ -511,7 +525,7 @@ export class PiSubagentOrchestrator {
 
     // R21: Immediate try/finally right after acquireSlot() so slots NEVER leak!
     let slotAcquired = true;
-    const taskId = `sub-${randomUUID().slice(0, 8)}`;
+    const taskId = this.cfg.investigation?.attemptId ?? `sub-${randomUUID().slice(0, 8)}`;
     const readOnly = READ_ONLY_SUBAGENT_ROLES.has(req.role);
     const taskScope = `${this.cfg.sessionId}:${taskId}`;
     const startedAt = Date.now();
@@ -742,6 +756,7 @@ export class PiSubagentOrchestrator {
         req.role,
         readOnly,
         this.cfg.backendMode,
+        this.cfg.investigation?.tools,
       );
       throwIfAborted();
 
@@ -960,6 +975,11 @@ export class PiSubagentOrchestrator {
         };
       }
 
+      if (this.cfg.investigation && (stepLimitReached || !lastAssistantText.trim())) {
+        const summary = lastAssistantText || "缺少有效调查结论";
+        emitDoneOnce("truncated", summary, {truncated:true,incomplete:true});
+        return {taskId,status:"truncated",summary,truncated:true,incomplete:true,toolCount,tokens:totalTokens,costUsd,durationMs};
+      }
       const rawSummary = lastAssistantText || "Subagent completed.";
       const summary = stepLimitReached
         ? `${rawSummary}\n\n[注：已达到子任务最大步数上限 (${this.maxSteps})，已提前收敛返回当前结论]`

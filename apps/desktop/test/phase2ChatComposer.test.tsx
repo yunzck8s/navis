@@ -1041,6 +1041,37 @@ describe("Phase 2 Chat UX: Tree Branching, SessionTreePopover, DiagnosticContext
     ));
   });
 
+  it("keeps a single diagnostic toast when retry fails to acquire a gateway lease", async () => {
+    const timestamp = new Date().toISOString();
+    const code = "PROXY_LEASE_UNAVAILABLE";
+    const message = "本地服务尚未就绪";
+    const session = createTestSession({
+      status: "error",
+      timeline: [
+        { kind: "user", id: "u", text: "test", timestamp },
+        { kind: "error", id: "err", message, code, timestamp },
+      ],
+    });
+    const regenerateTurn = vi.fn(async () => {
+      useAppStore.getState().applyCoworkEvent({
+        type: "error", sessionId: session.id, code, message, timestamp,
+      });
+      return { ok: false, error: message };
+    });
+    const toast = vi.spyOn(navisToast, "error");
+    const api = createMinimalNavisMock({ cowork: { regenerateTurn } });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+    useAppStore.setState({ activeSessionId: session.id, activeSession: session, sessions: [session] });
+    render(<CoworkWorkspace />);
+    fireEvent.click(await screen.findByTestId("error-retry-btn"));
+    await waitFor(() => expect(regenerateTurn).toHaveBeenCalledOnce());
+    await waitFor(() => expect(useAppStore.getState().activeSession?.timeline).toEqual(session.timeline));
+    expect(toast).toHaveBeenCalledExactlyOnceWith("模型网关连接异常", expect.objectContaining({
+      description: message,
+      action: expect.objectContaining({ label: "开发者设置" }),
+    }));
+  });
+
   it("classifies and renders all 5 structured error recovery cards (auth, quota, network, context_overflow, runtime)", () => {
     const cases: Array<{
       code: string;

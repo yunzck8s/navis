@@ -232,7 +232,23 @@ export interface DroppedFileLike {
   readonly path?: string;
 }
 
+export interface AppUpdateState {
+  status: "disabled" | "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "installing" | "error";
+  currentVersion: string;
+  version?: string;
+  progress?: number;
+  message?: string;
+  platform: "win32" | "darwin" | "other";
+}
+
 export interface NavisPreloadApi {
+  updates: {
+    getState(): Promise<AppUpdateState>;
+    check(): Promise<AppUpdateState>;
+    download(): Promise<AppUpdateState>;
+    install(): Promise<AppUpdateState>;
+    onChanged(listener: (state: AppUpdateState) => void): () => void;
+  };
   window: {
     minimize(): Promise<void>;
     maximize(): Promise<boolean>;
@@ -249,6 +265,9 @@ export interface NavisPreloadApi {
     getPathForFile?: (file: DroppedFileLike) => string;
   };
   cowork: {
+    onAgentRunsChanged?(listener:(sessionId:string)=>void):()=>void;
+    managedTool(request: import("./agentRuns.js").ManagedToolRequest): Promise<import("./agentRuns.js").ManagedToolResult>;
+    agentRuns(command: import("./agentRuns.js").AgentRunCommand): Promise<import("./agentRuns.js").AgentRunResponse>;
     listSessions(): Promise<CoworkSessionSummary[]>;
     createSession(req?: CreateSessionRequest): Promise<CoworkSession>;
     getSession(req: SessionIdRequest): Promise<CoworkSession | null>;
@@ -266,8 +285,8 @@ export interface NavisPreloadApi {
       req: RemoveUploadedFileRequest,
     ): Promise<{ ok: boolean }>;
     uploadPastedFile(req: UploadPastedFileRequest): Promise<UploadedFile>;
-    regenerateTurn(req: RegenerateTurnRequest): Promise<{ ok: boolean }>;
-    editAndResend(req: EditAndResendRequest): Promise<{ ok: boolean }>;
+    regenerateTurn(req: RegenerateTurnRequest): Promise<{ ok: boolean; error?: string }>;
+    editAndResend(req: EditAndResendRequest): Promise<{ ok: boolean; error?: string }>;
     steerMessage(
       req: SteerMessageRequest,
     ): Promise<{ ok: boolean; delivered?: boolean }>;
@@ -326,6 +345,7 @@ export interface NavisPreloadApi {
     configure(req: VmConfigureRequest): Promise<VmStatus>;
     refreshProxy(req?: VmRefreshProxyRequest): Promise<{ ok: boolean; error?: string }>;
   };
+  library: import("./library.js").LibraryApi;
   skills: {
     listSkills(): Promise<SkillInfo[]>;
     toggleSkill(req: ToggleSkillRequest): Promise<SkillInfo>;

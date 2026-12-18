@@ -1,6 +1,6 @@
 import { imageMimeType, MAX_IMAGE_BYTES } from "../../shared/imageAttachments.js";
 import { detectMagicImageMimeType } from "../../shared/imageSignature.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,6 +44,7 @@ import {
   type AttemptCancellationGuard,
 } from "./attemptCancellationGuard.js";
 import { BackgroundTasks } from "./backgroundTasks.js";
+import { createEvidenceTools, EvidenceStore, type EvidenceAccess } from "./evidenceStore.js";
 import {
   DEFAULT_HIDE_GLOBS,
   matchesHideGlobs,
@@ -373,6 +374,7 @@ export class PiManagedSession {
   private operations!: NavisOperationsBundle;
   private modelManager!: NavisLeaseModelManager;
   private mcpAggregator!: PiMcpToolAggregator;
+  private logEvidence?: EvidenceAccess;
   private sessionManager!: SessionManager;
   private resourceLoader!: DefaultResourceLoader;
   private session!: AgentSession;
@@ -590,11 +592,81 @@ export class PiManagedSession {
     });
 
     const combined = [...tier1, ...mcpTools];
+    if (mcpTools.some((tool) => tool.name === "mcp__navis__k8s_get_pod_logs") &&
+        this.mcpAggregator instanceof PiMcpToolAggregator) {
+      this.mcpAggregator.setEvidenceResolver((name, input, id) =>
+        this.prepareLogEvidence(name, input, id));
+      combined.push(...createEvidenceTools(() => this.logEvidence));
+    }
     this.registeredToolsMap.clear();
     for (const def of combined) {
       this.registeredToolsMap.set(def.name, def);
     }
     return combined;
+  }
+
+  private clearLogEvidence(): void {
+    this.logEvidence?.store.clear();
+    this.logEvidence = undefined;
+  }
+
+  /** Main-session evidence is isolated from investigation runs. Restrict
+   * recall to the last log target and actual tool results on this branch. */
+  private prepareLogEvidence(
+    name: string, input: Record<string, unknown>, toolCallId: string,
+  ): EvidenceAccess | undefined {
+    const toolName = "mcp__navis__k8s_get_pod_logs";
+    if (name !== "k8s_get_pod_logs") {
+      const current = this.logEvidence?.scope;
+      const sameNamespace = input.namespace === current?.namespace ||
+        (Array.isArray(input.namespaces) && input.namespaces.length === 1 &&
+          input.namespaces[0] === current?.namespace);
+      if (current && (name.startsWith("ssh_") || (name.startsWith("k8s_") &&
+          (input.clusterId !== current.clusterId || !sameNamespace)))) this.clearLogEvidence();
+      return undefined;
+    }
+    const { clusterId, namespace, pod, container, previous } = input;
+    if (typeof clusterId !== "string" || !clusterId || typeof namespace !== "string" ||
+        !namespace || typeof pod !== "string" || !pod) {
+      throw new Error("Missing Pod log target.");
+    }
+    const targetId = createHash("sha256")
+      .update(JSON.stringify([clusterId, namespace, pod, container ?? "", Boolean(previous)]))
+      .digest("hex");
+    if (this.logEvidence?.scope.targetId !== targetId) this.clearLogEvidence();
+    // Do not attach model-supplied tool-call IDs to a user message or a sibling.
+    const source = this.sessionManager.getBranch().reverse().find((entry) =>
+      entry.type === "message" && entry.message.role === "assistant" &&
+      entry.message.content.some((part) =>
+        part.type === "toolCall" && part.id === toolCallId && part.name === toolName));
+    if (!source) throw new Error("Cannot verify Pod log source.");
+    const store = this.logEvidence?.store ?? new EvidenceStore(this.sessionId);
+    const scope = {
+      taskScope: this.sessionId, targetId, leafId: source.id, clusterId, namespace,
+      visibleLeafIds: () => this.sessionManager.getBranch().map((entry) => entry.id),
+      isAuthorized: () => {
+        const annotations = this.mcpAggregator.getToolAnnotations(toolName);
+        return this.logEvidence?.store === store && !!this.state.mcpConfig.navisMcp?.token &&
+          annotations?.readOnlyHint === true && !annotations.destructiveHint &&
+          !this.attemptGuard?.isCancelled() && this.session.getActiveToolNames().includes(toolName);
+      },
+    };
+    this.logEvidence = { store, scope: {
+      ...scope,
+      visibleRefs: () => {
+        const ids = new Set<string>();
+        for (const entry of this.sessionManager.getBranch()) {
+          if (entry.type !== "message" || entry.message.role !== "toolResult" ||
+              entry.message.toolName !== toolName || entry.message.isError) continue;
+          const id = (entry.message.details as { evidenceId?: string } | undefined)?.evidenceId;
+          if (id) ids.add(id);
+        }
+        return ids;
+      },
+    } };
+    // Only the just-authorized call can render a preview before Pi has
+    // appended the tool result. All subsequent lookups require its entry.
+    return { store, scope };
   }
 
   private async resolveModelForEndpoint(
@@ -914,6 +986,7 @@ export class PiManagedSession {
 
     const compactionExtension = createNavisCompactionExtension({
       sessionId: this.state.sessionId,
+      getEvidenceRefs: () => this.logEvidence?.store.refs(this.logEvidence.scope) ?? [],
       getContextWindow: () =>
         this.session?.model?.contextWindow ??
         resolveDefaultMaxContextSize(this.state.endpoint),
@@ -1091,6 +1164,13 @@ export class PiManagedSession {
         JSON.stringify(this.state.hideGlobs) !== JSON.stringify(msg.hideGlobs))
     ) {
       this.alwaysAllowedTools.clear();
+      this.clearLogEvidence();
+    }
+
+    if (!isFirstInit &&
+        (this.state.mcpConfig.navisMcp?.token !== msg.mcpConfig.navisMcp?.token ||
+         this.state.mcpConfig.navisMcp?.url !== msg.mcpConfig.navisMcp?.url)) {
+      this.clearLogEvidence();
     }
 
     // R03: Once a session is created as `readOnlySession: true`, it is permanently immutable!
@@ -1192,6 +1272,7 @@ export class PiManagedSession {
 
   /** R19 Fail-Closed session reload wrapper. */
   async reloadSession(): Promise<void> {
+    this.clearLogEvidence();
     await this.waitForReady();
     if (!this.session || !this.resourceLoader) return;
     await safeReloadSessionWithApprovalGuard({
@@ -1690,6 +1771,7 @@ export class PiManagedSession {
   }
 
   async interrupt(): Promise<void> {
+    this.clearLogEvidence();
     this.currentAttemptGuard?.cancel("Turn interrupted by user");
     this.approvalWaiter?.cancelAll("Turn interrupted by user");
     this.bridge.cancelSessionDialogs(this.state.sessionId, "Turn interrupted by user");
@@ -1728,6 +1810,7 @@ export class PiManagedSession {
     if (this.state.readOnlySession) return;
     if (mode !== this.state.permissionMode) {
       this.alwaysAllowedTools.clear();
+      this.clearLogEvidence();
     }
     this.state.permissionMode = mode;
   }
@@ -1746,6 +1829,7 @@ export class PiManagedSession {
 
   updateMounts(mounts: FolderMount[], hideGlobs?: string[]): void {
     if (!this.state) return;
+    this.clearLogEvidence();
     this.alwaysAllowedTools.clear();
     this.state.mounts = [...mounts];
     if (hideGlobs) {
@@ -1765,6 +1849,7 @@ export class PiManagedSession {
 
   async updateMcpConfig(config: SessionMcpRuntimeConfig): Promise<void> {
     if (!this.state) return;
+    this.clearLogEvidence();
     this.state.mcpConfig = {
       navisMcp: config.navisMcp ? { ...config.navisMcp } : undefined,
       internalHostServers: [...config.internalHostServers],

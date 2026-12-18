@@ -20,6 +20,7 @@ import { getNavisApi } from "../lib/navisClient";
 import { formatShortcutForDisplay } from "../lib/shortcuts";
 import { cn } from "../lib/utils";
 import { type NavView, useAppStore } from "../store/useAppStore";
+import { AppUpdateControl } from "./AppUpdateControl";
 import { K8sNavigator } from "./k8s/K8sNavigator";
 import { SshNavigator } from "./ssh/SshNavigator";
 import { SplitHandle } from "./ui";
@@ -589,6 +590,7 @@ export function Sidebar() {
           className="shrink-0 space-y-1 border-t px-2.5 py-2.5"
           style={{ borderColor: "var(--border-hairline)" }}
         >
+          <AppUpdateControl sidebar />
           <div className="flex items-center gap-1">
             <button
               type="button"

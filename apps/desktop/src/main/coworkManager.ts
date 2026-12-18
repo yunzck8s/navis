@@ -1,3 +1,4 @@
+import { AgentRuns } from "./agentRuns.js";
 import { resolveProfileModel } from "../shared/modelSelection.js";
 import { imageMimeType, uniqueImageName, MAX_IMAGE_BYTES, IMAGE_SIZE_ERROR } from "../shared/imageAttachments.js";
 import { detectMagicImageMimeType } from "../shared/imageSignature.js";
@@ -172,6 +173,7 @@ export interface WorkerPortLike<TIn, TOut> {
 }
 
 export interface CoworkManagerDeps {
+  onAgentRunsChanged?: (id:string)=>void;
   dataDir: string;
   opsDaemon: OpsDaemonClient;
   vmClient: VmClient;
@@ -458,8 +460,44 @@ export class CoworkManager {
   >();
   private scheduleTicker: NodeJS.Timeout | null = null;
 
+  readonly agentRuns: AgentRuns;
+
   constructor(deps: CoworkManagerDeps) {
     this.deps = deps;
+    this.agentRuns = new AgentRuns(deps.dataDir, {
+      changed: deps.onAgentRunsChanged,
+      session: (id) => {
+        const session = this.sessions.get(id);
+        return session && !this.resolveSessionReadOnly(session) ? session : null;
+      },
+      profiles: () => deps.opsDaemon.listProfiles(),
+      routing: () => deps.opsDaemon.getAgentModelConfig(),
+      skill: (id, prompt) => deps.skillLoader.readRoleSkill(id, prompt),
+      send: (msg) => {
+        if(!deps.agentWorker || this.agentExited) throw new Error("调查进程不可用");
+        deps.agentWorker.postMessage(msg);
+      },
+      issue: async (run, task, tools) => {
+        const { sessionId, clusterId, namespace } = run.input;
+        const session = this.sessions.get(sessionId);
+        if (!session || this.resolveSessionReadOnly(session)) throw new Error("会话无权派发");
+        const taskScope = sessionId + ":" + task.attemptId;
+        await this.ensureRootSessionRegistered(session);
+        const ttlSeconds = Math.min(900, Math.floor((run.deadline - Date.now()) / 1000));
+        if (ttlSeconds < 1) throw new Error("任务已过期");
+        const leaseClient = this.createScopedLeaseClient({
+          taskScope, readOnly: true, ttlSeconds, investigation: { clusterId, namespace, tools },
+        });
+        const grant = await acquireLeasedModelEndpoint({
+          sessionId, profileId: task.profileId, modelOverride: task.model, leaseClient,
+          onLeaseIssued: (tok) => this.registerTaskLease(taskScope, tok, sessionId),
+        });
+        if (!grant.usesProxyLease || !grant.mcpEndpoint || grant.endpoint.leaseToken === LOCAL_NO_KEY_SENTINEL)
+          throw new Error("未取得受限代理租约");
+        return { endpoint: grant.endpoint, mcpEndpoint: grant.mcpEndpoint };
+      },
+      revoke: (scope) => this.revokeTaskScopeLeases(scope),
+    });
     this.sessionsDir = path.join(deps.dataDir, "sessions");
     this.mcpStatePath = path.join(deps.dataDir, "mcp-servers.json");
     this.schedulesStatePath = path.join(deps.dataDir, "schedules.json");
@@ -498,6 +536,7 @@ export class CoworkManager {
 
     this.deps.agentWorker?.onExit?.(() => {
       this.agentExited = true;
+      void this.agentRuns.shutdown().catch(() => console.error("调查任务中断记录写入失败"));
       for (const sessionId of this.activeAgentSessions.keys()) {
         const status = this.sessions.get(sessionId)?.status;
         if (status !== "running" && status !== "waiting_approval" && status !== "waiting_dialog") continue;
@@ -524,6 +563,11 @@ export class CoworkManager {
       this.cancelPendingWorkerRequests(undefined, "WORKER_EXITED", "Agent 运行时工作进程意外退出");
     });
     this.deps.agentWorker?.onMessage((msg) => {
+      if (msg.type === "investigation_ready" || msg.type === "investigation_progress" ||
+          msg.type === "investigation_result" || msg.type === "investigation_preview_result") {
+        void this.agentRuns.receive(msg).catch(() => console.error("调查任务状态更新失败"));
+        return;
+      }
       if (msg.type === "background_task") {
         const { task } = msg;
         if (!this.sessions.has(task.sessionId)) return;
@@ -612,6 +656,9 @@ export class CoworkManager {
         if (pending) {
           this.pendingSessionTrees.delete(msg.requestId);
           clearTimeout(pending.timer);
+          if (this.sessions.get(msg.sessionId)?.activeLeafId === msg.tree.activeLeafId && msg.tree.nodes.length) {
+            this.agentRuns.branchChanged(msg.sessionId, msg.tree.activeLeafId, msg.tree.nodes);
+          }
           pending.resolve(msg.tree);
         }
         return;
@@ -772,6 +819,7 @@ export class CoworkManager {
   }
 
   rebindDataDir(newDataDir: string): void {
+    this.agentRuns.rebind(newDataDir);
     this.pauseWatchers();
     this.sessionsDir = path.join(newDataDir, "sessions");
     this.mcpStatePath = path.join(newDataDir, "mcp-servers.json");
@@ -936,6 +984,7 @@ export class CoworkManager {
   }
 
   async deleteSession(sessionId: string): Promise<{ ok: boolean }> {
+    await this.agentRuns.close(sessionId, true);
     this.cancelPendingSteers(sessionId);
     this.cancelPendingWorkerRequests(sessionId, "SESSION_CLOSED", "会话已关闭");
     this.deps.agentWorker?.postMessage({ type: "stop_session", sessionId });
@@ -960,6 +1009,7 @@ export class CoworkManager {
       if (v.sessionId === sessionId) this.pendingDialogs.delete(k);
     }
 
+    this.deps.skillLoader.memory?.deleteSource(sessionId);
     this.sessions.delete(sessionId);
     this.readOnlySessions.delete(sessionId);
     for (const [id, task] of this.backgroundTasks) {
@@ -1161,11 +1211,11 @@ export class CoworkManager {
     return { thinkingEnabled, thinkingEffort, thinkingChanged };
   }
 
-  async regenerateTurn(req: RegenerateTurnRequest): Promise<{ ok: boolean }> {
+  async regenerateTurn(req: RegenerateTurnRequest): Promise<{ ok: boolean; error?: string }> {
     return this.replayTurn(req, req.fromTimelineEntryId);
   }
 
-  async editAndResend(req: EditAndResendRequest): Promise<{ ok: boolean }> {
+  async editAndResend(req: EditAndResendRequest): Promise<{ ok: boolean; error?: string }> {
     return this.replayTurn(req, req.entryId);
   }
 
@@ -1948,6 +1998,7 @@ export class CoworkManager {
   async interruptSession(sessionId: string): Promise<{ ok: boolean }> {
     const session = this.sessions.get(sessionId);
     if (!session) return { ok: false };
+    this.agentRuns.interrupt(sessionId, true);
     this.deps.agentWorker?.postMessage({ type: "interrupt", sessionId });
     session.status = "idle";
     this.persistSession(session);
@@ -1955,6 +2006,7 @@ export class CoworkManager {
   }
 
   async setModel(req: SetSessionModelRequest): Promise<CoworkSession> {
+    await this.agentRuns.close(req.sessionId);
     const session = this.sessions.get(req.sessionId);
     if (!session) throw new Error(`未找到会话：${req.sessionId}`);
 
@@ -3446,6 +3498,7 @@ export class CoworkManager {
   }
 
   dispose(): void {
+    void this.agentRuns.shutdown().catch(() => console.error("调查状态未能保存"));
     this.cancelPendingSteers();
     this.cancelPendingWorkerRequests(undefined, "APP_DISPOSING", "Navis 正在退出");
     if (this.unsubMcpApprovalDecided) {
@@ -3777,6 +3830,7 @@ export class CoworkManager {
       }
       case "session.tree.updated": {
         session.activeLeafId = event.activeLeafId;
+        this.agentRuns.branchChanged(session.id, event.activeLeafId, event.nodes);
         return;
       }
       case "compaction.status": {

@@ -256,7 +256,7 @@ export function FormDialog({
                 >
                   {cancelLabel}
                 </Button>
-                <Button
+                {submitLabel && <Button
                   type="submit"
                   variant={submitVariant}
                   size="sm"
@@ -264,7 +264,7 @@ export function FormDialog({
                   disabled={submitDisabled}
                 >
                   {submitLabel}
-                </Button>
+                </Button>}
               </div>
             </div>
           </div>

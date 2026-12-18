@@ -135,6 +135,25 @@ export interface RegisterSessionIdentityResult {
 export interface LeaseScopeOptions {
   taskScope?: string;
   readOnly?: boolean;
+  ttlSeconds?: number;
+  investigation?: {
+    clusterId: string;
+    namespace: string;
+    tools: readonly string[];
+  };
+}
+
+interface DaemonLeaseResponse {
+  token?: string;
+  leaseToken?: string;
+  proxyPath?: string;
+  proxyUrl?: string;
+  profileId?: string;
+  readOnly?: boolean;
+  workspaceSessionId?: string;
+  taskScope?: string;
+  investigationVersion?: number;
+  expiresAt?: string;
 }
 
 export interface CancelApprovalByInvocationRequest {
@@ -185,6 +204,7 @@ export interface ProxyLease {
 }
 
 interface RawRemoteProfile {
+  enabled?: boolean;
   id: string;
   name?: string;
   track?: string;
@@ -871,6 +891,7 @@ export class OpsDaemonClient {
       );
       this.connectWebSocket();
       await this.unlockSshVault();
+      await this.restoreOfflineProfiles();
       return true;
     } catch {
       this.stop();
@@ -951,6 +972,79 @@ export class OpsDaemonClient {
       .map((r) => ({ ...r.profile }));
   }
 
+  // Older clients could save a key locally while the daemon was offline.
+  // Restore before listProfiles replaces the local model with a seed profile.
+  private async restoreOfflineProfiles(): Promise<void> {
+    const candidates = Array.from(this.localProfiles.values()).filter(
+      ({ profile, encryptedApiKey }) =>
+        encryptedApiKey && !profile.isPreset && profile.authHeader !== "none",
+    );
+    if (!candidates.length) return;
+
+    const remote = await this.requestJson<{ profiles: RawRemoteProfile[] }>(
+      "GET", "/api/profiles",
+    ).catch(() => null);
+    if (!Array.isArray(remote?.profiles)) {
+      this.callbacks.onLog?.("ops-daemon", "offline profile check unavailable");
+      return;
+    }
+    for (const { profile, encryptedApiKey } of candidates) {
+      const seed = remote.profiles.find((p) => p.id === profile.id);
+      const preset = this.presetById.get(profile.id);
+      // Never overwrite an existing key, an explicit reset, or a different target.
+      if (!preset || !encryptedApiKey || seed?.hasApiKey !== false ||
+          !seed.enabled || seed.metadata?.isPreset !== undefined ||
+          seed.provider !== preset.provider || profile.provider !== preset.provider ||
+          seed.baseUrl !== preset.baseUrl || profile.baseUrl !== preset.baseUrl ||
+          seed.authHeader !== preset.authHeader || profile.authHeader !== preset.authHeader ||
+          seed.protocol !== preset.protocol || profile.protocol !== preset.protocol) continue;
+      try {
+        const key = this.native.decryptSecret(encryptedApiKey);
+        if (!key || !(await this.writeRemoteProfile(profile, key)).hasApiKey) {
+          throw new Error("missing key");
+        }
+      } catch {
+        this.callbacks.onLog?.("ops-daemon", "offline profile restore failed; re-enter the model key");
+      }
+    }
+  }
+
+  private writeRemoteProfile(profile: ModelProfile, trimmedKey?: string): Promise<RawRemoteProfile> {
+    const metadata: Record<string, string> = {
+      availableModels: JSON.stringify(profile.availableModels),
+      isPreset: String(profile.isPreset),
+    };
+    if (profile.modelSpecs && profile.modelSpecs.length > 0) {
+      metadata.modelSpecs = JSON.stringify(profile.modelSpecs);
+    }
+    if (profile.region) {
+      metadata.region = profile.region;
+    }
+    if (profile.syncedAt) {
+      metadata.syncedAt = profile.syncedAt;
+    }
+    if (profile.description) metadata.description = profile.description;
+    if (profile.codingPlanTag) metadata.codingPlanTag = profile.codingPlanTag;
+
+    return this.requestJson<RawRemoteProfile>(
+      "POST",
+      "/api/profiles",
+      {
+        id: profile.id,
+        name: profile.name,
+        track: profile.track,
+        provider: profile.provider,
+        protocol: profile.protocol,
+        baseUrl: profile.baseUrl,
+        model: profile.model,
+        authHeader: profile.authHeader,
+        enabled: true,
+        metadata,
+        ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+      },
+    );
+  }
+
   async saveProfile(req: SaveModelProfileRequest): Promise<ModelProfile> {
     const id = req.id || `custom-${randomUUID().slice(0, 8)}`;
     const existing = this.localProfiles.get(id);
@@ -1011,39 +1105,7 @@ export class OpsDaemonClient {
     this.saveLocalStore();
 
     if (this.connected && this.addr) {
-      const metadata: Record<string, string> = {
-        availableModels: JSON.stringify(profile.availableModels),
-        isPreset: String(profile.isPreset),
-      };
-      if (profile.modelSpecs && profile.modelSpecs.length > 0) {
-        metadata.modelSpecs = JSON.stringify(profile.modelSpecs);
-      }
-      if (profile.region) {
-        metadata.region = profile.region;
-      }
-      if (profile.syncedAt) {
-        metadata.syncedAt = profile.syncedAt;
-      }
-      if (profile.description) metadata.description = profile.description;
-      if (profile.codingPlanTag) metadata.codingPlanTag = profile.codingPlanTag;
-
-      const remoteSaved = await this.requestJson<RawRemoteProfile>(
-        "POST",
-        "/api/profiles",
-        {
-          id: profile.id,
-          name: profile.name,
-          track: profile.track,
-          provider: profile.provider,
-          protocol: profile.protocol,
-          baseUrl: profile.baseUrl,
-          model: profile.model,
-          authHeader: profile.authHeader,
-          enabled: true,
-          metadata,
-          ...(trimmedKey ? { apiKey: trimmedKey } : {}),
-        },
-      ).catch(() => null);
+      const remoteSaved = await this.writeRemoteProfile(profile, trimmedKey).catch(() => null);
 
       if (remoteSaved && remoteSaved.id) {
         const normalized = this.normalizeRemoteProfile(remoteSaved);
@@ -1482,6 +1544,46 @@ export class OpsDaemonClient {
     }
   }
 
+  private async requestScopedLease(
+    sessionId: string,
+    profileId: string | undefined,
+    options?: LeaseScopeOptions,
+  ): Promise<(DaemonLeaseResponse & { token: string }) | null> {
+    const taskScope = options?.taskScope?.trim() || undefined;
+    const { investigation, ttlSeconds } = options ?? {};
+    if (investigation !== undefined &&
+        (!investigation || !taskScope || !sessionId.trim() || !ttlSeconds ||
+         !Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 900)) {
+      return null;
+    }
+    const res = await this.requestJson<DaemonLeaseResponse>(
+      "POST",
+      profileId === undefined ? "/api/mcp-leases" : "/api/leases",
+      {
+        sessionId,
+        profileId,
+        taskScope,
+        readOnly: investigation ? true : options?.readOnly,
+        ttlSeconds,
+        investigation,
+      },
+    );
+    const token = (res.leaseToken || res.token)?.trim();
+    if (!token) return null;
+    if (investigation) {
+      // Older daemons ignore unknown request fields. Never return their
+      // unscoped credential to a Worker, even briefly.
+      const remainingMs = Date.parse(res.expiresAt ?? "") - Date.now();
+      if (res.investigationVersion !== 1 || res.readOnly !== true ||
+          res.workspaceSessionId !== sessionId || res.taskScope !== taskScope ||
+          res.profileId !== profileId || !(remainingMs > 0 && remainingMs <= (ttlSeconds ?? 0) * 1000)) {
+        await this.revokeLease(token);
+        return null;
+      }
+    }
+    return { ...res, token };
+  }
+
   /**
    * Issues an ephemeral 256-bit proxy lease from `ops-daemon` so real API keys
    * never touch child CLI processes or the VM.
@@ -1496,21 +1598,9 @@ export class OpsDaemonClient {
       return null;
     }
     try {
-      const body: Record<string, unknown> = { sessionId, profileId };
-      if (options?.taskScope && options.taskScope.trim().length > 0) {
-        body.taskScope = options.taskScope.trim();
-      }
-      if (typeof options?.readOnly === "boolean") {
-        body.readOnly = options.readOnly;
-      }
-      const res = await this.requestJson<{
-        token?: string;
-        leaseToken?: string;
-        proxyPath?: string;
-        proxyUrl?: string;
-      }>("POST", "/api/leases", body);
-      const leaseToken = res.leaseToken || res.token;
-      if (!leaseToken) return null;
+      const res = await this.requestScopedLease(sessionId, profileId, options);
+      if (!res) return null;
+      const leaseToken = res.token;
 
       const targetAddr =
         executionMode === "vm" && this.gatewayAddr
@@ -1519,13 +1609,13 @@ export class OpsDaemonClient {
       const port = targetAddr.split(":").pop() || "8080";
       const host = executionMode === "vm" ? "192.168.127.254" : "127.0.0.1";
       const proxyPath =
-        res.proxyPath && res.proxyPath.startsWith("/")
+        !options?.investigation && res.proxyPath && res.proxyPath.startsWith("/")
           ? res.proxyPath
           : `/proxy/${encodeURIComponent(profileId)}`;
 
       return {
         leaseToken,
-        proxyBaseUrl: res.proxyUrl || `http://${host}:${port}${proxyPath}`,
+        proxyBaseUrl: (!options?.investigation && res.proxyUrl) || `http://${host}:${port}${proxyPath}`,
         mcpUrl: this.buildMcpEndpointUrl(executionMode),
         mcpToken: leaseToken,
       };
@@ -1566,22 +1656,11 @@ export class OpsDaemonClient {
       return null;
     }
     try {
-      const body: Record<string, unknown> = { sessionId };
-      if (options?.taskScope && options.taskScope.trim().length > 0) {
-        body.taskScope = options.taskScope.trim();
-      }
-      if (typeof options?.readOnly === "boolean") {
-        body.readOnly = options.readOnly;
-      }
-      const res = await this.requestJson<{
-        token?: string;
-        sessionId?: string;
-      }>("POST", "/api/mcp-leases", body);
-      const token = typeof res?.token === "string" ? res.token.trim() : "";
-      if (!token) return null;
+      const res = await this.requestScopedLease(sessionId, undefined, options);
+      if (!res) return null;
       return {
         url: this.buildMcpEndpointUrl(executionMode),
-        token,
+        token: res.token,
       };
     } catch {
       return null;

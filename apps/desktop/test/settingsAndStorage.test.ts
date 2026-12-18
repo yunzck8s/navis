@@ -188,6 +188,16 @@ describe("StorageManager", () => {
 
     const breakdown = mgr.getBreakdown();
     expect(breakdown.coworkTasks.sessionCount).toBe(1);
+    let extraBytes = 0;
+    for (const name of ["agent-runs", "agent-skills", "agent-memory"]) {
+      const folder = path.join(defaultDataDir, name, "local");
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, "data.json"), name);
+      extraBytes += Buffer.byteLength(name);
+    }
+    const counted = mgr.getBreakdown();
+    expect(counted.coworkTasks.metadataAndDbBytes).toBe(breakdown.coworkTasks.metadataAndDbBytes + extraBytes);
+    expect(counted.coworkTasks.totalBytes).toBe(breakdown.coworkTasks.totalBytes + extraBytes);
     expect(breakdown.coworkTasks.transcriptsBytes).toBeGreaterThan(0);
     expect(breakdown.coworkTasks.outputsBytes).toBeGreaterThan(0);
     expect(breakdown.runtime.totalBytes).toBe(

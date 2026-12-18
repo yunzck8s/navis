@@ -406,8 +406,11 @@ describe("ElectronIpcChatTransport & chat runtime", () => {
     });
   });
 
-  it("targets the selected user turn and signals rejected replay", async () => {
-    const regenerateTurn = vi.fn(async () => ({ ok: false }));
+  it.each([
+    [undefined, "无法重新发送，请检查会话与模型配置"],
+    ["ops-daemon 本地网关租约暂不可用", "ops-daemon 本地网关租约暂不可用"],
+  ])("targets the selected user turn and preserves replay rejection %s", async (error, expected) => {
+    const regenerateTurn = vi.fn(async () => ({ ok: false, error }));
     (window as unknown as { navis: unknown }).navis = { cowork: { regenerateTurn } };
     const onReplayRejected = vi.fn();
     const transport = new ElectronIpcChatTransport("sess-1");
@@ -424,6 +427,7 @@ describe("ElectronIpcChatTransport & chat runtime", () => {
       expect.objectContaining({ fromTimelineEntryId: "first" }),
     );
     expect(onReplayRejected).toHaveBeenCalledOnce();
+    expect(onReplayRejected).toHaveBeenCalledWith(expected);
   });
 
   it("preserves singleton Chat instance across switches, disposes cleanly, and resolves Pi JSONL tree sibling branches", () => {

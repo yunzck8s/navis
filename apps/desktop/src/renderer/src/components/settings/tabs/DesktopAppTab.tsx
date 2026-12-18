@@ -11,6 +11,7 @@ import {
 } from "../../../lib/shortcuts";
 import { formatBytes } from "../../../lib/utils";
 import { useAppStore } from "../../../store/useAppStore";
+import { AppUpdateControl } from "../../AppUpdateControl";
 import { ToggleSwitch } from "../../ToggleSwitch";
 import {
   SettingsDrillInHeader,
@@ -116,6 +117,14 @@ export function DesktopAppTab({
 
   return (
     <div>
+      <SettingsSection
+        id="desktop-updates"
+        title="应用更新"
+        highlighted={highlightedAnchor === "desktop-updates"}
+      >
+        <AppUpdateControl />
+      </SettingsSection>
+
       <SettingsSection
         id="desktop-startup-tray"
         title="桌面集成"

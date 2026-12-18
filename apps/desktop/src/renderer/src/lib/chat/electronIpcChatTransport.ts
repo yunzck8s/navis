@@ -546,11 +546,11 @@ export class ElectronIpcChatTransport
     const extra = (options.body ?? {}) as NavisTransportSendBody;
     const sid = options.chatId || this.sessionId;
 
-    const replay = async (request: () => Promise<{ ok: boolean }>) => {
+    const replay = async (request: () => Promise<{ ok: boolean; error?: string }>) => {
       try {
         const result = await request();
         if (!result.ok)
-          extra.onReplayRejected?.("无法重新发送，请检查会话与模型配置");
+          extra.onReplayRejected?.(result.error || "无法重新发送，请检查会话与模型配置");
         return result;
       } catch (error) {
         extra.onReplayRejected?.(

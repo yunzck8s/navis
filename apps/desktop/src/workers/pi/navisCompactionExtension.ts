@@ -15,27 +15,8 @@ export const NAVIS_OPS_COMPACTION_GUIDANCE = `When summarizing this engineering 
 - Exact workspace/mounted file paths read or modified
 - Pending or completed approval outcomes, denied actions (do not retry denied actions), and unresolved errors.`;
 
-/**
- * CJK-aware token estimator (`cjk * 1.5 + other * 0.28`), avoiding severe underestimation
- * of Chinese/Japanese/Korean conversations compared to `chars / 4`.
- */
-export function estimateTextTokens(text: string): number {
-  if (!text) return 0;
-  let cjkCount = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0x3400 && code <= 0x4dbf) ||
-      (code >= 0x3000 && code <= 0x30ff) ||
-      (code >= 0xac00 && code <= 0xd7af)
-    ) {
-      cjkCount += 1;
-    }
-  }
-  const otherCount = text.length - cjkCount;
-  return Math.ceil(cjkCount * 1.5 + otherCount * 0.28);
-}
+import { estimateTextTokens } from "../../shared/estimateTextTokens.js";
+export { estimateTextTokens };
 
 /**
  * Estimates tokens across Pi `AgentMessage[]` (user, assistant, toolResult, custom)
@@ -93,6 +74,7 @@ export function softPrunePiMessages(
   messages: readonly AgentMessage[],
   maxBytes = MAX_OLD_TOOL_OUTPUT_BYTES,
   keepLastMessages = DEFAULT_KEEP_RECENT_MESSAGES,
+  evidenceRefs: readonly string[] = [],
 ): { messages: AgentMessage[]; changed: boolean; prunedCount: number } {
   const cutoff = Math.max(0, messages.length - keepLastMessages);
   let changed = false;
@@ -103,6 +85,8 @@ export function softPrunePiMessages(
       return msg;
     }
     let msgChanged = false;
+    const id = (msg.details as { evidenceId?: string } | undefined)?.evidenceId;
+    const citation = id && evidenceRefs.includes(id) ? ` Evidence: ${id}` : "";
     const nextContent = msg.content.map((block) => {
       if (block.type !== "text" || typeof block.text !== "string") {
         return block;
@@ -118,7 +102,7 @@ export function softPrunePiMessages(
         .toString("utf8");
       return {
         ...block,
-        text: `${truncated}\n[... truncated ${byteLen - maxBytes} bytes by Navis 70% soft prune ...]`,
+        text: `${truncated}\n[... truncated ${byteLen - maxBytes} bytes by Navis 70% soft prune ...${citation}]`,
       };
     });
 
@@ -171,6 +155,8 @@ export function buildPiCompactionSettings(contextWindow: number): {
 
 export interface NavisCompactionExtensionDeps {
   sessionId: string;
+  /** Host filters by session, target, authorization and branch on every request. */
+  getEvidenceRefs?: () => readonly string[];
   getContextWindow: () => number;
   emitEvent?: (event: CoworkEvent) => void;
   onSoftPruned?: (info: {
@@ -199,21 +185,31 @@ export function createNavisCompactionExtension(
     name: NAVIS_COMPACTION_EXTENSION_NAME,
     factory: (pi) => {
       pi.on("context", async (event, ctx) => {
+        const refs = (deps.getEvidenceRefs?.() ?? [])
+          .filter((id) => /^ev_[a-f0-9-]{36}$/.test(id)).slice(-12);
+        // Rebuild from the host-owned registry, never trust references copied
+        // by the summarizer or mutate the persisted session tree.
+        const messages = refs.length && event.messages.some((m) => m.role === "compactionSummary")
+          ? event.messages.map((m) => m.role === "compactionSummary"
+              ? { ...m, summary: m.summary + "\nAuthorized evidence: " + refs.join(", ") }
+              : m)
+          : event.messages;
+        const fallback = messages === event.messages ? undefined : { messages };
         const contextWindow = Math.max(
           4096,
           ctx.model?.contextWindow ?? deps.getContextWindow(),
         );
         const systemPrompt = ctx.getSystemPrompt();
         const estimatedTokens = estimatePiMessagesTokens(
-          event.messages,
+          messages,
           systemPrompt,
         );
         if (estimatedTokens / contextWindow < threshold) {
-          return undefined;
+          return fallback;
         }
-        const pruned = softPrunePiMessages(event.messages, maxBytes, keepRecent);
+        const pruned = softPrunePiMessages(messages, maxBytes, keepRecent, refs);
         if (!pruned.changed) {
-          return undefined;
+          return fallback;
         }
         deps.onSoftPruned?.({
           estimatedTokens,

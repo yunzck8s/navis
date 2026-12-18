@@ -1,4 +1,7 @@
+import { executeManaged } from "./managedRuntime.js";
+import { extensions } from "./managedCommands.js";
 import { readWorkspaceDiff } from "./workspaceDiff";
+import { LibrarySkillChange, MemoryChange, MemorySelection } from "@navis/ipc-contract";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -78,6 +81,8 @@ import {
   SetThinkingConfigRequestSchema,
   SteerMessageRequestSchema,
   ListBackgroundTasksRequestSchema,
+  AgentRunCommandSchema,
+  ManagedToolRequestSchema,
   StopSubagentRequestSchema,
   SshActiveContextSchema,
   SshBookmarkIdRequestSchema,
@@ -149,6 +154,7 @@ import {
   shell,
 } from "electron";
 import type { CoworkManager } from "./coworkManager.js";
+import type { AppUpdater } from "./appUpdater.js";
 import type { DesktopIntegrationManager } from "./desktopIntegration.js";
 import type { K8sBridge } from "./k8sBridge.js";
 import type { LocalPtyManager } from "./localPtyManager.js";
@@ -171,6 +177,7 @@ export function validateExternalUrl(rawUrl: string): string {
 }
 
 export interface IpcHandlerDeps {
+  updates: AppUpdater;
   getMainWindow: () => BrowserWindow | null;
   cowork: CoworkManager;
   opsDaemon: OpsDaemonClient;
@@ -231,6 +238,11 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   /* ------------------------------------------------------------------------ */
   /*  navis.window                                                            */
   /* ------------------------------------------------------------------------ */
+
+  registerHandler(EIPC_CHANNELS.updates.getState, () => deps.updates.getState());
+  registerHandler(EIPC_CHANNELS.updates.check, () => deps.updates.check());
+  registerHandler(EIPC_CHANNELS.updates.download, () => deps.updates.download());
+  registerHandler(EIPC_CHANNELS.updates.install, () => deps.updates.install());
 
   registerHandler(EIPC_CHANNELS.window.minimize, () => {
     getMainWindow()?.minimize();
@@ -364,7 +376,7 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
 
   registerHandler(EIPC_CHANNELS.cowork.deleteSession, (_evt, raw) => {
     const req = SessionIdRequestSchema.parse(raw);
-    return cowork.deleteSession(req.sessionId);
+    return cleanupSessions(() => cowork.deleteSession(req.sessionId));
   });
 
   registerHandler(EIPC_CHANNELS.cowork.sendMessage, (_evt, raw) => {
@@ -438,6 +450,51 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   registerHandler(EIPC_CHANNELS.cowork.stopBackgroundTask, (_evt, raw) =>
     cowork.stopBackgroundTask(StopSubagentRequestSchema.parse(raw)),
   );
+  registerHandler(EIPC_CHANNELS.cowork.managedTool, async (event,raw)=>{
+    const request=ManagedToolRequestSchema.parse(raw);
+    const win=getMainWindow();
+    if(!win||win.isDestroyed()||event.sender!==win.webContents||event.senderFrame!==win.webContents.mainFrame)
+      throw new Error("仅允许 Navis 主窗口直接调用");
+    if(request.action!=="cancel"){
+      assertLibraryReady();
+      if(cleanupCount)throw new Error("正在清理会话");
+    }
+    const sender=event.sender;
+    const revoke=()=>cowork.agentRuns.managed.revoke(request.sessionId);
+    sender.once("destroyed",revoke);
+    sender.once("did-start-navigation",revoke);
+    try{
+      return await cowork.agentRuns.managed.handle(request,{
+        current:()=>!win.isDestroyed()&&!sender.isDestroyed()&&getMainWindow()===win&&
+          !relocating&&!cleanupCount&&event.senderFrame===sender.mainFrame,
+        confirm:async(query,signal)=>{
+          const choice=await dialog.showMessageBox(win,{
+            type:"question",title:"公开搜索 · pi-web-access",message:"向 Exa 发送这条公开搜索词？",
+            detail:query+"\n\n仅发送上面的文字到 mcp.exa.ai，不附带会话、文件或凭据。请确认搜索词不含内部信息。",
+            buttons:["取消","仅搜索这一次"],defaultId:0,cancelId:0,noLink:true,signal,
+          });
+          return choice.response===1;
+        },
+        choose:async()=>{
+          const selection=await dialog.showOpenDialog(win,{
+            title:"只读诊断单个文件 · 不联网、不修改文件",properties:["openFile","dontAddToRecent"],
+            filters:[{name:"代码文件",extensions}],
+          });
+          if(selection.canceled||selection.filePaths.length!==1)return undefined;
+          return selection.filePaths[0];
+        },
+        execute:executeManaged,
+      });
+    }finally{
+      sender.removeListener("destroyed",revoke);
+      sender.removeListener("did-start-navigation",revoke);
+    }
+  });
+  registerHandler(EIPC_CHANNELS.cowork.agentRuns, (_evt, raw) => {
+    assertLibraryReady();
+    if (cleanupCount) throw new Error("会话正在清理，请稍后再试");
+    return cowork.agentRuns.command(AgentRunCommandSchema.parse(raw));
+  });
   registerHandler(EIPC_CHANNELS.cowork.stopSubagent, (_evt, raw) => {
     const req = StopSubagentRequestSchema.parse(raw);
     return cowork.stopSubagent(req);
@@ -651,12 +708,83 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   /*  navis.skills                                                            */
   /* ------------------------------------------------------------------------ */
 
+  let relocating = false;
+  let cleanupCount = 0;
+  const assertLibraryReady = () => {
+    if (relocating) throw new Error("正在迁移存储，暂时无法访问本地资料库。");
+  };
+  const cleanupSessions = async <T>(operation: () => Promise<T>) => {
+    assertLibraryReady();
+    cleanupCount++;
+    try {
+      return await operation();
+    } finally {
+      cleanupCount--;
+    }
+  };
+  const relocate = async <T>(operation: () => Promise<T>) => {
+    assertLibraryReady();
+    if (cleanupCount || cowork.agentRuns.hasActive()) throw new Error("请等待会话清理、只读调查结束后再迁移。");
+    relocating = true;
+    try {
+      return await operation();
+    } finally {
+      relocating = false;
+    }
+  };
+  registerHandler(EIPC_CHANNELS.library.listSkills, () => {
+    assertLibraryReady();
+    return skillLoader.roleSkills.list();
+  });
+  registerHandler(EIPC_CHANNELS.library.previewSkill, async (_evt, source) => {
+    if (source !== undefined && source !== "modern-web-guidance") throw new Error("未知技能来源");
+    assertLibraryReady();
+    const win = getMainWindow();
+    const options = source === "modern-web-guidance"
+      ? { title: "选择 modern-web-guidance-1.0.5.tgz", properties: ["openFile" as const], filters: [{name:"npm tgz",extensions:["tgz"]}] }
+      : { title: "选择含 SKILL.md 的目录", properties: ["openDirectory" as const] };
+    const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+    assertLibraryReady();
+    if (result.canceled || !result.filePaths[0]) return null;
+    if (source === "modern-web-guidance") return skillLoader.roleSkills.previewGuidance(result.filePaths[0]);
+    return skillLoader.roleSkills.preview(result.filePaths[0]);
+  });
+  registerHandler(EIPC_CHANNELS.library.changeSkill, (_evt, raw) => {
+    assertLibraryReady();
+    const change = LibrarySkillChange.parse(raw);
+    if (change.op === "remove" || (change.op === "toggle" && !change.enabled)) {
+      cowork.agentRuns.revokeSkill(change.id);
+    }
+    return skillLoader.roleSkills.change(change);
+  });
+  registerHandler(EIPC_CHANNELS.library.memory, async (_evt, raw) => {
+    assertLibraryReady();
+    const request = MemoryChange.parse(raw);
+    if (!cowork.getSession(request.sessionId)) throw new Error("来源会话不存在。");
+    const runs = request.op === "propose" && request.entryId.includes(":")
+      ? (await cowork.agentRuns.command({ action: "list", sessionId: request.sessionId })).runs
+      : undefined;
+    assertLibraryReady();
+    const session = cowork.getSession(request.sessionId);
+    if (!session || !skillLoader.memory) throw new Error("记忆来源会话不可用。");
+    return skillLoader.memory.change(request, session.timeline,
+      runs?.filter((run) => run.originLeafId === (session.activeLeafId ?? null)));
+  });
+  registerHandler(EIPC_CHANNELS.library.selectMemory, (_evt, raw) => {
+    assertLibraryReady();
+    const request = MemorySelection.parse(raw);
+    if (!cowork.getSession(request.sessionId) || !skillLoader.memory) throw new Error("会话不可用。");
+    return skillLoader.memory.select(request);
+  });
+
   registerHandler(EIPC_CHANNELS.skills.listSkills, () =>
     skillLoader.listSkills(),
   );
 
   registerHandler(EIPC_CHANNELS.skills.toggleSkill, (_evt, raw) => {
+    assertLibraryReady();
     const req = ToggleSkillRequestSchema.parse(raw);
+    if (!req.enabled) cowork.agentRuns.revokeSkill(req.skillId);
     return skillLoader.toggleSkill(req.skillId, req.enabled);
   });
 
@@ -950,10 +1078,10 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
 
   registerHandler(EIPC_CHANNELS.settings.pruneInactiveSessions, (_evt, raw) => {
     const req = PruneInactiveSessionsRequestSchema.optional().parse(raw);
-    return cowork.pruneInactiveSessions(
+    return cleanupSessions(() => cowork.pruneInactiveSessions(
       req?.olderThanDays ?? 30,
       req?.dryRun ?? false,
-    );
+    ));
   });
 
   registerHandler(EIPC_CHANNELS.settings.testNotification, () => {
@@ -996,12 +1124,12 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
 
   registerHandler(EIPC_CHANNELS.storage.relocate, (_evt, raw) => {
     const req = StorageRelocateRequestSchema.parse(raw);
-    return storageManager.relocate(req);
+    return relocate(() => storageManager.relocate(req));
   });
 
   registerHandler(EIPC_CHANNELS.storage.resetToDefault, (_evt, raw) => {
     const req = StorageResetRequestSchema.optional().parse(raw);
-    return storageManager.resetToDefault(req);
+    return relocate(() => storageManager.resetToDefault(req));
   });
 
   /* ------------------------------------------------------------------------ */

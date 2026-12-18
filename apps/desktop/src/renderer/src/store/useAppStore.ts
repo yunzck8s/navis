@@ -3268,9 +3268,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     // Scenario 14: Surface API lease / upstream rate-limit / gateway errors with dedup
     if (
       event.type === "error" &&
-      /429|rate.?limit|lease|5\d\d|ECONN|network|网关|限流/i.test(
-        event.message ?? "",
-      )
+      (event.code === "PROXY_LEASE_UNAVAILABLE" ||
+        /429|rate.?limit|lease|5\d\d|ECONN|network|网关|限流/i.test(event.message ?? ""))
     ) {
       const profileId =
         afterState.activeSession?.profileId ??

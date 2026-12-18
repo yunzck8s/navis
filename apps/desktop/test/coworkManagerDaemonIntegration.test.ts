@@ -202,6 +202,28 @@ function getStartMessages(
 }
 
 describe("CoworkManager -> live navis-ops-daemon.exe R03 root session identity & leases", () => {
+  it.each(["deepseek", "minimax"])("leases %s saved offline before upgrading to a working daemon", async (id) => {
+    const dataDir = path.join(mkTemp(), "data");
+    const offline = new OpsDaemonClient(dataDir);
+    const preset = (await offline.listProfiles()).find((p) => p.id === id)!;
+    const apiKey = "offline-test-key-never-leak";
+    const model = id === "minimax" ? "MiniMax-M4" : preset.model;
+    await offline.saveProfile({ ...preset, model, apiKey });
+    const { mgr, workerSent, opsDaemon } = await bootLiveHarness({ dataDir });
+    const session = await mgr.createSession({ profileId: id });
+    const result = await mgr.sendMessage({ sessionId: session.id, text: "Inspect cluster pods" });
+    if (!result.ok) {
+      const response = await daemonApiJson(opsDaemon, "POST", "/api/leases", {
+        profileId: id, sessionId: session.id,
+      });
+      console.log(result.error, response.status, response.data.error);
+    }
+    expect(result).toMatchObject({ ok: true });
+    expect((await opsDaemon.listProfiles()).find((p) => p.id === id)).toMatchObject({ model, hasApiKey: true });
+    expect(getStartMessages(workerSent, session.id)[0].endpoint.leaseToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(workerSent)).not.toContain(apiKey);
+  });
+
   it("repairs a removed default across persistence and an already running worker", async () => {
     const { opsDaemon, mgr, workerSent } = await bootLiveHarness();
     const preset = (await opsDaemon.listProfiles()).find((p) => p.id === "deepseek")!;

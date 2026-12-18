@@ -30,9 +30,10 @@ var (
 
 // LeaseOptions configures optional task-scoped claims and TTL on an issued gateway lease.
 type LeaseOptions struct {
-	TaskScope string
-	ReadOnly  bool
-	TTL       time.Duration
+	TaskScope     string
+	ReadOnly      bool
+	TTL           time.Duration
+	Investigation bool
 }
 
 // Lease is an ephemeral 256-bit credential scoped to one session/task and profile.
@@ -58,6 +59,16 @@ type leaseEntry struct {
 	readOnly           bool
 	issuedAt           time.Time
 	expiresAt          time.Time // zero means no wall-clock expiration
+	route              *investigationRoute
+}
+
+// Pin only routing fields. Never retain profile API keys in lease records.
+type investigationRoute struct {
+	track, provider, protocol, baseURL, model, authHeader string
+}
+
+func routeFor(p store.ModelProfile) investigationRoute {
+	return investigationRoute{p.Track, p.Provider, p.Protocol, p.BaseURL, p.Model, p.AuthHeader}
 }
 
 // TestResult describes the outcome of probing a model profile.
@@ -152,6 +163,16 @@ func (g *Gateway) IssueLeaseWithOptions(ctx context.Context, profileID, sessionI
 	if taskScope == "" {
 		taskScope = wsID
 	}
+	var route *investigationRoute
+	if opts.Investigation {
+		if wsID == "" || strings.TrimSpace(opts.TaskScope) == "" || opts.TTL < time.Second ||
+			opts.TTL > 15*time.Minute || opts.TTL%time.Second != 0 {
+			return Lease{}, errors.New("gateway: invalid investigation identity or lifetime")
+		}
+		opts.ReadOnly = true
+		pinned := routeFor(p)
+		route = &pinned
+	}
 	var expiresAt time.Time
 	var expiresPtr *time.Time
 	if opts.TTL > 0 {
@@ -169,6 +190,7 @@ func (g *Gateway) IssueLeaseWithOptions(ctx context.Context, profileID, sessionI
 		readOnly:           opts.ReadOnly,
 		issuedAt:           now,
 		expiresAt:          expiresAt,
+		route:              route,
 	}
 	g.mu.Unlock()
 
@@ -205,7 +227,7 @@ func (g *Gateway) LookupLease(token string) (Lease, bool) {
 	if !ok || subtle.ConstantTimeCompare([]byte(entry.token), []byte(token)) != 1 {
 		return Lease{}, false
 	}
-	if !entry.expiresAt.IsZero() && time.Now().UTC().After(entry.expiresAt) {
+	if !entry.expiresAt.IsZero() && !time.Now().Before(entry.expiresAt) {
 		g.RevokeLease(token)
 		return Lease{}, false
 	}
@@ -333,12 +355,19 @@ func (g *Gateway) Handler() http.Handler {
 			http.Error(w, "unauthorized: missing lease token", http.StatusUnauthorized)
 			return
 		}
-		primary, sessionID, ok := g.authorize(r.Context(), profileID, tok)
+		primary, lease, ok := g.authorize(r.Context(), profileID, tok)
 		if !ok {
 			http.Error(w, "unauthorized: invalid or revoked lease token", http.StatusUnauthorized)
 			return
 		}
 
+		sessionID := lease.taskScope
+		if lease.route != nil {
+			ctx, cancel := context.WithDeadline(r.Context(), lease.expiresAt)
+			defer cancel()
+			r = r.WithContext(ctx)
+			primary.FallbackIDs = nil
+		}
 		var bodyBytes []byte
 		if r.Body != nil {
 			var err error
@@ -356,7 +385,7 @@ func (g *Gateway) Handler() http.Handler {
 
 		for idx, prof := range candidates {
 			start := time.Now()
-			status, usage, retryable, errResp, err := g.dispatchOnce(r.Context(), w, r, prof, restPath, bodyBytes, idx < len(candidates)-1)
+			status, usage, retryable, errResp, err := g.dispatchOnce(r.Context(), w, r, prof, restPath, bodyBytes, idx < len(candidates)-1, lease.route != nil)
 			if err == nil && !retryable {
 				g.recordUsage(sessionID, prof, usage, time.Since(start), status)
 				return
@@ -365,6 +394,9 @@ func (g *Gateway) Handler() http.Handler {
 			lastBody = errResp
 			lastErr = err
 			if !retryable {
+				if err != nil && lease.route != nil {
+					http.Error(w, "investigation upstream request failed", http.StatusBadGateway)
+				}
 				g.recordUsage(sessionID, prof, usage, time.Since(start), status)
 				return
 			}
@@ -422,6 +454,7 @@ func (g *Gateway) dispatchOnce(
 	restPath string,
 	bodyBytes []byte,
 	canFallback bool,
+	restricted bool,
 ) (status int, usage usageMetrics, retryable bool, errBody []byte, err error) {
 	baseURL, err := parseUpstreamURL(prof.BaseURL)
 	if err != nil {
@@ -446,7 +479,16 @@ func (g *Gateway) dispatchOnce(
 		outReq.Header.Set("anthropic-version", "2023-06-01")
 	}
 
-	resp, err := g.client.Do(outReq)
+	client := g.client
+	if restricted {
+		// A 307/308 must not forward the prompt to an unapproved endpoint.
+		pinned := *client
+		pinned.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return errors.New("gateway: investigation redirects disabled")
+		}
+		client = &pinned
+	}
+	resp, err := client.Do(outReq)
 	if err != nil {
 		return http.StatusBadGateway, usageMetrics{}, canFallback, nil, err
 	}
@@ -550,29 +592,25 @@ func (g *Gateway) recordUsage(sessionID string, prof store.ModelProfile, u usage
 	}
 }
 
-func (g *Gateway) authorize(ctx context.Context, profileID, tok string) (store.ModelProfile, string, bool) {
+func (g *Gateway) authorize(ctx context.Context, profileID, tok string) (store.ModelProfile, leaseEntry, bool) {
 	g.mu.RLock()
 	entry, ok := g.leases[tok]
 	g.mu.RUnlock()
 	if !ok || entry.profileID != profileID || subtle.ConstantTimeCompare([]byte(entry.token), []byte(tok)) != 1 {
-		return store.ModelProfile{}, "", false
+		return store.ModelProfile{}, leaseEntry{}, false
 	}
-	if !entry.expiresAt.IsZero() && time.Now().UTC().After(entry.expiresAt) {
+	if !entry.expiresAt.IsZero() && !time.Now().Before(entry.expiresAt) {
 		g.RevokeLease(tok)
-		return store.ModelProfile{}, "", false
+		return store.ModelProfile{}, leaseEntry{}, false
 	}
 	prof, err := g.store.GetProfile(ctx, profileID)
-	if err != nil || !prof.Enabled {
-		return store.ModelProfile{}, "", false
+	if err != nil || !prof.Enabled || (entry.route != nil && routeFor(prof) != *entry.route) {
+		return store.ModelProfile{}, leaseEntry{}, false
 	}
 	if prof.AuthHeader != store.AuthNone && prof.APIKey == "" {
-		return store.ModelProfile{}, "", false
+		return store.ModelProfile{}, leaseEntry{}, false
 	}
-	usageSession := entry.taskScope
-	if usageSession == "" {
-		usageSession = entry.workspaceSessionID
-	}
-	return prof, usageSession, true
+	return prof, entry, true
 }
 
 func splitProxyPath(path string) (profileID, rest string, ok bool) {

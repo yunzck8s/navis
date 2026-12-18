@@ -10,6 +10,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/validation"
 	sigsyaml "sigs.k8s.io/yaml"
 
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/k8s/actions"
@@ -208,6 +209,9 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in resourceListRequest) (*sdk.CallToolResult, resourceListResult, error) {
 		var out resourceListResult
+		if scope := investigationFromContext(ctx); scope != nil && !scope.allowsList(in) {
+			return nil, out, errInvestigationDenied
+		}
 		_, err := s.gate.Execute(ctx, SessionIDFromContext(ctx), "k8s_list_resources", fmt.Sprintf("List %s on cluster %s", in.GVR, in.ClusterID), in, func(ctx context.Context) (string, error) {
 			if s.k8s == nil || s.k8s.Watcher == nil {
 				return "", errors.New("kubernetes watch provider not configured")
@@ -335,6 +339,10 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in getPodLogsIn) (*sdk.CallToolResult, getPodLogsOut, error) {
 		var out getPodLogsOut
+		if scope := investigationFromContext(ctx); scope != nil && (scope.ClusterID != in.ClusterID || scope.Namespace != in.Namespace ||
+			len(validation.IsDNS1123Subdomain(in.Pod)) != 0 || (in.Container != "" && len(validation.IsDNS1123Label(in.Container)) != 0)) {
+			return nil, out, errInvestigationDenied
+		}
 		_, err := s.gate.Execute(ctx, SessionIDFromContext(ctx), "k8s_get_pod_logs", fmt.Sprintf("Get logs for pod %s/%s", in.Namespace, in.Pod), in, func(ctx context.Context) (string, error) {
 			if s.k8s == nil || s.k8s.Logs == nil {
 				return "", errors.New("kubernetes log streamer not configured")
@@ -371,6 +379,9 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 		Annotations: &sdk.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdk.CallToolRequest, in getEventsIn) (*sdk.CallToolResult, getEventsOut, error) {
 		var out getEventsOut
+		if scope := investigationFromContext(ctx); scope != nil && (scope.ClusterID != in.ClusterID || scope.Namespace != in.Namespace) {
+			return nil, out, errInvestigationDenied
+		}
 		_, err := s.gate.Execute(ctx, SessionIDFromContext(ctx), "k8s_get_events", fmt.Sprintf("Get events on cluster %s", in.ClusterID), in, func(ctx context.Context) (string, error) {
 			if s.k8s == nil || s.k8s.Watcher == nil {
 				return "", errors.New("kubernetes watch provider not configured")
