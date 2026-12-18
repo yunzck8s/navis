@@ -697,7 +697,7 @@ describe("Claude Desktop TurnStatus live labels, categories & folded narration",
           timestamp: "2026-12-14T15:00:05.000Z",
         },
       ]),
-    ).toBe("执行了 13 条命令，调度了 1 个子代理");
+    ).toBe("执行了 13 条命令，调度了 1 个子智能体");
   });
 
   it("renders folded multi-line intermediate narration text inside TurnStatusGroup as expandable NoteStepRow", () => {
@@ -962,7 +962,7 @@ describe("Claude Desktop TurnStatus live labels, categories & folded narration",
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "停止子 Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "停止子智能体" }));
     expect(stopSpy).toHaveBeenCalledWith({
       sessionId: "sess-sub-stop",
       taskId: "task-stop-99",

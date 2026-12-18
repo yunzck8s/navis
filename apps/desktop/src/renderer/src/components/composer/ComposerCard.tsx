@@ -2,6 +2,7 @@ import {
   type MountMode,
   normalizePermissionMode,
   type PermissionMode,
+  type QueuedMessageItem,
   type UploadedFile,
 } from "@navis/ipc-contract";
 import type { LanguageModelUsage } from "ai";
@@ -14,12 +15,15 @@ import {
   FolderPlus,
   Hand,
   ListPlus,
+  Lock,
   Paperclip,
   Plus,
   ShieldAlert,
   Sparkles,
   Square,
+  X,
 } from "lucide-react";
+import { AnimatePresence } from "motion/react";
 import {
   type ClipboardEvent,
   type RefObject,
@@ -35,14 +39,14 @@ import {
   PERMISSION_MODE_OPTIONS,
 } from "../../lib/modelConfig";
 import { cn } from "../../lib/utils";
-import { useAppStore } from "../../store/useAppStore";
+import { type SessionQueueState, useAppStore } from "../../store/useAppStore";
 import { ToggleSwitch } from "../ToggleSwitch";
 import { ComposerAttachmentsBar } from "./ComposerAttachmentsBar";
 import { ComposerContextGauge } from "./ComposerContextGauge";
 import { ComposerQueueBar, type QueuedDraftItem } from "./ComposerQueueBar";
 import { ModelThinkingPopover } from "./ModelThinkingPopover";
 import {
-  SLASH_COMMANDS,
+  buildSlashCommandList,
   type SlashCommandId,
   SlashCommandMenu,
 } from "./SlashCommandMenu";
@@ -106,12 +110,22 @@ export interface ComposerCardProps {
     usage?: LanguageModelUsage;
     modelId?: string;
   };
+  queueState?: SessionQueueState;
   queuedMessages?: readonly QueuedDraftItem[];
   onEnqueueDraft?: () => void;
   steeringDraft?: boolean;
   onSteerDraft?: () => void;
   onSteerQueued?: (id: string) => void;
+  onPromoteQueuedToSteer?: (id: string) => void;
   onRemoveQueued?: (id: string) => void;
+  onReorderQueued?: (next: QueuedMessageItem[]) => void;
+  onEditQueued?: (id: string, nextText: string) => void;
+  onResumeQueue?: () => void;
+  onOpenTree?: () => void;
+  onForkSession?: () => void;
+  onCompact?: (customInstructions?: string) => void;
+  editingHistoryNode?: { id: string; preview?: string } | null;
+  onCancelEditingHistory?: () => void;
 }
 
 export function ComposerCard({
@@ -129,14 +143,24 @@ export function ComposerCard({
   onPasteFile,
   onRemoveAttachment,
   contextUsage,
+  queueState,
   queuedMessages,
   onEnqueueDraft,
   steeringDraft,
   onSteerDraft,
   onSteerQueued,
+  onPromoteQueuedToSteer,
   onRemoveQueued,
+  onReorderQueued,
+  onEditQueued,
+  onResumeQueue,
+  onOpenTree,
+  onForkSession,
+  onCompact,
+  editingHistoryNode,
+  onCancelEditingHistory,
 }: ComposerCardProps) {
-  const activeSession = useAppStore((s) => s.activeSession);
+  const activeSession = useAppStore((s) => s.activeSession ?? s.draftSession);
   const profiles = useAppStore((s) => s.profiles);
   const skills = useAppStore((s) => s.skills);
   const defaultPermissionMode = useAppStore((s) => s.defaultPermissionMode);
@@ -158,12 +182,16 @@ export function ComposerCard({
   const toggleSkill = useAppStore((s) => s.toggleSkill);
   const openSettings = useAppStore((s) => s.openSettings);
   const setActiveView = useAppStore((s) => s.setActiveView);
+  const setInspectorTab = useAppStore((s) => s.setInspectorTab);
+  const setInspectorOpen = useAppStore((s) => s.setInspectorOpen);
 
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [doubleEscHint, setDoubleEscHint] = useState(false);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const localTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const escTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputRef = textareaRef ?? localTextareaRef;
 
   const configuredProfiles = useMemo(
@@ -181,6 +209,13 @@ export function ComposerCard({
     (activeSession?.status === "running" ||
       activeSession?.status === "waiting_approval" ||
       activeSession?.status === "waiting_dialog");
+  const isReadOnlySession = Boolean(activeSession?.readOnlySession);
+
+  const effectiveQueueItems = queueState?.followUp ?? queuedMessages ?? [];
+  const queuePaused = queueState?.paused ?? false;
+  const queueUnwinding = queueState?.unwinding ?? false;
+  const queueCanResume = queueState?.canResume ?? true;
+  const queuePauseReason = queueState?.pauseReason ?? null;
 
   const permissionMode = normalizePermissionMode(
     activeSession?.permissionMode ?? defaultPermissionMode,
@@ -203,12 +238,23 @@ export function ComposerCard({
     [skills],
   );
 
+  const allSlashCommands = useMemo(
+    () => buildSlashCommandList(skills),
+    [skills],
+  );
   const slashQuery =
     draft.startsWith("/") && !/\s/.test(draft) ? draft.toLowerCase() : null;
   const visibleSlashCommands = useMemo(() => {
     if (slashQuery === null) return [];
-    return SLASH_COMMANDS.filter((item) => item.cmd.startsWith(slashQuery));
-  }, [slashQuery]);
+    const q = slashQuery.slice(1);
+    return allSlashCommands.filter(
+      (item) =>
+        item.cmd.toLowerCase().startsWith(slashQuery) ||
+        (q.length > 0 &&
+          (item.desc.toLowerCase().includes(q) ||
+            (item.skillName?.toLowerCase().includes(q) ?? false))),
+    );
+  }, [allSlashCommands, slashQuery]);
   const showSlashMenu = visibleSlashCommands.length > 0;
   const activeSlashIndex =
     visibleSlashCommands.length > 0
@@ -217,6 +263,14 @@ export function ComposerCard({
   const activeSlashItem = showSlashMenu
     ? visibleSlashCommands[activeSlashIndex]
     : undefined;
+
+  useEffect(() => {
+    return () => {
+      if (escTimerRef.current) {
+        clearTimeout(escTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -254,14 +308,43 @@ export function ComposerCard({
     const el = inputRef.current;
     if (!el) return;
     el.style.height = "auto";
-    const nextHeight = Math.min(Math.max(el.scrollHeight, centered ? 56 : 44), 180);
+    const nextHeight = Math.min(
+      Math.max(el.scrollHeight, centered ? 56 : 44),
+      180,
+    );
     el.style.height = `${nextHeight}px`;
   }, [draft, centered, inputRef]);
 
-  const applySlashCommand = (cmdId: SlashCommandId) => {
+  const triggerCompact = (focus?: string) => {
+    if (onCompact) {
+      onCompact(focus);
+    } else {
+      void compactSession(undefined, focus);
+    }
+  };
+
+  const applySlashCommand = (cmdId: SlashCommandId, inlineArgs?: string) => {
+    if (cmdId.startsWith("skill:")) {
+      const skillId = cmdId.slice("skill:".length);
+      const matched = skills.find((s) => s.id === skillId);
+      const label = matched?.name ?? skillId;
+      onDraftChange(`使用技能 ${label}（${skillId}）：`);
+      requestAnimationFrame(() => inputRef.current?.focus());
+      return;
+    }
+
     onDraftChange("");
     if (cmdId === "compact") {
-      void compactSession();
+      triggerCompact(inlineArgs?.trim() || undefined);
+    } else if (cmdId === "tree") {
+      onOpenTree?.();
+    } else if (cmdId === "fork") {
+      onForkSession?.();
+    } else if (cmdId === "context") {
+      setInspectorTab("context");
+      setInspectorOpen(true);
+    } else if (cmdId === "mount") {
+      void addFolderMount();
     } else if (cmdId === "settings") {
       openSettings("models");
     } else if (cmdId === "models") {
@@ -270,14 +353,23 @@ export function ComposerCard({
   };
 
   const handleSubmit = () => {
-    const trimmed = draft.trim().toLowerCase();
-    const exactCmd = SLASH_COMMANDS.find((item) => item.cmd === trimmed);
-    if (exactCmd) {
-      applySlashCommand(exactCmd.id);
-      return;
+    const trimmed = draft.trim();
+    if (trimmed.startsWith("/")) {
+      const spaceIdx = trimmed.search(/\s/);
+      const headCmd = (
+        spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)
+      ).toLowerCase();
+      const args = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
+      const exactCmd = allSlashCommands.find(
+        (item) => item.cmd.toLowerCase() === headCmd,
+      );
+      if (exactCmd) {
+        applySlashCommand(exactCmd.id, args);
+        return;
+      }
     }
     if (effectiveTurnActive) {
-      if (draft.trim()) {
+      if (trimmed) {
         onEnqueueDraft?.();
       }
       return;
@@ -323,6 +415,35 @@ export function ComposerCard({
     >
       <div className="cds-composer-focus-ring" aria-hidden="true" />
 
+      {/* History Edit Mode Micro-Bar (R10: cancelling never mutates activeLeafId) */}
+      {editingHistoryNode && (
+        <div
+          data-testid="composer-editing-history-banner"
+          className="flex items-center justify-between gap-2 border-b px-3.5 py-1.5 text-[11.5px]"
+          style={{
+            borderColor: "var(--border-hairline)",
+            backgroundColor: "var(--accent-soft)",
+            color: "var(--accent)",
+          }}
+        >
+          <span className="truncate font-medium">
+            正在编辑历史消息并创建新分支
+            {editingHistoryNode.preview
+              ? `：${editingHistoryNode.preview}`
+              : ""}
+          </span>
+          <button
+            type="button"
+            data-testid="cancel-editing-history-btn"
+            onClick={() => onCancelEditingHistory?.()}
+            className="cds-ghost-btn inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
+          >
+            <X className="size-3" />
+            <span>取消</span>
+          </button>
+        </div>
+      )}
+
       <ComposerAttachmentsBar
         sessionId={activeSession?.id ?? ""}
         activeMounts={activeMounts}
@@ -349,10 +470,18 @@ export function ComposerCard({
         }}
       />
 
-      {queuedMessages && queuedMessages.length > 0 && (
+      {effectiveQueueItems.length > 0 && (
         <ComposerQueueBar
-          items={queuedMessages}
-          onSteerItem={(id) => onSteerQueued?.(id)}
+          items={effectiveQueueItems}
+          isStreaming={effectiveTurnActive}
+          paused={queuePaused}
+          unwinding={queueUnwinding}
+          canResume={queueCanResume}
+          pauseReason={queuePauseReason}
+          onReorder={onReorderQueued}
+          onEditItem={onEditQueued}
+          onResumeQueue={onResumeQueue}
+          onPromoteToSteer={onPromoteQueuedToSteer ?? onSteerQueued}
           onRemoveItem={(id) => onRemoveQueued?.(id)}
         />
       )}
@@ -384,7 +513,10 @@ export function ComposerCard({
                 );
                 return;
               }
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              if (
+                (e.key === "Enter" || e.key === "Tab") &&
+                !e.nativeEvent.isComposing
+              ) {
                 e.preventDefault();
                 if (activeSlashItem) {
                   applySlashCommand(activeSlashItem.id);
@@ -397,12 +529,52 @@ export function ComposerCard({
                 return;
               }
             }
+
+            if (e.key === "Escape") {
+              if (editingHistoryNode && onCancelEditingHistory) {
+                e.preventDefault();
+                onCancelEditingHistory();
+                return;
+              }
+              if (effectiveTurnActive) {
+                e.preventDefault();
+                if (doubleEscHint) {
+                  setDoubleEscHint(false);
+                  if (escTimerRef.current) clearTimeout(escTimerRef.current);
+                  if (onStop) onStop();
+                  else void interruptActiveSession();
+                } else {
+                  setDoubleEscHint(true);
+                  if (escTimerRef.current) clearTimeout(escTimerRef.current);
+                  escTimerRef.current = setTimeout(
+                    () => setDoubleEscHint(false),
+                    800,
+                  );
+                }
+                return;
+              }
+            }
+
             const sendKey = useAppStore.getState().appSettings.sendKey;
+            const modPressed = e.ctrlKey || e.metaKey;
+            // Streaming Mod+Enter -> immediate Steer (when standard sendKey is Enter)
+            if (
+              effectiveTurnActive &&
+              sendKey !== "mod+enter" &&
+              e.key === "Enter" &&
+              modPressed &&
+              !e.nativeEvent.isComposing &&
+              draft.trim() &&
+              onSteerDraft
+            ) {
+              e.preventDefault();
+              onSteerDraft();
+              return;
+            }
+
             const shouldSend =
               sendKey === "mod+enter"
-                ? e.key === "Enter" &&
-                  (e.ctrlKey || e.metaKey) &&
-                  !e.nativeEvent.isComposing
+                ? e.key === "Enter" && modPressed && !e.nativeEvent.isComposing
                 : e.key === "Enter" &&
                   !e.shiftKey &&
                   !e.nativeEvent.isComposing;
@@ -413,7 +585,10 @@ export function ComposerCard({
           }}
           rows={centered ? 2 : 1}
           placeholder={
-            placeholderOverride || "输入任务，直接拖入或粘贴文件，或输入 / 呼出快捷命令…"
+            placeholderOverride ||
+            (effectiveTurnActive
+              ? "输入后续指令：Enter 加入排队 · Mod+Enter 立即引导…"
+              : "描述任务，或按 / 查看命令（/tree、/compact、/fork）…")
           }
           aria-expanded={showSlashMenu || undefined}
           aria-controls={showSlashMenu ? "slash-command-listbox" : undefined}
@@ -421,18 +596,30 @@ export function ComposerCard({
             activeSlashItem ? `slash-cmd-opt-${activeSlashItem.id}` : undefined
           }
           data-testid="cowork-composer"
-          className="block w-full resize-none bg-transparent text-[14.5px] leading-[1.6] outline-none select-text placeholder:text-[var(--text-muted)]"
-          style={{ color: "var(--text-primary)" }}
+          className="block w-full resize-none bg-transparent text-[14.5px] leading-[1.6] outline-none select-text placeholder:text-[var(--ink-tertiary,var(--text-muted))]"
+          style={{ color: "var(--ink-primary, var(--text-primary))" }}
         />
 
-        {showSlashMenu && (
-          <SlashCommandMenu
-            commands={visibleSlashCommands}
-            activeIndex={activeSlashIndex}
-            centered={centered}
-            onSelect={applySlashCommand}
-          />
+        {doubleEscHint && (
+          <div
+            data-testid="double-esc-hint"
+            className="mt-1 text-[11px] font-medium"
+            style={{ color: "var(--sem-warning, #d99b3a)" }}
+          >
+            再按一次 Esc 停止当前生成
+          </div>
         )}
+
+        <AnimatePresence>
+          {showSlashMenu && (
+            <SlashCommandMenu
+              commands={visibleSlashCommands}
+              activeIndex={activeSlashIndex}
+              centered={centered}
+              onSelect={(cmdId) => applySlashCommand(cmdId)}
+            />
+          )}
+        </AnimatePresence>
       </div>
 
       <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
@@ -442,7 +629,9 @@ export function ComposerCard({
               type="button"
               data-open={openMenu?.kind === "plus"}
               onClick={() =>
-                setOpenMenu(openMenu?.kind === "plus" ? null : { kind: "plus" })
+                setOpenMenu(
+                  openMenu?.kind === "plus" ? null : { kind: "plus" },
+                )
               }
               className="cds-ghost-btn flex size-7 items-center justify-center rounded-lg"
               title="添加文件或工作文件夹"
@@ -469,11 +658,13 @@ export function ComposerCard({
                     }
                   }}
                   className="navis-row-hover flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px]"
-                  style={{ color: "var(--text-primary)" }}
+                  style={{ color: "var(--ink-primary, var(--text-primary))" }}
                 >
                   <Paperclip
                     className="size-4"
-                    style={{ color: "var(--text-secondary)" }}
+                    style={{
+                      color: "var(--ink-secondary, var(--text-secondary))",
+                    }}
                   />
                   <span>上传文件</span>
                 </button>
@@ -484,11 +675,13 @@ export function ComposerCard({
                     void addFolderMount();
                   }}
                   className="navis-row-hover flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px]"
-                  style={{ color: "var(--text-primary)" }}
+                  style={{ color: "var(--ink-primary, var(--text-primary))" }}
                 >
                   <FolderPlus
                     className="size-4"
-                    style={{ color: "var(--text-secondary)" }}
+                    style={{
+                      color: "var(--ink-secondary, var(--text-secondary))",
+                    }}
                   />
                   <span>添加工作文件夹</span>
                 </button>
@@ -536,7 +729,7 @@ export function ComposerCard({
                 <div className="flex items-center justify-between px-2 py-1">
                   <span
                     className="text-[11.5px] font-medium"
-                    style={{ color: "var(--text-muted)" }}
+                    style={{ color: "var(--ink-tertiary, var(--text-muted))" }}
                   >
                     已启用技能（{enabledSkillsCount}/{skills.length}）
                   </span>
@@ -545,7 +738,7 @@ export function ComposerCard({
                   {skills.length === 0 ? (
                     <div
                       className="px-2 py-3 text-center text-[12px]"
-                      style={{ color: "var(--text-muted)" }}
+                      style={{ color: "var(--ink-tertiary, var(--text-muted))" }}
                     >
                       暂无可用技能
                     </div>
@@ -560,13 +753,17 @@ export function ComposerCard({
                           <div className="min-w-0">
                             <div
                               className="truncate text-[12.5px] font-medium"
-                              style={{ color: "var(--text-primary)" }}
+                              style={{
+                                color: "var(--ink-primary, var(--text-primary))",
+                              }}
                             >
                               {sk.name}
                             </div>
                             <div
                               className="truncate text-[11px]"
-                              style={{ color: "var(--text-muted)" }}
+                              style={{
+                                color: "var(--ink-tertiary, var(--text-muted))",
+                              }}
                             >
                               {sk.category}
                             </div>
@@ -593,7 +790,9 @@ export function ComposerCard({
                       setActiveView("skills-mcp");
                     }}
                     className="navis-row-hover flex w-full items-center justify-between rounded-xl px-2 py-1.5 text-[12px]"
-                    style={{ color: "var(--text-secondary)" }}
+                    style={{
+                      color: "var(--ink-secondary, var(--text-secondary))",
+                    }}
                   >
                     <span>管理全部技能与工具</span>
                     <ArrowRight className="size-3.5" />
@@ -607,12 +806,14 @@ export function ComposerCard({
         <div className="flex items-center gap-1">
           {contextUsage && (
             <ComposerContextGauge
+              sessionId={activeSession?.id || undefined}
               usedTokens={contextUsage.usedTokens}
               maxTokens={contextUsage.maxTokens}
               usage={contextUsage.usage}
               modelId={contextUsage.modelId}
               disabled={effectiveTurnActive}
-              onCompact={() => void compactSession()}
+              onCompact={triggerCompact}
+              onOpenTree={onOpenTree}
             />
           )}
 
@@ -625,7 +826,9 @@ export function ComposerCard({
             thinkingEnabled={thinkingEnabled}
             thinkingEffort={thinkingEffort}
             onToggleOpen={() =>
-              setOpenMenu(openMenu?.kind === "model" ? null : { kind: "model" })
+              setOpenMenu(
+                openMenu?.kind === "model" ? null : { kind: "model" },
+              )
             }
             onClose={() => setOpenMenu(null)}
             onSetThinkingEnabled={setThinkingEnabled}
@@ -637,34 +840,50 @@ export function ComposerCard({
           />
 
           <div data-popover-root="permission" className="relative">
-            <button
-              type="button"
-              data-open={openMenu?.kind === "permission"}
-              onClick={() =>
-                setOpenMenu(
-                  openMenu?.kind === "permission"
-                    ? null
-                    : { kind: "permission" },
-                )
-              }
-              data-testid="permission-mode-trigger"
-              className="cds-ghost-btn flex h-7 items-center gap-1 rounded-lg px-2 text-[11.5px]"
-              style={
-                permissionMode === "bypass"
-                  ? { color: "var(--permission-danger-fg)" }
-                  : undefined
-              }
-              title="切换执行权限模式"
-            >
-              <PermissionModeIcon
-                mode={permissionMode}
-                className="size-3.5 shrink-0"
-              />
-              <span>{getPermissionModeLabel(permissionMode)}</span>
-              <ChevronDown className="cds-chevron size-3 opacity-75" />
-            </button>
+            {isReadOnlySession ? (
+              <span
+                data-testid="readonly-session-lock"
+                title="当前为只读会话，权限模式已锁定"
+                className="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium"
+                style={{
+                  borderColor: "var(--border-hairline)",
+                  backgroundColor: "var(--bg-canvas)",
+                  color: "var(--ink-secondary, var(--text-secondary))",
+                }}
+              >
+                <Lock className="size-3" />
+                <span>只读锁定</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                data-open={openMenu?.kind === "permission"}
+                onClick={() =>
+                  setOpenMenu(
+                    openMenu?.kind === "permission"
+                      ? null
+                      : { kind: "permission" },
+                  )
+                }
+                data-testid="permission-mode-trigger"
+                className="cds-ghost-btn flex h-7 items-center gap-1 rounded-lg px-2 text-[11.5px]"
+                style={
+                  permissionMode === "bypass"
+                    ? { color: "var(--permission-danger-fg)" }
+                    : undefined
+                }
+                title="切换执行权限模式"
+              >
+                <PermissionModeIcon
+                  mode={permissionMode}
+                  className="size-3.5 shrink-0"
+                />
+                <span>{getPermissionModeLabel(permissionMode)}</span>
+                <ChevronDown className="cds-chevron size-3 opacity-75" />
+              </button>
+            )}
 
-            {openMenu?.kind === "permission" && (
+            {openMenu?.kind === "permission" && !isReadOnlySession && (
               <div
                 data-testid="permission-mode-menu"
                 className={cn(
@@ -693,8 +912,8 @@ export function ComposerCard({
                           color: isDanger
                             ? "var(--permission-danger-fg)"
                             : selected
-                              ? "var(--text-primary)"
-                              : "var(--text-secondary)",
+                              ? "var(--ink-primary, var(--text-primary))"
+                              : "var(--ink-secondary, var(--text-secondary))",
                         }}
                       >
                         <PermissionModeIcon
@@ -708,7 +927,7 @@ export function ComposerCard({
                           style={{
                             color: isDanger
                               ? "var(--permission-danger-fg)"
-                              : "var(--text-primary)",
+                              : "var(--ink-primary, var(--text-primary))",
                           }}
                         >
                           {m.label}
@@ -721,7 +940,7 @@ export function ComposerCard({
                           style={{
                             color: isDanger
                               ? "var(--permission-danger-fg)"
-                              : "var(--text-muted)",
+                              : "var(--ink-tertiary, var(--text-muted))",
                           }}
                         >
                           {m.description}
@@ -733,7 +952,7 @@ export function ComposerCard({
                           style={{
                             color: isDanger
                               ? "var(--permission-danger-fg)"
-                              : "var(--text-primary)",
+                              : "var(--ink-primary, var(--text-primary))",
                           }}
                         />
                       )}
@@ -757,10 +976,10 @@ export function ComposerCard({
                     borderColor: "var(--border-machined)",
                     color: "var(--accent)",
                   }}
-                  title="中途补充指令给当前运行中的步骤"
+                  title="立即引导（Mod+Enter）"
                 >
                   <CornerDownRight className="size-3" />
-                  <span>补充</span>
+                  <span>引导</span>
                 </button>
               )}
               {draft.trim().length > 0 && onEnqueueDraft && (
@@ -772,9 +991,9 @@ export function ComposerCard({
                   className="cds-ghost-btn flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium"
                   style={{
                     borderColor: "var(--border-hairline)",
-                    color: "var(--text-secondary)",
+                    color: "var(--ink-secondary, var(--text-secondary))",
                   }}
-                  title="加入发送队列，本轮结束后自动发送"
+                  title="加入后续队列（Enter）"
                 >
                   <ListPlus className="size-3" />
                   <span>排队</span>
@@ -783,13 +1002,15 @@ export function ComposerCard({
               <button
                 type="button"
                 data-testid="cowork-stop-btn"
-                onClick={() => (onStop ? onStop() : void interruptActiveSession())}
+                onClick={() =>
+                  onStop ? onStop() : void interruptActiveSession()
+                }
                 className="cds-icon-press flex size-7 items-center justify-center rounded-xl border transition-colors hover:bg-red-500/10"
                 style={{
-                  borderColor: "var(--danger)",
-                  color: "var(--danger)",
+                  borderColor: "var(--sem-danger, var(--danger))",
+                  color: "var(--sem-danger, var(--danger))",
                 }}
-                title="停止执行"
+                title="停止执行（双击 Esc）"
                 aria-label="停止执行"
               >
                 <Square className="size-3.5 fill-current" />
@@ -799,7 +1020,10 @@ export function ComposerCard({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={steeringDraft || (!draft.trim() && effectivePendingUploads.length === 0)}
+              disabled={
+                steeringDraft ||
+                (!draft.trim() && effectivePendingUploads.length === 0)
+              }
               data-testid="cowork-send-btn"
               className="navis-accent-btn ml-0.5 flex size-7 items-center justify-center rounded-xl"
               title="发送（Enter）"

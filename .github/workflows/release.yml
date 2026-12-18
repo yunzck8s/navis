@@ -1,0 +1,96 @@
+name: Desktop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag matching the desktop version (e.g. v0.0.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency: desktop-release-${{ inputs.tag }}
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15-intel, platform: mac, arch: x64, target: dmg }
+          - { runner: macos-15, platform: mac, arch: arm64, target: dmg }
+          - { runner: windows-latest, platform: win, arch: x64, target: nsis }
+          - { runner: windows-11-arm, platform: win, arch: arm64, target: nsis }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TAG: ${{ inputs.tag }}
+      ARCH: ${{ matrix.arch }}
+      NAVIS_NATIVE_TOOLCHAIN: msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          architecture: ${{ matrix.arch }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/ops-daemon/go.mod
+          cache-dependency-path: services/*/go.sum
+      - name: Check version and toolchains
+        shell: bash
+        run: |
+          test "$TAG" = "v$(node -p "require('./apps/desktop/package.json').version")"
+          test "$(node -p process.arch)" = "$ARCH"
+          if [[ "$ARCH" == arm64 ]]; then
+            test "$(go env GOARCH)" = arm64
+            rustc -vV | grep 'host: aarch64-'
+          else
+            test "$(go env GOARCH)" = amd64
+            rustc -vV | grep 'host: x86_64-'
+          fi
+      - run: npm ci
+      - run: npm run build:native
+      - run: node scripts/build-go.mjs --skip-linux
+      - run: npm run build
+      - name: Package installer
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          npx --no-install electron-builder --${{ matrix.platform }} ${{ matrix.target }} --"$ARCH" --publish never \
+            --config electron-builder.yml '-c.artifactName=Navis-${version}-${{ matrix.platform }}-${arch}.${ext}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            apps/desktop/release/*/Navis-*.dmg
+            apps/desktop/release/*/Navis-*.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          merge-multiple: true
+      - name: Verify installers and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          files=(Navis-${TAG#v}-mac-{x64,arm64}.dmg Navis-${TAG#v}-win-{x64,arm64}.exe)
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          gh release create "$TAG" "${files[@]}" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Navis $TAG" \
+            --notes "macOS (.dmg) and Windows (.exe) for x64 (Intel/AMD) and arm64 (Apple silicon/Windows on Arm). These builds are not signed with publisher certificates or notarized."

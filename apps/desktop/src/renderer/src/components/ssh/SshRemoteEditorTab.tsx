@@ -9,11 +9,11 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { isProdEnv } from "../../lib/opsTheme";
 import { parseSshError } from "../../lib/sshError";
 import { useSshStore } from "../../store/useSshStore";
-import { useToastStore } from "../../store/useToastStore";
 import { loadMonaco, MonacoDiffModal } from "../k8s/YamlEditorTab";
 import { Button, ErrorState } from "../ui";
 import {
@@ -169,36 +169,51 @@ export function SshRemoteEditorTab({
   const handleSave = useCallback(async () => {
     if (isImage || saving) return;
     setSaving(true);
+    const fileName = path.split("/").pop() || path;
+    const textToWrite = applyLineEnding(currentContent, lineEnding);
     try {
-      const textToWrite = applyLineEnding(currentContent, lineEnding);
-      const res = await getNavisApi().ssh.sftpWriteFile({
-        hostId,
-        path,
-        content:
-          encoding === "latin1"
-            ? encodeLatin1Base64(textToWrite)
-            : textToWrite,
-        encoding: encoding === "latin1" ? "base64" : encoding,
-        preserveMode: true,
-        expectedModifiedAt: modifiedAt,
-      });
+      const res = await navisToast.runAsync(
+        `navis:save:ssh:${hostId}:${path}`,
+        `正在保存 ${fileName}…`,
+        () =>
+          getNavisApi().ssh.sftpWriteFile({
+            hostId,
+            path,
+            content:
+              encoding === "latin1"
+                ? encodeLatin1Base64(textToWrite)
+                : textToWrite,
+            encoding: encoding === "latin1" ? "base64" : encoding,
+            preserveMode: true,
+            expectedModifiedAt: modifiedAt,
+          }),
+        {
+          onSuccess: () => ({
+            title: `已原子保存 ${fileName}`,
+            opts: { description: path },
+          }),
+          onError: (err) => {
+            const parsed = parseSshError(err);
+            return {
+              title: parsed.title,
+              opts: {
+                description: parsed.message,
+                action: {
+                  label: "重试",
+                  onClick: () => void saveRef.current(),
+                },
+              },
+            };
+          },
+        },
+      );
       setOriginalContent(textToWrite);
       setCurrentContent(textToWrite);
       setFileSizeBytes(res.sizeBytes);
       setModifiedAt(res.modifiedAt);
       setDiffOpen(false);
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已原子保存远端文件",
-        description: path,
-      });
-    } catch (err) {
-      const parsed = parseSshError(err);
-      useToastStore.getState().push({
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-      });
+    } catch {
+      // error toast already surfaced by navisToast.runAsync
     } finally {
       setSaving(false);
     }

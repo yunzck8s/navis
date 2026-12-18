@@ -1,4 +1,11 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import {
+  type DiagnosticContextAttachment,
+  DiagnosticContextAttachmentSchema,
+  type DiagnosticContextBadge,
+  type DiagnosticContextSection,
   EIPC_CHANNELS,
   type K8sActiveContext,
   type K8sClusterStateEvent,
@@ -627,6 +634,94 @@ function extractMatchingWarningEvents(
   return matched;
 }
 
+function inferK8sEnvTag(
+  clusterName?: string,
+  clusterId?: string,
+  namespace?: string,
+): string | undefined {
+  const haystack = [clusterName, clusterId, namespace]
+    .filter(Boolean)
+    .join(" ");
+  if (/(?:^|[-_/\s])prod(?:uction)?(?:$|[-_/\s0-9])/i.test(haystack)) {
+    return "prod";
+  }
+  if (/(?:^|[-_/\s])stag(?:ing|e)?(?:$|[-_/\s0-9])/i.test(haystack)) {
+    return "staging";
+  }
+  if (/(?:^|[-_/\s])dev(?:elopment)?(?:$|[-_/\s0-9])/i.test(haystack)) {
+    return "dev";
+  }
+  return undefined;
+}
+
+function mapK8sTriggerSource(
+  req: K8sDiagnosisRequest,
+): DiagnosticContextAttachment["triggerSource"] {
+  if (req.triggerSource === "logs" || req.triggerSource === "terminal_error") {
+    return "pod_logs";
+  }
+  if (
+    req.triggerSource === "yaml_conflict" ||
+    req.triggerSource === "mutation_error" ||
+    req.failedOperation?.ssaDiff ||
+    (req.failedOperation?.conflicts?.length ?? 0) > 0
+  ) {
+    return "yaml_ssa_conflict";
+  }
+  if (req.triggerSource === "helm_failure" || req.helmContext) {
+    return "helm_release";
+  }
+  return "pod_status_badge";
+}
+
+function mapK8sReturnTab(
+  req: K8sDiagnosisRequest,
+): "overview" | "logs" | "events" | "yaml" {
+  if (req.triggerSource === "logs" || req.triggerSource === "terminal_error") {
+    return "logs";
+  }
+  if (
+    req.triggerSource === "yaml_conflict" ||
+    req.triggerSource === "mutation_error" ||
+    req.failedOperation?.ssaDiff
+  ) {
+    return "yaml";
+  }
+  if (req.triggerSource === "overview_event") {
+    return "events";
+  }
+  return "overview";
+}
+
+function countNonEmptyLines(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\r?\n/).length;
+}
+
+function writeDiagnosticSnapshotFile(
+  workspaceDir: string | undefined,
+  snapshotRelativePath: string,
+  document: Record<string, unknown>,
+): void {
+  if (!workspaceDir || !workspaceDir.trim()) return;
+  const fullPath = path.join(workspaceDir, ...snapshotRelativePath.split("/"));
+  const dir = path.dirname(fullPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${fullPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(document, null, 2), "utf8");
+  fs.renameSync(tmpPath, fullPath);
+}
+
+interface RelatedPodSnapshot {
+  name: string;
+  phase: string;
+  restarts: number;
+  isUnhealthy: boolean;
+  containers: string[];
+  logTail?: string;
+}
+
 /**
  * Bridges Electron main-process lifecycle events (`powerMonitor.resume`),
  * ops-daemon K8s EventBus updates, active Cowork K8s context snapshots,
@@ -772,8 +867,8 @@ export class K8sBridge {
     let effectivePreviousLog = "";
     let usedPreviousOnlyFallback = false;
 
-    if (shouldAutoFetchLogs) {
-      const podInspection = inspectPodContainers(resourceItem);
+    const podInspection = isPod ? inspectPodContainers(resourceItem) : null;
+    if (shouldAutoFetchLogs && podInspection) {
       if (podInspection.hasRestarting) {
         const targetContainer = req.container ?? podInspection.crashedContainer;
         const prevLogs = await this.deps.opsDaemon
@@ -820,7 +915,7 @@ export class K8sBridge {
     }
 
     // Related child Pods for Workloads and Services
-    const relatedPodSections: string[] = [];
+    const relatedPods: RelatedPodSnapshot[] = [];
     if (
       isWorkloadOrService &&
       req.includeRelatedPods !== false &&
@@ -855,12 +950,7 @@ export class K8sBridge {
 
           for (const { pod, info } of selected) {
             const phase = pod.status || "Unknown";
-            const summaryLine = `- **${pod.name}**: phase=${phase}, restarts=${info.totalRestarts}${
-              info.containerSummaries.length > 0
-                ? `, containers=[${info.containerSummaries.join("; ")}]`
-                : ""
-            }`;
-            relatedPodSections.push(summaryLine);
+            let logTail: string | undefined;
 
             if (info.isUnhealthy) {
               let logEntries: K8sWsLogEntry[] = [];
@@ -885,18 +975,18 @@ export class K8sBridge {
                 logEntries = cur.entries;
               }
               if (logEntries.length > 0) {
-                const tail = formatPodLogEntries(logEntries, 60);
-                relatedPodSections.push(
-                  `<details><summary>子 Pod ${pod.name} 日志尾部（最多 60 行）</summary>`,
-                  "",
-                  "```text",
-                  tail,
-                  "```",
-                  "",
-                  "</details>",
-                );
+                logTail = formatPodLogEntries(logEntries, 60);
               }
             }
+
+            relatedPods.push({
+              name: pod.name,
+              phase,
+              restarts: info.totalRestarts,
+              isUnhealthy: info.isUnhealthy,
+              containers: info.containerSummaries,
+              ...(logTail ? { logTail } : {}),
+            });
           }
         }
       }
@@ -940,163 +1030,169 @@ export class K8sBridge {
       sessionId: session.id,
     });
 
-    const promptSections: string[] = [
-      `请对以下 Kubernetes 资源进行故障诊断与根因分析，并给出可执行的排查与修复建议：`,
-      "",
-      "### 目标资源上下文",
-      `- Cluster: ${req.clusterName ? `${req.clusterName} (${req.clusterId})` : req.clusterId}`,
-      `- Resource: ${req.kind}/${req.name}`,
-      `- Namespace: ${req.namespace || "cluster-scoped"}`,
-    ];
-    if (resolvedGvr) {
-      promptSections.push(`- GVR: ${resolvedGvr}`);
+    const clusterLabel = req.clusterName || req.clusterId;
+    const envTag = inferK8sEnvTag(req.clusterName, req.clusterId, req.namespace);
+    const attachmentId = `diag-k8s-${randomUUID().slice(0, 8)}`;
+    const snapshotFilePath = `uploads/.context/${attachmentId}.json`;
+
+    const strippedYaml = resourceItem
+      ? sanitizeK8sResourceToYaml(resourceItem)
+      : undefined;
+    const prevLogTail = effectivePreviousLog
+      ? effectivePreviousLog.split(/\r?\n/).slice(-100).join("\n")
+      : undefined;
+    const curLogLimit = prevLogTail ? 100 : MAX_DIAGNOSIS_LOG_LINES;
+    const curLogTail = effectiveCurrentLog
+      ? effectiveCurrentLog.split(/\r?\n/).slice(-curLogLimit).join("\n")
+      : undefined;
+
+    const badges: DiagnosticContextBadge[] = [];
+    if (envTag === "prod") {
+      badges.push({ label: "PROD", tone: "danger" });
+    } else if (envTag) {
+      badges.push({ label: envTag.toUpperCase(), tone: "info" });
     }
-    if (req.container) {
-      promptSections.push(`- Container: ${req.container}`);
+    if (resourceItem?.status) {
+      const statusTone: DiagnosticContextBadge["tone"] =
+        /crash|oom|error|fail|backoff|evict/i.test(resourceItem.status)
+          ? "danger"
+          : isUnhealthyStatus(resourceItem.status)
+            ? "warning"
+            : "info";
+      badges.push({ label: resourceItem.status, tone: statusTone });
     }
-    if (req.triggerSource) {
-      promptSections.push(`- Trigger Source: ${req.triggerSource}`);
+    if (podInspection && podInspection.totalRestarts > 0) {
+      badges.push({
+        label: `Restarts: ${podInspection.totalRestarts}`,
+        tone: "warning",
+      });
+    }
+    if (req.failedOperation?.errorCode) {
+      badges.push({ label: req.failedOperation.errorCode, tone: "danger" });
+    }
+    if (req.helmContext?.status) {
+      badges.push({
+        label: `Helm: ${req.helmContext.status}`,
+        tone:
+          req.helmContext.status.toLowerCase() === "failed" ? "danger" : "info",
+      });
     }
 
-    if (req.failedOperation) {
-      promptSections.push(
-        "",
-        "### 失败操作上下文",
-        `- Action: ${req.failedOperation.action}`,
-      );
-      if (req.failedOperation.errorCode) {
-        promptSections.push(`- Error Code: ${req.failedOperation.errorCode}`);
-      }
-      promptSections.push(
-        `- Error Message: ${req.failedOperation.errorMessage}`,
-      );
-      if (
-        req.failedOperation.conflicts &&
-        req.failedOperation.conflicts.length > 0
-      ) {
-        promptSections.push(
-          `- SSA Conflicts: ${req.failedOperation.conflicts.join(", ")}`,
-        );
-      }
-      if (req.failedOperation.ssaDiff) {
-        promptSections.push(
-          "<details><summary>SSA Diff 详情</summary>",
-          "",
-          "```diff",
-          req.failedOperation.ssaDiff,
-          "```",
-          "",
-          "</details>",
-        );
-      }
-    }
-
-    if (req.helmContext) {
-      promptSections.push(
-        "",
-        "### Helm Release 上下文",
-        `- Release: ${req.helmContext.namespace}/${req.helmContext.releaseName}`,
-      );
-      if (req.helmContext.chart) {
-        promptSections.push(`- Chart: ${req.helmContext.chart}`);
-      }
-      if (req.helmContext.revision !== undefined) {
-        promptSections.push(`- Revision: ${req.helmContext.revision}`);
-      }
-      if (req.helmContext.status) {
-        promptSections.push(`- Status: ${req.helmContext.status}`);
-      }
-      if (req.helmContext.notes) {
-        promptSections.push(
-          "<details><summary>Release Notes</summary>",
-          "",
-          "```text",
-          req.helmContext.notes,
-          "```",
-          "",
-          "</details>",
-        );
-      }
-    }
-
-    if (req.warningSummary?.trim()) {
-      promptSections.push("", "### 前端告警摘要", req.warningSummary.trim());
-    }
+    const includedSections: DiagnosticContextSection[] = [];
     if (warningLines.length > 0) {
-      promptSections.push("", "### 关联 Kubernetes Events", ...warningLines);
+      includedSections.push({
+        kind: "events",
+        label: `Kubernetes Events (${warningLines.length} 条)`,
+        lineCount: warningLines.length,
+      });
     }
-    if (relatedPodSections.length > 0) {
-      promptSections.push(
-        "",
-        "### 关联子 Pod 状态与日志",
-        ...relatedPodSections,
-      );
+    if (prevLogTail) {
+      const lineCount = countNonEmptyLines(prevLogTail);
+      includedSections.push({
+        kind: "previous_logs",
+        label: `崩溃前日志 (${lineCount} 行)`,
+        lineCount,
+      });
     }
-    if (resourceItem) {
-      const strippedYaml = sanitizeK8sResourceToYaml(resourceItem);
-      promptSections.push(
-        "",
-        "### 资源 Manifest（已剔除 managedFields 并脱敏 Secret）",
-        "<details><summary>展开资源 YAML（Status 优先序列化）</summary>",
-        "",
-        "```yaml",
-        strippedYaml,
-        "```",
-        "",
-        "</details>",
+    if (curLogTail) {
+      const lineCount = countNonEmptyLines(curLogTail);
+      includedSections.push({
+        kind: usedPreviousOnlyFallback ? "previous_logs" : "logs",
+        label: usedPreviousOnlyFallback
+          ? `上一退出容器日志 (${lineCount} 行)`
+          : `容器日志 (${lineCount} 行)`,
+        lineCount,
+      });
+    }
+    if (req.failedOperation?.ssaDiff || strippedYaml) {
+      const diffLines = req.failedOperation?.ssaDiff
+        ? countNonEmptyLines(req.failedOperation.ssaDiff)
+        : 0;
+      const yamlLines = strippedYaml ? countNonEmptyLines(strippedYaml) : 0;
+      includedSections.push({
+        kind: "yaml_diff",
+        label: req.failedOperation?.ssaDiff
+          ? "SSA Diff 与资源 Manifest"
+          : "资源 Manifest YAML",
+        lineCount: diffLines + yamlLines,
+      });
+    }
+    if (relatedPods.length > 0) {
+      const relatedLogLines = relatedPods.reduce(
+        (sum, pod) => sum + (pod.logTail ? countNonEmptyLines(pod.logTail) : 0),
+        0,
       );
+      includedSections.push({
+        kind: "logs",
+        label: `关联子 Pod (${relatedPods.length} 个)`,
+        lineCount: relatedLogLines,
+      });
     }
 
-    if (effectivePreviousLog) {
-      const prevTail = effectivePreviousLog
-        .split(/\r?\n/)
-        .slice(-100)
-        .join("\n");
-      promptSections.push(
-        "",
-        "### 上一退出容器崩溃日志（previous=true，最多 100 行）",
-        "<details><summary>展开崩溃前日志</summary>",
-        "",
-        "```text",
-        prevTail,
-        "```",
-        "",
-        "</details>",
-      );
-    }
+    const attachment: DiagnosticContextAttachment =
+      DiagnosticContextAttachmentSchema.parse({
+        id: attachmentId,
+        domain: "k8s",
+        ...(envTag ? { envTag } : {}),
+        title: `${req.kind}/${req.name}`,
+        subtitle: `${clusterLabel} / ${req.namespace || "cluster-scoped"}`,
+        triggerSource: mapK8sTriggerSource(req),
+        badges,
+        snapshotFilePath,
+        includedSections,
+        returnAnchor: {
+          domain: "k8s",
+          clusterId: req.clusterId,
+          gvr: resolvedGvr || req.kind.toLowerCase(),
+          kind: req.kind,
+          name: req.name,
+          ...(req.namespace ? { namespace: req.namespace } : {}),
+          tab: mapK8sReturnTab(req),
+        },
+      });
 
-    if (effectiveCurrentLog) {
-      const lines = effectiveCurrentLog.split(/\r?\n/);
-      const limit = effectivePreviousLog ? 100 : MAX_DIAGNOSIS_LOG_LINES;
-      const tail = lines.slice(-limit).join("\n");
-      const heading = usedPreviousOnlyFallback
-        ? `### 最近日志片段（上一退出容器，最多 ${limit} 行）`
-        : `### 最近日志片段（最多 ${limit} 行）`;
-      promptSections.push(
-        "",
-        heading,
-        "<details><summary>展开容器日志</summary>",
-        "",
-        "```text",
-        tail,
-        "```",
-        "",
-        "</details>",
-      );
-    }
+    writeDiagnosticSnapshotFile(session.workspaceDir, snapshotFilePath, {
+      ...attachment,
+      createdAt: new Date().toISOString(),
+      payload: {
+        clusterId: req.clusterId,
+        clusterName: req.clusterName,
+        kind: req.kind,
+        name: req.name,
+        namespace: req.namespace || "cluster-scoped",
+        gvr: resolvedGvr,
+        container: req.container,
+        rawTriggerSource: req.triggerSource,
+        warningSummary: req.warningSummary?.trim() || undefined,
+        events: warningLines,
+        failedOperation: req.failedOperation,
+        helmContext: req.helmContext,
+        resourceYaml: strippedYaml,
+        previousLogs: prevLogTail,
+        currentLogs: curLogTail,
+        usedPreviousOnlyFallback,
+        relatedPods,
+      },
+    });
 
-    promptSections.push(
-      "",
-      "### 诊断指引",
-      "1. 请优先结合上述资源配置、Events 与日志定位根因；如需更多上下文，可调用 `navis` MCP 的只读 K8s 工具（如 `k8s_get_resource`、`k8s_get_pod_logs`、`k8s_get_events`、`k8s_get_metrics`）。",
-      "2. 给出清晰的根因结论、影响面评估与分步修复方案。",
-      "3. 如需修改集群资源，请通过 `k8s_apply_yaml_diff` 等变更工具发起，系统将自动触发人类审批（HITL Diff Preview）。",
-    );
+    const sectionSummary =
+      includedSections.length > 0
+        ? includedSections.map((s) => s.label).join("、")
+        : "基础资源上下文";
+    const badgeSummary =
+      badges.length > 0
+        ? ` | 状态：${badges.map((b) => b.label).join(" / ")}`
+        : "";
+    const concisePrompt = [
+      `请诊断 Kubernetes 资源 ${attachment.title}（${attachment.subtitle}${badgeSummary}）的异常根因，优先只读取证并给出可验证的分步修复方案。`,
+      `结构化诊断快照已写入 \`${snapshotFilePath}\`（包含：${sectionSummary}），请先用 \`read\` 按需读取该快照，再结合 \`navis\` 只读 K8s MCP 工具（\`k8s_get_resource\`、\`k8s_get_pod_logs\`、\`k8s_get_events\`、\`k8s_get_metrics\`）补充取证；任何变更请通过 \`k8s_apply_yaml_diff\` 走人工审批。`,
+    ].join("\n\n");
 
     try {
       const sendRes = await this.deps.cowork.sendMessage({
         sessionId: session.id,
-        text: promptSections.join("\n"),
+        text: concisePrompt,
+        attachments: [snapshotFilePath],
       });
       if (!sendRes.ok) {
         return {

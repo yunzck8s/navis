@@ -10,6 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import {
   CLUSTER_ACCENT_PALETTE,
   resolveClusterAccent,
@@ -17,7 +18,6 @@ import {
 import { getNavisApi } from "../../lib/navisClient";
 import { cn } from "../../lib/utils";
 import { useK8sStore } from "../../store/useK8sStore";
-import { useToastStore } from "../../store/useToastStore";
 import {
   Button,
   ConfirmDialog,
@@ -153,10 +153,9 @@ export function ClusterSettingsModal({
         error: "保存集群配置失败，请检查参数后重试",
       };
     }
-    useToastStore.getState().push({
-      tone: "success",
-      title: "已保存集群配置",
-      meta: updated.alias || updated.name,
+    navisToast.success("已保存集群配置", {
+      id: `navis:k8s:prefs:${cluster.id}`,
+      description: updated.alias || updated.name,
     });
     return { ok: true };
   };

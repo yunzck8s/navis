@@ -1,16 +1,38 @@
-import type {
-  CoworkSession,
-  K8sCompactItem,
-  K8sListResourcesRequest,
-  K8sPodLogsRequest,
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  DiagnosticContextAttachmentSchema,
+  type CoworkSession,
+  type K8sCompactItem,
+  type K8sListResourcesRequest,
+  type K8sPodLogsRequest,
 } from "@navis/ipc-contract";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   K8sBridge,
   sanitizeK8sResourceToYaml,
 } from "../src/main/k8sBridge.js";
 
-function makeSession(id: string, title: string): CoworkSession {
+const tmpDirs: string[] = [];
+
+function mkTempWorkspace(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "navis-k8s-bridge-"));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tmpDirs.length > 0) {
+    fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function makeSession(
+  id: string,
+  title: string,
+  workspaceDir = mkTempWorkspace(),
+): CoworkSession {
   const now = "2026-12-15T12:00:00.000Z";
   return {
     id,
@@ -25,7 +47,7 @@ function makeSession(id: string, title: string): CoworkSession {
     outputCount: 0,
     createdAt: now,
     updatedAt: now,
-    workspaceDir: "/tmp/diag",
+    workspaceDir,
     uploads: [],
     mounts: [],
     outputs: [],
@@ -100,13 +122,18 @@ describe("K8sBridge Phase 3 Rich Diagnosis", () => {
 
   it("enforces Decision 2A (fresh session by default, reuse only when mode=current_session) and fetches both current + previous crash logs", async () => {
     const existingSession = makeSession("existing-sess", "Old Chat");
+    const freshWorkspaceDir = mkTempWorkspace();
     const createSession = vi.fn(async (req: { title?: string }) =>
-      makeSession("fresh-diag-1", req.title ?? "Diag"),
+      makeSession("fresh-diag-1", req.title ?? "Diag", freshWorkspaceDir),
     );
     const getSession = vi.fn((id: string) =>
       id === "existing-sess" ? existingSession : null,
     );
-    const sentMessages: Array<{ sessionId: string; text: string }> = [];
+    const sentMessages: Array<{
+      sessionId: string;
+      text: string;
+      attachments?: string[];
+    }> = [];
 
     const podLogCalls: Array<K8sPodLogsRequest | undefined> = [];
     const listCalls: K8sListResourcesRequest[] = [];
@@ -177,10 +204,16 @@ describe("K8sBridge Phase 3 Rich Diagnosis", () => {
       cowork: {
         getSession,
         createSession,
-        sendMessage: vi.fn(async (msg: { sessionId: string; text: string }) => {
-          sentMessages.push(msg);
-          return { ok: true };
-        }),
+        sendMessage: vi.fn(
+          async (msg: {
+            sessionId: string;
+            text: string;
+            attachments?: string[];
+          }) => {
+            sentMessages.push(msg);
+            return { ok: true };
+          },
+        ),
       } as unknown as ConstructorParameters<typeof K8sBridge>[0]["cowork"],
       getMainWindow: () => null,
       powerMonitor: { on: () => undefined, removeListener: () => undefined },
@@ -232,14 +265,43 @@ describe("K8sBridge Phase 3 Rich Diagnosis", () => {
     });
 
     const prompt = sentMessages[0].text;
-    expect(prompt).toContain("fatal: OOMKilled previous");
-    expect(prompt).toContain("starting worker current");
-    expect(prompt).toContain("### 失败操作上下文");
-    expect(prompt).toContain("CONFLICT");
-    expect(prompt).toContain("spec.replicas");
-    expect(prompt).toContain("### Helm Release 上下文");
-    expect(prompt).toContain("pay-svc-1.2.0");
-    expect(prompt).toContain("<details>");
+    const attachments = sentMessages[0].attachments ?? [];
+    expect(attachments).toHaveLength(1);
+    expect(attachments[0]).toMatch(/^uploads\/\.context\/diag-k8s-[0-9a-f-]+\.json$/);
+    expect(prompt).toContain(attachments[0]);
+    expect(prompt).not.toContain("<details>");
+
+    const snapshotFullPath = path.join(
+      freshWorkspaceDir,
+      ...attachments[0].split("/"),
+    );
+    expect(fs.existsSync(snapshotFullPath)).toBe(true);
+    const snapshotJson = JSON.parse(
+      fs.readFileSync(snapshotFullPath, "utf8"),
+    ) as Record<string, unknown>;
+    const parsedAttachment = DiagnosticContextAttachmentSchema.parse(snapshotJson);
+    expect(parsedAttachment.domain).toBe("k8s");
+    expect(parsedAttachment.snapshotFilePath).toBe(attachments[0]);
+    expect(parsedAttachment.returnAnchor).toMatchObject({
+      domain: "k8s",
+      clusterId: "prod-1",
+      kind: "Pod",
+      name: "crash-pod",
+      namespace: "payments",
+    });
+    const payload = snapshotJson.payload as Record<string, unknown>;
+    expect(String(payload.previousLogs)).toContain("fatal: OOMKilled previous");
+    expect(String(payload.currentLogs)).toContain("starting worker current");
+    expect(payload.failedOperation).toMatchObject({
+      action: "apply_yaml",
+      errorCode: "CONFLICT",
+      conflicts: ["spec.replicas"],
+      ssaDiff: "- replicas: 1\n+ replicas: 2",
+    });
+    expect(payload.helmContext).toMatchObject({
+      chart: "pay-svc-1.2.0",
+      status: "failed",
+    });
 
     // 2. Explicit mode="current_session" reuses existing-sess
     const resReuse = await bridge.sendToCoworkDiagnosis({
@@ -255,7 +317,8 @@ describe("K8sBridge Phase 3 Rich Diagnosis", () => {
   });
 
   it("collects up to 3 unhealthy child Pods + 60-line crash logs for Deployment workloads", async () => {
-    const sentMessages: string[] = [];
+    const depWorkspaceDir = mkTempWorkspace();
+    const sentMessages: Array<{ text: string; attachments?: string[] }> = [];
     const listCalls: K8sListResourcesRequest[] = [];
     const podLogCalls: Array<{ pod: string; opts?: K8sPodLogsRequest }> = [];
 
@@ -348,11 +411,15 @@ describe("K8sBridge Phase 3 Rich Diagnosis", () => {
       } as unknown as ConstructorParameters<typeof K8sBridge>[0]["opsDaemon"],
       cowork: {
         getSession: () => null,
-        createSession: vi.fn(async (r: { title?: string }) => makeSession("diag-dep", r.title ?? "Diag")),
-        sendMessage: vi.fn(async (msg: { text: string }) => {
-          sentMessages.push(msg.text);
-          return { ok: true };
-        }),
+        createSession: vi.fn(async (r: { title?: string }) =>
+          makeSession("diag-dep", r.title ?? "Diag", depWorkspaceDir),
+        ),
+        sendMessage: vi.fn(
+          async (msg: { text: string; attachments?: string[] }) => {
+            sentMessages.push(msg);
+            return { ok: true };
+          },
+        ),
       } as unknown as ConstructorParameters<typeof K8sBridge>[0]["cowork"],
       getMainWindow: () => null,
       powerMonitor: { on: () => undefined, removeListener: () => undefined },
@@ -384,13 +451,32 @@ describe("K8sBridge Phase 3 Rich Diagnosis", () => {
     for (const call of podLogCalls) {
       expect(call.opts).toMatchObject({ tailLines: 60, previous: true });
     }
-    expect(sentMessages[0]).toContain("### 关联子 Pod 状态与日志");
-    expect(sentMessages[0]).toContain("crash in web-bad-1");
-    expect(sentMessages[0]).not.toContain("web-healthy");
+    const depSnapPath = sentMessages[0].attachments?.[0] ?? "";
+    expect(depSnapPath).toMatch(/^uploads\/\.context\/diag-k8s-[0-9a-f-]+\.json$/);
+    const depSnapRaw = fs.readFileSync(
+      path.join(depWorkspaceDir, ...depSnapPath.split("/")),
+      "utf8",
+    );
+    const depSnap = JSON.parse(depSnapRaw) as {
+      includedSections: Array<{ label: string }>;
+      payload: { relatedPods: Array<{ name: string; logTail?: string }> };
+    };
+    DiagnosticContextAttachmentSchema.parse(depSnap);
+    expect(
+      depSnap.includedSections.some((s) => s.label.includes("关联子 Pod (3 个)")),
+    ).toBe(true);
+    expect(depSnap.payload.relatedPods.map((p) => p.name)).toEqual([
+      "web-bad-1",
+      "web-bad-2",
+      "web-bad-3",
+    ]);
+    expect(depSnap.payload.relatedPods[0]?.logTail).toContain("crash in web-bad-1");
+    expect(depSnapRaw).not.toContain("web-healthy");
   });
 
   it("collects previous=true crash logs for summary-only restarting child Pods without .raw", async () => {
-    const sentMessages: string[] = [];
+    const sumWorkspaceDir = mkTempWorkspace();
+    const sentMessages: Array<{ text: string; attachments?: string[] }> = [];
     const podLogCalls: Array<{ pod: string; opts?: K8sPodLogsRequest }> = [];
 
     const deployItem: K8sCompactItem = {
@@ -491,12 +577,14 @@ describe("K8sBridge Phase 3 Rich Diagnosis", () => {
       cowork: {
         getSession: () => null,
         createSession: vi.fn(async (r: { title?: string }) =>
-          makeSession("diag-sum", r.title ?? "Diag"),
+          makeSession("diag-sum", r.title ?? "Diag", sumWorkspaceDir),
         ),
-        sendMessage: vi.fn(async (msg: { text: string }) => {
-          sentMessages.push(msg.text);
-          return { ok: true };
-        }),
+        sendMessage: vi.fn(
+          async (msg: { text: string; attachments?: string[] }) => {
+            sentMessages.push(msg);
+            return { ok: true };
+          },
+        ),
       } as unknown as ConstructorParameters<typeof K8sBridge>[0]["cowork"],
       getMainWindow: () => null,
       powerMonitor: { on: () => undefined, removeListener: () => undefined },
@@ -521,9 +609,26 @@ describe("K8sBridge Phase 3 Rich Diagnosis", () => {
         },
       },
     ]);
-    expect(sentMessages[0]).toContain("api-restarting-0");
-    expect(sentMessages[0]).toContain("restarts=4");
-    expect(sentMessages[0]).toContain("panic: nil pointer dereference");
-    expect(sentMessages[0]).not.toContain("api-healthy-0");
+    const sumSnapPath = sentMessages[0].attachments?.[0] ?? "";
+    expect(sumSnapPath).toMatch(/^uploads\/\.context\/diag-k8s-[0-9a-f-]+\.json$/);
+    const sumSnapRaw = fs.readFileSync(
+      path.join(sumWorkspaceDir, ...sumSnapPath.split("/")),
+      "utf8",
+    );
+    const sumSnap = JSON.parse(sumSnapRaw) as {
+      payload: {
+        relatedPods: Array<{ name: string; restarts: number; logTail?: string }>;
+      };
+    };
+    DiagnosticContextAttachmentSchema.parse(sumSnap);
+    expect(sumSnap.payload.relatedPods).toHaveLength(1);
+    expect(sumSnap.payload.relatedPods[0]).toMatchObject({
+      name: "api-restarting-0",
+      restarts: 4,
+    });
+    expect(sumSnap.payload.relatedPods[0]?.logTail).toContain(
+      "panic: nil pointer dereference",
+    );
+    expect(sumSnapRaw).not.toContain("api-healthy-0");
   });
 });

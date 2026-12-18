@@ -41,7 +41,7 @@ export function ThinkingBody({
         {entry.streaming && (
           <span
             className="inline-block size-1.5 animate-pulse rounded-full"
-            style={{ backgroundColor: "var(--claude)" }}
+            style={{ backgroundColor: "var(--accent)" }}
           />
         )}
         {entry.streaming ? (

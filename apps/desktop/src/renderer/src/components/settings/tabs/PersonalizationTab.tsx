@@ -59,7 +59,7 @@ export function PersonalizationTab({
       >
         <SettingsRow
           title="Navis 应如何称呼你"
-          description="将用于空白任务页问候与系统提示词上下文。"
+          description="用于问候语和系统提示词。"
           control={
             <input
               type="text"
@@ -110,7 +110,7 @@ export function PersonalizationTab({
 
       <SettingsSection
         title="全局指令 (Global instructions)"
-        description="适用于所有新建 Cowork 会话的持久性指导原则（会自动注入系统提示词）。"
+        description="以下指令适用于所有新对话。"
       >
         <SettingsRow
           title="自定义指令"
@@ -122,7 +122,7 @@ export function PersonalizationTab({
                 maxLength={8000}
                 value={globalInstructions}
                 onChange={(e) => setGlobalInstructions(e.target.value)}
-                placeholder="例如：默认使用中文回复；修改代码前先说明影响范围；报告优先输出到 outputs/ 目录的 Markdown 文件。"
+                placeholder="例如，使用中文回复，改代码前说明影响范围。"
                 className="w-full rounded-xl border p-3 text-[13px] leading-relaxed outline-none select-text"
                 style={{
                   backgroundColor: "var(--bg-elevated)",

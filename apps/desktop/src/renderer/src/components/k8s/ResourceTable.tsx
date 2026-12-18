@@ -75,14 +75,14 @@ import {
   useRef,
   useState,
 } from "react";
-import { isProdCluster } from "../../lib/k8sTheme";
+import { navisToast } from "../../lib/feedback/toast";
+import { getGvrCategoryAccentVar, isProdCluster } from "../../lib/k8sTheme";
 import { makeWatchSubKey } from "../../lib/k8sWsClient";
 import { cn, formatShortTime } from "../../lib/utils";
 import {
   makeResourceMutationKey,
   useK8sStore,
 } from "../../store/useK8sStore";
-import { useToastStore } from "../../store/useToastStore";
 import {
   Button,
   ConfirmDialog,
@@ -552,7 +552,10 @@ function buildColumnsForGvr(
     cell: ({ row }) => (
       <span
         className="block truncate font-mono text-[11.5px] tabular-nums"
-        style={{ color: "var(--text-muted)" }}
+        style={{
+          color: "var(--text-muted)",
+          fontVariantNumeric: "tabular-nums",
+        }}
       >
         {formatShortTime(row.original.creationTimestamp) || "—"}
       </span>
@@ -595,11 +598,12 @@ function buildColumnsForGvr(
       if (monoPill && val && val !== "—" && val !== "<none>") {
         return (
           <span
-            className="inline-block max-w-full truncate rounded border px-1.5 py-0.5 font-mono text-[11px]"
+            className="inline-block max-w-full truncate rounded border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
             style={{
               backgroundColor: "var(--bg-code)",
               borderColor: "var(--border-hairline)",
               color: "var(--text-primary)",
+              fontVariantNumeric: "tabular-nums",
             }}
             title={val}
           >
@@ -613,7 +617,10 @@ function buildColumnsForGvr(
             "block truncate",
             mono && "font-mono text-[11.5px] tabular-nums",
           )}
-          style={{ color: "var(--text-secondary)" }}
+          style={{
+            color: "var(--text-secondary)",
+            ...(mono ? { fontVariantNumeric: "tabular-nums" } : {}),
+          }}
           title={val}
         >
           {val}
@@ -640,7 +647,10 @@ function buildColumnsForGvr(
       return (
         <span
           className="block truncate font-mono text-[11.5px] tabular-nums"
-          style={{ color: "var(--text-secondary)" }}
+          style={{
+            color: "var(--text-secondary)",
+            fontVariantNumeric: "tabular-nums",
+          }}
           title={ts || "—"}
         >
           {formatted}
@@ -1409,10 +1419,9 @@ export function ResourceTable({
   const handleCopyName = useCallback(
     (item: K8sCompactItem) => {
       void navigator.clipboard?.writeText(item.name);
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已复制名称",
-        meta: item.name,
+      navisToast.micro("已复制名称", {
+        id: `k8s:copy:name:${item.uid}`,
+        description: item.name,
       });
     },
     [],
@@ -1421,10 +1430,9 @@ export function ResourceTable({
   const handleCopyKubectl = useCallback((item: K8sCompactItem) => {
     const cmd = buildKubectlCommand(item);
     void navigator.clipboard?.writeText(cmd);
-    useToastStore.getState().push({
-      tone: "success",
-      title: "已复制 kubectl 命令",
-      meta: cmd,
+    navisToast.micro("已复制 kubectl 命令", {
+      id: `k8s:copy:kubectl:${item.uid}`,
+      description: cmd,
     });
   }, []);
 
@@ -1505,7 +1513,7 @@ export function ResourceTable({
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 36,
+    estimateSize: () => 30,
     overscan: 5,
   });
 
@@ -1602,13 +1610,10 @@ export function ResourceTable({
   };
 
   const handleExportCsv = () => {
-    const toast = useToastStore.getState();
     if (rows.length === 0) {
-      toast.push({
-        tone: "warning",
-        title: "暂无可导出数据",
-        description: "当前列表没有可导出的资源行",
-        meta: title || gvr,
+      navisToast.warning("暂无可导出数据", {
+        id: `k8s:export:empty:${gvr}`,
+        description: `当前列表没有可导出的资源行（${title || gvr}）`,
       });
       return;
     }
@@ -1626,22 +1631,17 @@ export function ResourceTable({
     );
     const filename = `${gvr.replace(/\//g, "-")}.csv`;
     exportRowsAsCsv(filename, headers, csvRows);
-    toast.push({
-      tone: "success",
-      title: "已导出 CSV",
-      description: `共导出 ${rows.length} 条记录`,
-      meta: filename,
+    navisToast.success("已导出 CSV", {
+      id: `k8s:export:csv:${gvr}`,
+      description: `共导出 ${rows.length} 条记录 · ${filename}`,
     });
   };
 
   const handleExportJson = () => {
-    const toast = useToastStore.getState();
     if (rows.length === 0) {
-      toast.push({
-        tone: "warning",
-        title: "暂无可导出数据",
-        description: "当前列表没有可导出的资源行",
-        meta: title || gvr,
+      navisToast.warning("暂无可导出数据", {
+        id: `k8s:export:empty:${gvr}`,
+        description: `当前列表没有可导出的资源行（${title || gvr}）`,
       });
       return;
     }
@@ -1650,11 +1650,9 @@ export function ResourceTable({
       filename,
       rows.map((r) => r.original),
     );
-    toast.push({
-      tone: "success",
-      title: "已导出 JSON",
-      description: `共导出 ${rows.length} 条记录`,
-      meta: filename,
+    navisToast.success("已导出 JSON", {
+      id: `k8s:export:json:${gvr}`,
+      description: `共导出 ${rows.length} 条记录 · ${filename}`,
     });
   };
 
@@ -1674,15 +1672,12 @@ export function ResourceTable({
   ];
 
   const handleExportSelectedJson = () => {
-    const toast = useToastStore.getState();
     if (selectedRows.length === 0) return;
     const filename = `${gvr.replace(/\//g, "-")}-selected.json`;
     exportRowsAsJson(filename, selectedRows);
-    toast.push({
-      tone: "success",
-      title: "已导出选中资源",
-      description: `共导出 ${selectedRows.length} 条记录`,
-      meta: filename,
+    navisToast.success("已导出选中资源", {
+      id: `k8s:export:selected:${gvr}`,
+      description: `共导出 ${selectedRows.length} 条记录 · ${filename}`,
     });
   };
 
@@ -1697,12 +1692,11 @@ export function ResourceTable({
         : action === "restart"
           ? "重启"
           : "Cordon";
-    const toast = useToastStore.getState();
     const clusterMeta = cluster?.alias || cluster?.name || clusterId;
-    const toastId = toast.push({
-      tone: "loading",
-      title: `正在批量${actionVerbLabel} ${targets.length} 项资源…`,
-      meta: `${clusterMeta} · ${title || gvr}`,
+    const toastId = `k8s:bulk:${action}:${clusterId}:${gvr}`;
+    navisToast.loading(`正在批量${actionVerbLabel} ${targets.length} 项资源…`, {
+      id: toastId,
+      description: `${clusterMeta} · ${title || gvr}`,
     });
 
     const succeededUids: string[] = [];
@@ -1745,10 +1739,9 @@ export function ResourceTable({
 
     if (failedItems.length === 0) {
       setRowSelection({});
-      toast.update(toastId, {
-        tone: "success",
-        title: `已${actionVerbLabel} ${succeededUids.length} 项资源`,
-        meta: `${clusterMeta} · ${title || gvr}`,
+      navisToast.success(`已${actionVerbLabel} ${succeededUids.length} 项资源`, {
+        id: toastId,
+        description: `${clusterMeta} · ${title || gvr}`,
       });
       return { ok: true };
     }
@@ -1765,13 +1758,21 @@ export function ResourceTable({
         ? `部分${actionVerbLabel}失败：成功 ${succeededUids.length} 项，失败 ${failedItems.length} 项`
         : `批量${actionVerbLabel}失败：${failedItems.length} 项全部失败`;
     const firstErr = failedItems[0]?.error;
+    const detailDesc = firstErr
+      ? `${firstErr} · ${clusterMeta} · ${title || gvr}`
+      : `${clusterMeta} · ${title || gvr}`;
 
-    toast.update(toastId, {
-      tone: succeededUids.length > 0 ? "warning" : "error",
-      title: summary,
-      description: firstErr,
-      meta: `${clusterMeta} · ${title || gvr}`,
-    });
+    if (succeededUids.length > 0) {
+      navisToast.warning(summary, {
+        id: toastId,
+        description: detailDesc,
+      });
+    } else {
+      navisToast.error(summary, {
+        id: toastId,
+        description: detailDesc,
+      });
+    }
 
     return {
       ok: false,
@@ -2234,6 +2235,7 @@ export function ResourceTable({
   return (
     <div
       data-testid="k8s-resource-table"
+      data-density="compact"
       data-keyboard-shortcut-scope="k8s-table"
       tabIndex={0}
       onKeyDown={handleTableKeyDown}
@@ -2258,7 +2260,7 @@ export function ResourceTable({
             className="flex size-6 shrink-0 items-center justify-center rounded-md"
             style={{
               backgroundColor: "var(--bg-hover)",
-              color: "var(--text-secondary)",
+              color: getGvrCategoryAccentVar(gvr),
             }}
           >
             <CategoryIcon className="size-3.5" />
@@ -2390,22 +2392,20 @@ export function ResourceTable({
               style={
                 watchBadge.tone === "danger"
                   ? {
-                      backgroundColor: "var(--danger-soft)",
-                      borderColor:
-                        "color-mix(in srgb, var(--danger) 30%, transparent)",
-                      color: "var(--danger)",
+                      backgroundColor: "var(--sem-danger-soft)",
+                      borderColor: "var(--sem-danger-border)",
+                      color: "var(--sem-danger)",
                     }
                   : watchBadge.tone === "warning"
                     ? {
-                        backgroundColor: "var(--warning-soft)",
-                        borderColor:
-                          "color-mix(in srgb, var(--warning) 30%, transparent)",
-                        color: "var(--warning)",
+                        backgroundColor: "var(--sem-warning-soft)",
+                        borderColor: "var(--sem-warning-border)",
+                        color: "var(--sem-warning)",
                       }
                     : {
                         backgroundColor: "transparent",
                         borderColor: "var(--border-hairline)",
-                        color: "var(--text-muted)",
+                        color: "var(--ink-tertiary)",
                       }
               }
             >
@@ -2419,7 +2419,7 @@ export function ResourceTable({
               ) : (
                 <span
                   className="size-1.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: "var(--success)" }}
+                  style={{ backgroundColor: "var(--sem-success)" }}
                 />
               )}
               <span>{watchBadge.label}</span>
@@ -2624,12 +2624,12 @@ export function ResourceTable({
           <div
             className="sticky top-0 z-10 border-b"
             style={{
-              backgroundColor: "var(--bg-code)",
+              backgroundColor: "var(--bg-surface-1)",
               borderColor: "var(--border-subtle)",
             }}
           >
             {table.getHeaderGroups().map((headerGroup) => (
-              <div key={headerGroup.id} className="flex h-9 items-center">
+              <div key={headerGroup.id} className="flex h-8 items-center">
                 {headerGroup.headers.map((header) => {
                   const sorted = header.column.getIsSorted();
                   const canSort = header.column.getCanSort();
@@ -2816,14 +2816,14 @@ export function ResourceTable({
                       backgroundColor: isActive
                         ? "var(--bg-active)"
                         : row.getIsSelected()
-                          ? "color-mix(in srgb, var(--accent) 8%, transparent)"
+                          ? "var(--accent-soft)"
                           : undefined,
                       boxShadow: isActive
                         ? "inset 2px 0 0 var(--accent)"
                         : undefined,
                     }}
                     className={cn(
-                      "cds-msg-group navis-row-hover flex cursor-pointer items-center border-b text-[12.5px]",
+                      "cds-msg-group navis-row-hover flex h-[30px] cursor-pointer items-center border-b text-[12px]",
                       isRecentlyMutated && "cds-anchor-washed",
                     )}
                   >

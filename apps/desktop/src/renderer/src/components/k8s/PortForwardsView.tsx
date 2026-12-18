@@ -17,11 +17,11 @@ import {
   Trash2,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { parseK8sError } from "../../lib/k8sError";
 import { getNavisApi } from "../../lib/navisClient";
 import { cn, formatShortTime } from "../../lib/utils";
 import { useK8sStore } from "../../store/useK8sStore";
-import { useToastStore } from "../../store/useToastStore";
 import {
   Button,
   ConfirmDialog,
@@ -393,15 +393,14 @@ export function PortForwardsView({
     if (!confirmStopTarget) return { ok: true };
     const ids = confirmStopTarget.ids;
     const k8sApi = getNavisApi().k8s;
-    const toast = useToastStore.getState();
     if (!k8sApi?.stopPortForward || ids.length === 0) {
       return { ok: false, error: "端口转发通道尚未就绪" };
     }
 
-    const toastId = toast.push({
-      tone: "loading",
-      title: `正在停止 ${ids.length} 个端口转发…`,
-      meta: clusterLabel,
+    const toastId = `navis:k8s:pf:bulk-stop:${clusterId}`;
+    navisToast.loading(`正在停止 ${ids.length} 个端口转发…`, {
+      id: toastId,
+      description: clusterLabel,
     });
 
     setStoppingIds((prev) => {
@@ -437,10 +436,9 @@ export function PortForwardsView({
 
       if (failedIds.size === 0) {
         setSelectedIds(new Set());
-        toast.update(toastId, {
-          tone: "success",
-          title: `已停止 ${succeededIds.size} 个端口转发`,
-          meta: clusterLabel,
+        navisToast.success(`已停止 ${succeededIds.size} 个端口转发`, {
+          id: toastId,
+          description: clusterLabel,
         });
         return { ok: true };
       }
@@ -450,12 +448,17 @@ export function PortForwardsView({
         succeededIds.size > 0
           ? `部分停止失败：成功 ${succeededIds.size} / 失败 ${failedIds.size}`
           : `停止端口转发失败（${failedIds.size} 项）`;
-      toast.update(toastId, {
-        tone: succeededIds.size > 0 ? "warning" : "error",
-        title: summary,
-        description: firstErr || undefined,
-        meta: clusterLabel,
-      });
+      if (succeededIds.size > 0) {
+        navisToast.warning(summary, {
+          id: toastId,
+          description: firstErr || clusterLabel,
+        });
+      } else {
+        navisToast.error(summary, {
+          id: toastId,
+          description: firstErr || clusterLabel,
+        });
+      }
       return {
         ok: false,
         error: firstErr ? `${summary}：${firstErr}` : summary,

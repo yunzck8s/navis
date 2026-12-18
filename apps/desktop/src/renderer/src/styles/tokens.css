@@ -1,0 +1,626 @@
+/* ========================================================================== */
+/*  Navis Visual Design System v2.0 — OKLCH + sRGB Hex Fallback               */
+/*  Theme Light: 温润宣石 (Warm Alabaster)                                      */
+/*  Theme Dark : 哑光曜石 (Machined Obsidian)                                   */
+/* ========================================================================== */
+
+@theme inline {
+  /* Typography */
+  --font-sans: var(--font-interface);
+  --font-prose: var(--font-response);
+  --font-mono: var(--font-code);
+
+  /* Semantic Surface & Ink Bindings for Tailwind v4 utilities (bg-*, text-*, border-*) */
+  --color-canvas: var(--bg-canvas);
+  --color-sidebar: var(--bg-sidebar);
+  --color-surface-1: var(--bg-surface-1);
+  --color-surface-2: var(--bg-surface-2);
+  --color-surface-3: var(--bg-surface-3);
+  --color-elevated: var(--bg-elevated);
+  --color-code: var(--bg-code);
+  --color-terminal: var(--bg-terminal);
+
+  --color-ink-primary: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-tertiary: var(--ink-tertiary);
+  --color-ink-muted: var(--ink-muted);
+
+  /* shadcn / Radix Compatibility Mapping */
+  --color-background: var(--bg-canvas);
+  --color-foreground: var(--ink-primary);
+  --color-card: var(--bg-elevated);
+  --color-card-foreground: var(--ink-primary);
+  --color-popover: var(--bg-glass);
+  --color-popover-foreground: var(--ink-primary);
+  --color-primary: var(--accent-solid);
+  --color-primary-foreground: var(--ink-on-accent);
+  --color-secondary: var(--bg-surface-2);
+  --color-secondary-foreground: var(--ink-primary);
+  --color-muted: var(--bg-surface-1);
+  --color-muted-foreground: var(--ink-secondary);
+  --color-accent: var(--bg-hover);
+  --color-accent-foreground: var(--ink-primary);
+  --color-destructive: var(--sem-danger-solid);
+  --color-destructive-foreground: var(--ink-on-accent);
+  --color-border: var(--border-default);
+  --color-input: var(--border-default);
+  --color-ring: var(--accent);
+
+  /* Radius Scale (Concentric Ladder) */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --radius-vessel: 20px;
+}
+
+/* --- Light Theme Baseline (sRGB Hex / rgba Fallbacks + Core Structural Tokens) --- */
+:root {
+  color-scheme: light;
+  background-color: var(--bg-canvas);
+
+  /* --- Default Offline Typography Stacks (5-package bundled per Decision 1B, consumed before hydration) --- */
+  --font-interface:
+    "Geist Variable",
+    "Noto Sans SC Variable",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei UI",
+    "Noto Sans CJK SC",
+    system-ui,
+    sans-serif;
+  --font-response: var(--font-interface);
+  --font-serif:
+    "Newsreader Variable",
+    "Noto Sans SC Variable",
+    "Songti SC",
+    "Noto Serif CJK SC",
+    "SimSun",
+    Georgia,
+    serif;
+  --font-code:
+    "JetBrains Mono Variable",
+    "Noto Sans SC Variable",
+    "Cascadia Mono",
+    "SFMono-Regular",
+    Menlo,
+    Consolas,
+    monospace;
+
+  /* --- Navis Motion CSS Tokens (aligned with lib/motion/presets.ts) --- */
+  --motion-dur-micro: 90ms;
+  --motion-dur-fast: 120ms;
+  --motion-dur-base: 180ms;
+  --motion-dur-panel: 260ms;
+
+  --motion-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --motion-ease-expo: cubic-bezier(0.19, 1, 0.22, 1);
+  --motion-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --motion-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+
+  /* --- Surfaces (sRGB Hex/rgba fallback; OKLCH overrides follow in @supports) --- */
+  --bg-canvas: #FAF8F5;
+  --bg-sidebar: #F2F0EB;
+  --bg-surface-1: #F6F3EF;
+  --bg-surface-2: #EEEBE7;
+  --bg-surface-3: #E5E2DD;
+  --bg-elevated: #FEFEFC;
+  --bg-glass: rgba(253, 252, 250, 0.86);
+  --bg-code: #F3F1ED;
+  --bg-terminal: #F4F2EF;
+
+  /* Chrome Material Default (Opaque Fallback) */
+  --bg-chrome-sidebar: var(--bg-sidebar);
+  --bg-chrome-titlebar: var(--bg-canvas);
+  --backdrop-blur-glass: blur(16px);
+
+  /* Interactive Translucent States */
+  --bg-hover: rgba(23, 20, 17, 0.045);
+  --bg-active: rgba(23, 20, 17, 0.080);
+  --bg-scrim: rgba(23, 20, 17, 0.28);
+
+  /* --- Borders & Specular Rim --- */
+  --border-hairline: rgba(23, 20, 17, 0.065);
+  --border-subtle: rgba(23, 20, 17, 0.095);
+  --border-default: rgba(23, 20, 17, 0.140);
+  --border-strong: rgba(23, 20, 17, 0.220);
+  --border-focus: rgba(15, 100, 117, 0.36);
+  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.90);
+  --specular-popover: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+
+  /* --- Ink Hierarchy --- */
+  --ink-primary: #171411;
+  --ink-secondary: #514E49;
+  --ink-tertiary: #6F6B67;
+  --ink-muted: #878480;
+  --ink-inverse: #FCFBFA;
+  --ink-on-accent: var(--ink-inverse);
+
+  /* --- Signature Brand Accent: Pelagic Teal (深海霁青) --- */
+  --accent: #0F6475;
+  --accent-hover: #0F5563;
+  --accent-solid: #0F6475;
+  --accent-solid-hover: #0F5563;
+  --accent-soft: rgba(15, 100, 117, 0.10);
+  --accent-border: rgba(15, 100, 117, 0.26);
+
+  /* --- 3 Subtle Workspace Identity Indicators --- */
+  --ws-cowork: #A04E28;
+  --ws-cowork-soft: rgba(160, 78, 40, 0.10);
+  --ws-cowork-border: rgba(160, 78, 40, 0.26);
+
+  --ws-k8s: #195D9A;
+  --ws-k8s-soft: rgba(25, 93, 154, 0.10);
+  --ws-k8s-border: rgba(25, 93, 154, 0.26);
+
+  --ws-ssh: #226848;
+  --ws-ssh-soft: rgba(34, 104, 72, 0.10);
+  --ws-ssh-border: rgba(34, 104, 72, 0.26);
+
+  /* --- 5 Strict Ops / HITL Semantic Ramps --- */
+  --sem-success: #216942;
+  --sem-success-solid: #216942;
+  --sem-success-soft: rgba(33, 105, 66, 0.10);
+  --sem-success-border: rgba(33, 105, 66, 0.26);
+
+  --sem-warning: #8E5A14;
+  --sem-warning-solid: #8E5A14;
+  --sem-warning-solid-hover: #7D4D09;
+  --sem-warning-soft: rgba(142, 90, 20, 0.10);
+  --sem-warning-border: rgba(142, 90, 20, 0.28);
+
+  --sem-danger: #A93032;
+  --sem-danger-solid: #A93032;
+  --sem-danger-solid-hover: #952428;
+  --sem-danger-soft: rgba(169, 48, 50, 0.10);
+  --sem-danger-border: rgba(169, 48, 50, 0.28);
+
+  --sem-info: #156580;
+  --sem-info-soft: rgba(21, 101, 128, 0.10);
+  --sem-info-border: rgba(21, 101, 128, 0.26);
+
+  --sem-reasoning: #485A7F;
+  --sem-reasoning-soft: rgba(72, 90, 127, 0.10);
+  --sem-reasoning-border: rgba(72, 90, 127, 0.24);
+
+  /* --- 4-Family Mineral K8s Categories --- */
+  --k8s-infra: #495A69;
+  --k8s-workload: #195D9A;
+  --k8s-state: #8E5A14;
+  --k8s-boundary: #126950;
+
+  /* --- Effort Calibration Scale (Zero Purple) --- */
+  --effort-min: #626A71;
+  --effort-low: #226D5F;
+  --effort-med: #0F6475;
+  --effort-high: #99581C;
+  --effort-max: #A4382B;
+
+  /* --- Diff Highlights --- */
+  --diff-add-bg: rgba(33, 105, 66, 0.10);
+  --diff-del-bg: rgba(169, 48, 50, 0.10);
+
+  /* --- Elevation Shadows (Light: crisp micro-key + soft ambient) --- */
+  --shadow-xs: 0 1px 2px rgba(23, 20, 17, 0.05);
+  --shadow-sm: 0 1px 2px rgba(23, 20, 17, 0.04), 0 4px 12px -2px rgba(23, 20, 17, 0.06);
+  --shadow-md: 0 2px 6px rgba(23, 20, 17, 0.05), 0 12px 28px -4px rgba(23, 20, 17, 0.10);
+  --shadow-lg: 0 4px 12px rgba(23, 20, 17, 0.07), 0 24px 56px -8px rgba(23, 20, 17, 0.16);
+  --shadow-composer-focus: 0 2px 6px rgba(23, 20, 17, 0.05), 0 12px 28px -4px rgba(23, 20, 17, 0.10), 0 0 0 1px var(--border-focus);
+
+  /* --- Legacy Compatibility Aliases (Safe Incremental Migration) --- */
+  --text-primary: var(--ink-primary);
+  --text-secondary: var(--ink-secondary);
+  --text-muted: var(--ink-tertiary);
+  --bg-elevated-hover: var(--bg-surface-1);
+  --bg-popover: var(--bg-glass);
+  --bg-user-bubble: var(--bg-surface-2);
+  --bg-code-header: var(--bg-surface-2);
+  --border-machined: var(--border-subtle);
+  --success: var(--sem-success);
+  --success-soft: var(--sem-success-soft);
+  --warning: var(--sem-warning);
+  --warning-soft: var(--sem-warning-soft);
+  --danger: var(--sem-danger);
+  --danger-soft: var(--sem-danger-soft);
+  --permission-danger-fg: var(--sem-danger);
+  --shadow-composer: var(--shadow-sm);
+  --shadow-popover: var(--shadow-md);
+  --shadow-modal: var(--shadow-lg);
+  --backdrop-scrim: var(--bg-scrim);
+}
+
+/* --- Dark Theme Baseline (sRGB Hex / rgba Fallbacks) --- */
+.dark {
+  color-scheme: dark;
+
+  /* --- Surfaces --- */
+  --bg-canvas: #161513;
+  --bg-sidebar: #100F0D;
+  --bg-surface-1: #1C1B19;
+  --bg-surface-2: #242220;
+  --bg-surface-3: #2D2B29;
+  --bg-elevated: #201F1D;
+  --bg-glass: rgba(30, 29, 27, 0.84);
+  --backdrop-blur-glass: blur(18px);
+  --bg-code: #11100E;
+  --bg-terminal: #0F0E0C;
+
+  /* Interactive Translucent States */
+  --bg-hover: rgba(235, 233, 229, 0.055);
+  --bg-active: rgba(235, 233, 229, 0.095);
+  --bg-scrim: rgba(6, 5, 4, 0.56);
+
+  /* --- Borders & Specular Rim --- */
+  --border-hairline: rgba(235, 233, 229, 0.065);
+  --border-subtle: rgba(235, 233, 229, 0.095);
+  --border-default: rgba(235, 233, 229, 0.145);
+  --border-strong: rgba(235, 233, 229, 0.230);
+  --border-focus: rgba(90, 191, 206, 0.38);
+  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.065);
+  --specular-popover: inset 0 1px 0 rgba(255, 255, 255, 0.095);
+
+  /* --- Ink Hierarchy --- */
+  --ink-primary: #EBE9E5;
+  --ink-secondary: #AFACA7;
+  --ink-tertiary: #8A8782;
+  --ink-muted: #6C6A66;
+  --ink-inverse: #FCFBFA;
+  --ink-on-accent: var(--ink-inverse);
+
+  /* --- Signature Brand Accent: Pelagic Teal --- */
+  --accent: #5ABFCE;
+  --accent-hover: #72CEDC;
+  --accent-solid: #156F80;
+  --accent-solid-hover: #1C7787;
+  --accent-soft: rgba(90, 191, 206, 0.14);
+  --accent-border: rgba(90, 191, 206, 0.30);
+
+  /* --- 3 Subtle Workspace Identity Indicators --- */
+  --ws-cowork: #E8956D;
+  --ws-cowork-soft: rgba(232, 149, 109, 0.14);
+  --ws-cowork-border: rgba(232, 149, 109, 0.30);
+
+  --ws-k8s: #6AAEEC;
+  --ws-k8s-soft: rgba(106, 174, 236, 0.14);
+  --ws-k8s-border: rgba(106, 174, 236, 0.30);
+
+  --ws-ssh: #6BC396;
+  --ws-ssh-soft: rgba(107, 195, 150, 0.14);
+  --ws-ssh-border: rgba(107, 195, 150, 0.30);
+
+  /* --- 5 Strict Ops / HITL Semantic Ramps --- */
+  --sem-success: #6AC48E;
+  --sem-success-solid: #247349;
+  --sem-success-soft: rgba(106, 196, 142, 0.14);
+  --sem-success-border: rgba(106, 196, 142, 0.28);
+
+  --sem-warning: #E7AF59;
+  --sem-warning-solid: #8F5A12;
+  --sem-warning-solid-hover: #9A6215;
+  --sem-warning-soft: rgba(231, 175, 89, 0.14);
+  --sem-warning-border: rgba(231, 175, 89, 0.30);
+
+  --sem-danger: #F37B76;
+  --sem-danger-solid: #B33738;
+  --sem-danger-solid-hover: #C04444;
+  --sem-danger-soft: rgba(243, 123, 118, 0.14);
+  --sem-danger-border: rgba(243, 123, 118, 0.30);
+
+  --sem-info: #58BDDD;
+  --sem-info-soft: rgba(88, 189, 221, 0.14);
+  --sem-info-border: rgba(88, 189, 221, 0.28);
+
+  --sem-reasoning: #9BAED5;
+  --sem-reasoning-soft: rgba(155, 174, 213, 0.14);
+  --sem-reasoning-border: rgba(155, 174, 213, 0.26);
+
+  /* --- 4-Family Mineral K8s Categories --- */
+  --k8s-infra: #98ACBE;
+  --k8s-workload: #6AAEEC;
+  --k8s-state: #E7AD5B;
+  --k8s-boundary: #63C3A1;
+
+  /* --- Effort Calibration Scale (Zero Purple) --- */
+  --effort-min: #909AA2;
+  --effort-low: #65C0AC;
+  --effort-med: #5ABFCE;
+  --effort-high: #F0A764;
+  --effort-max: #F07D68;
+
+  /* --- Diff Highlights --- */
+  --diff-add-bg: rgba(106, 196, 142, 0.13);
+  --diff-del-bg: rgba(243, 123, 118, 0.13);
+
+  /* --- Elevation Shadows --- */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.26), 0 6px 18px -4px rgba(0, 0, 0, 0.38);
+  --shadow-md: 0 2px 6px rgba(0, 0, 0, 0.30), 0 14px 36px -6px rgba(0, 0, 0, 0.54);
+  --shadow-lg: 0 4px 14px rgba(0, 0, 0, 0.36), 0 28px 68px -10px rgba(0, 0, 0, 0.70);
+  --shadow-composer-focus: 0 2px 6px rgba(0, 0, 0, 0.28), 0 14px 36px -6px rgba(0, 0, 0, 0.52), 0 0 0 1px var(--border-focus);
+
+  /* Legacy Alias Overrides */
+  --bg-elevated-hover: var(--bg-surface-2);
+}
+
+/* --- Progressive OKLCH Color Space Enhancement (Strict sRGB-Gamut Verified) --- */
+@supports (color: oklch(0 0 0)) {
+  :root {
+    --bg-canvas: oklch(0.980 0.005 85);
+    --bg-sidebar: oklch(0.955 0.007 85);
+    --bg-surface-1: oklch(0.966 0.006 85);
+    --bg-surface-2: oklch(0.942 0.007 85);
+    --bg-surface-3: oklch(0.914 0.008 85);
+    --bg-elevated: oklch(0.996 0.002 85);
+    --bg-glass: oklch(0.992 0.003 85 / 0.86);
+    --bg-code: oklch(0.958 0.006 85);
+    --bg-terminal: oklch(0.962 0.005 85);
+
+    --bg-hover: oklch(0.195 0.007 75 / 0.045);
+    --bg-active: oklch(0.195 0.007 75 / 0.080);
+    --bg-scrim: oklch(0.195 0.007 75 / 0.28);
+
+    --border-hairline: oklch(0.195 0.007 75 / 0.065);
+    --border-subtle: oklch(0.195 0.007 75 / 0.095);
+    --border-default: oklch(0.195 0.007 75 / 0.140);
+    --border-strong: oklch(0.195 0.007 75 / 0.220);
+    --border-focus: oklch(0.465 0.078 215 / 0.36);
+    --specular-top: inset 0 1px 0 oklch(1 0 0 / 0.90);
+    --specular-popover: inset 0 1px 0 oklch(1 0 0 / 0.95);
+
+    --ink-primary: oklch(0.195 0.007 75);
+    --ink-secondary: oklch(0.425 0.009 75);
+    --ink-tertiary: oklch(0.530 0.008 75);
+    --ink-muted: oklch(0.615 0.007 75);
+    --ink-inverse: oklch(0.988 0.002 85);
+
+    --accent: oklch(0.465 0.078 215);
+    --accent-hover: oklch(0.415 0.068 215);
+    --accent-solid: oklch(0.465 0.078 215);
+    --accent-solid-hover: oklch(0.415 0.068 215);
+    --accent-soft: oklch(0.465 0.078 215 / 0.10);
+    --accent-border: oklch(0.465 0.078 215 / 0.26);
+
+    --ws-cowork: oklch(0.520 0.120 44);
+    --ws-cowork-soft: oklch(0.520 0.120 44 / 0.10);
+    --ws-cowork-border: oklch(0.520 0.120 44 / 0.26);
+
+    --ws-k8s: oklch(0.470 0.118 250);
+    --ws-k8s-soft: oklch(0.470 0.118 250 / 0.10);
+    --ws-k8s-border: oklch(0.470 0.118 250 / 0.26);
+
+    --ws-ssh: oklch(0.465 0.088 160);
+    --ws-ssh-soft: oklch(0.465 0.088 160 / 0.10);
+    --ws-ssh-border: oklch(0.465 0.088 160 / 0.26);
+
+    --sem-success: oklch(0.465 0.095 156);
+    --sem-success-solid: oklch(0.465 0.095 156);
+    --sem-success-soft: oklch(0.465 0.095 156 / 0.10);
+    --sem-success-border: oklch(0.465 0.095 156 / 0.26);
+
+    --sem-warning: oklch(0.515 0.105 68);
+    --sem-warning-solid: oklch(0.515 0.105 68);
+    --sem-warning-solid-hover: oklch(0.465 0.098 68);
+    --sem-warning-soft: oklch(0.515 0.105 68 / 0.10);
+    --sem-warning-border: oklch(0.515 0.105 68 / 0.28);
+
+    --sem-danger: oklch(0.495 0.158 24);
+    --sem-danger-solid: oklch(0.495 0.158 24);
+    --sem-danger-solid-hover: oklch(0.445 0.148 24);
+    --sem-danger-soft: oklch(0.495 0.158 24 / 0.10);
+    --sem-danger-border: oklch(0.495 0.158 24 / 0.28);
+
+    --sem-info: oklch(0.475 0.084 226);
+    --sem-info-soft: oklch(0.475 0.084 226 / 0.10);
+    --sem-info-border: oklch(0.475 0.084 226 / 0.26);
+
+    --sem-reasoning: oklch(0.470 0.064 264);
+    --sem-reasoning-soft: oklch(0.470 0.064 264 / 0.10);
+    --sem-reasoning-border: oklch(0.470 0.064 264 / 0.24);
+
+    --k8s-infra: oklch(0.460 0.032 245);
+    --k8s-workload: oklch(0.470 0.118 250);
+    --k8s-state: oklch(0.515 0.105 68);
+    --k8s-boundary: oklch(0.465 0.088 168);
+
+    --effort-min: oklch(0.520 0.014 245);
+    --effort-low: oklch(0.485 0.076 178);
+    --effort-med: oklch(0.465 0.078 215);
+    --effort-high: oklch(0.525 0.112 58);
+    --effort-max: oklch(0.495 0.145 30);
+
+    --diff-add-bg: oklch(0.465 0.095 156 / 0.10);
+    --diff-del-bg: oklch(0.495 0.158 24 / 0.10);
+
+    --shadow-xs: 0 1px 2px oklch(0.195 0.007 75 / 0.05);
+    --shadow-sm: 0 1px 2px oklch(0.195 0.007 75 / 0.04), 0 4px 12px -2px oklch(0.195 0.007 75 / 0.06);
+    --shadow-md: 0 2px 6px oklch(0.195 0.007 75 / 0.05), 0 12px 28px -4px oklch(0.195 0.007 75 / 0.10);
+    --shadow-lg: 0 4px 12px oklch(0.195 0.007 75 / 0.07), 0 24px 56px -8px oklch(0.195 0.007 75 / 0.16);
+    --shadow-composer-focus: 0 2px 6px oklch(0.195 0.007 75 / 0.05), 0 12px 28px -4px oklch(0.195 0.007 75 / 0.10), 0 0 0 1px var(--border-focus);
+  }
+
+  .dark {
+    --bg-canvas: oklch(0.196 0.004 75);
+    --bg-sidebar: oklch(0.168 0.004 75);
+    --bg-surface-1: oklch(0.222 0.004 75);
+    --bg-surface-2: oklch(0.254 0.005 75);
+    --bg-surface-3: oklch(0.292 0.005 75);
+    --bg-elevated: oklch(0.238 0.004 75);
+    --bg-glass: oklch(0.228 0.004 75 / 0.84);
+    --bg-code: oklch(0.174 0.004 75);
+    --bg-terminal: oklch(0.164 0.004 75);
+
+    --bg-hover: oklch(0.935 0.006 85 / 0.055);
+    --bg-active: oklch(0.935 0.006 85 / 0.095);
+    --bg-scrim: oklch(0.080 0.003 75 / 0.56);
+
+    --border-hairline: oklch(0.935 0.006 85 / 0.065);
+    --border-subtle: oklch(0.935 0.006 85 / 0.095);
+    --border-default: oklch(0.935 0.006 85 / 0.145);
+    --border-strong: oklch(0.935 0.006 85 / 0.230);
+    --border-focus: oklch(0.750 0.096 208 / 0.38);
+    --specular-top: inset 0 1px 0 oklch(1 0 0 / 0.065);
+    --specular-popover: inset 0 1px 0 oklch(1 0 0 / 0.095);
+
+    --ink-primary: oklch(0.935 0.006 85);
+    --ink-secondary: oklch(0.745 0.008 80);
+    --ink-tertiary: oklch(0.625 0.008 80);
+    --ink-muted: oklch(0.525 0.007 80);
+    --ink-inverse: oklch(0.988 0.002 85);
+
+    --accent: oklch(0.750 0.096 208);
+    --accent-hover: oklch(0.800 0.090 208);
+    --accent-solid: oklch(0.500 0.082 214);
+    --accent-solid-hover: oklch(0.525 0.084 213);
+    --accent-soft: oklch(0.750 0.096 208 / 0.14);
+    --accent-border: oklch(0.750 0.096 208 / 0.30);
+
+    --ws-cowork: oklch(0.745 0.115 46);
+    --ws-cowork-soft: oklch(0.745 0.115 46 / 0.14);
+    --ws-cowork-border: oklch(0.745 0.115 46 / 0.30);
+
+    --ws-k8s: oklch(0.730 0.115 248);
+    --ws-k8s-soft: oklch(0.730 0.115 248 / 0.14);
+    --ws-k8s-border: oklch(0.730 0.115 248 / 0.30);
+
+    --ws-ssh: oklch(0.750 0.108 160);
+    --ws-ssh-soft: oklch(0.750 0.108 160 / 0.14);
+    --ws-ssh-border: oklch(0.750 0.108 160 / 0.30);
+
+    --sem-success: oklch(0.750 0.118 156);
+    --sem-success-solid: oklch(0.495 0.102 156);
+    --sem-success-soft: oklch(0.750 0.118 156 / 0.14);
+    --sem-success-border: oklch(0.750 0.118 156 / 0.28);
+
+    --sem-warning: oklch(0.790 0.122 76);
+    --sem-warning-solid: oklch(0.515 0.106 68);
+    --sem-warning-solid-hover: oklch(0.545 0.112 68);
+    --sem-warning-soft: oklch(0.790 0.122 76 / 0.14);
+    --sem-warning-border: oklch(0.790 0.122 76 / 0.30);
+
+    --sem-danger: oklch(0.720 0.148 24);
+    --sem-danger-solid: oklch(0.520 0.160 24);
+    --sem-danger-solid-hover: oklch(0.560 0.160 24);
+    --sem-danger-soft: oklch(0.720 0.148 24 / 0.14);
+    --sem-danger-border: oklch(0.720 0.148 24 / 0.30);
+
+    --sem-info: oklch(0.750 0.104 222);
+    --sem-info-soft: oklch(0.750 0.104 222 / 0.14);
+    --sem-info-border: oklch(0.750 0.104 222 / 0.28);
+
+    --sem-reasoning: oklch(0.750 0.060 264);
+    --sem-reasoning-soft: oklch(0.750 0.060 264 / 0.14);
+    --sem-reasoning-border: oklch(0.750 0.060 264 / 0.26);
+
+    --k8s-infra: oklch(0.735 0.035 245);
+    --k8s-workload: oklch(0.730 0.115 248);
+    --k8s-state: oklch(0.785 0.120 74);
+    --k8s-boundary: oklch(0.750 0.105 168);
+
+    --effort-min: oklch(0.680 0.016 245);
+    --effort-low: oklch(0.745 0.092 178);
+    --effort-med: oklch(0.750 0.096 208);
+    --effort-high: oklch(0.785 0.120 62);
+    --effort-max: oklch(0.715 0.145 32);
+
+    --diff-add-bg: oklch(0.750 0.118 156 / 0.13);
+    --diff-del-bg: oklch(0.720 0.148 24 / 0.13);
+
+    --shadow-xs: 0 1px 2px oklch(0 0 0 / 0.28);
+    --shadow-sm: 0 1px 2px oklch(0 0 0 / 0.26), 0 6px 18px -4px oklch(0 0 0 / 0.38);
+    --shadow-md: 0 2px 6px oklch(0 0 0 / 0.30), 0 14px 36px -6px oklch(0 0 0 / 0.54);
+    --shadow-lg: 0 4px 14px oklch(0 0 0 / 0.36), 0 28px 68px -10px oklch(0 0 0 / 0.70);
+    --shadow-composer-focus: 0 2px 6px oklch(0 0 0 / 0.28), 0 14px 36px -6px oklch(0 0 0 / 0.52), 0 0 0 1px var(--border-focus);
+  }
+}
+
+/* --- Dual-Density Mode CSS Contract (§6.3) --- */
+[data-density="editorial"] {
+  --density-row-h: 34px;
+  --density-control-h: 32px;
+  --density-cell-px: 14px;
+  --density-cell-py: 10px;
+  --density-card-pad: 16px;
+  --density-section-gap: 20px;
+  --density-font-body: 14.5px;
+}
+
+[data-density="compact"] {
+  --density-row-h: 30px;
+  --density-control-h: 28px;
+  --density-cell-px: 10px;
+  --density-cell-py: 5px;
+  --density-card-pad: 12px;
+  --density-section-gap: 12px;
+  --density-font-body: 12.5px;
+}
+
+/* --- Native Electron Window Material Hooks (Mica / Vibrancy · R15 Specificity-Safe) --- */
+/*
+ * Cascade & Specificity Guarantee (resolves R15):
+ * 1. `body` stays `background-color: transparent` so `:root` (`html`) is the single source of truth
+ *    for opaque (`var(--bg-canvas)`) vs translucent (`transparent`) root backing.
+ * 2. Every translucent material rule uses `:root:where(...)` -> exact specificity (0, 1, 0), matching
+ *    `:root` (0, 1, 0) so source order activates Mica/Vibrancy (and Dark overrides Light), while NEVER
+ *    accumulating (0, 2, 1) / (0, 3, 1) specificity that could defeat reduced-transparency overrides.
+ * 3. Translucent rules are ALSO explicitly opt-in gated by BOTH `@media (prefers-reduced-transparency: no-preference)`
+ *    AND `[data-window-focused="true"]:not([data-reduce-transparency="true"])`: unfocused windows,
+ *    OS reduced-transparency, or app solid-mode immediately drop back to opaque `:root` defaults.
+ * 4. Explicit solid overrides use strictly higher specificity `(0, 1, 1)` / `(0, 2, 0)` as defense-in-depth,
+ *    and additionally convert `--bg-glass` -> `var(--bg-elevated)` & `--backdrop-blur-glass: none`.
+ */
+body {
+  background-color: transparent;
+}
+
+@media (prefers-reduced-transparency: no-preference) {
+  :root:where(
+    [data-window-material="mica"][data-window-focused="true"]:not([data-reduce-transparency="true"])
+  ) {
+    background-color: transparent;
+    --bg-chrome-sidebar: oklch(0.955 0.007 85 / 0.72);
+    --bg-chrome-titlebar: oklch(0.980 0.005 85 / 0.80);
+  }
+  :root:where(
+    .dark[data-window-material="mica"][data-window-focused="true"]:not([data-reduce-transparency="true"])
+  ) {
+    background-color: transparent;
+    --bg-chrome-sidebar: oklch(0.168 0.004 75 / 0.74);
+    --bg-chrome-titlebar: oklch(0.196 0.004 75 / 0.82);
+  }
+  :root:where(
+    [data-window-material="vibrancy"][data-window-focused="true"]:not([data-reduce-transparency="true"])
+  ) {
+    background-color: transparent;
+    --bg-chrome-sidebar: oklch(0.955 0.007 85 / 0.62);
+    --bg-chrome-titlebar: oklch(0.980 0.005 85 / 0.78);
+  }
+  :root:where(
+    .dark[data-window-material="vibrancy"][data-window-focused="true"]:not([data-reduce-transparency="true"])
+  ) {
+    background-color: transparent;
+    --bg-chrome-sidebar: oklch(0.168 0.004 75 / 0.64);
+    --bg-chrome-titlebar: oklch(0.196 0.004 75 / 0.80);
+  }
+}
+
+/* Unconditional opaque fallback when OS or app reduces transparency (specificity (0,1,1) / (0,2,0) > (0,1,0)) */
+@media (prefers-reduced-transparency: reduce) {
+  :root:is(html),
+  :root.dark {
+    background-color: var(--bg-canvas);
+    --bg-chrome-sidebar: var(--bg-sidebar);
+    --bg-chrome-titlebar: var(--bg-canvas);
+    --bg-glass: var(--bg-elevated);
+    --backdrop-blur-glass: none;
+  }
+}
+
+:root[data-reduce-transparency="true"] {
+  background-color: var(--bg-canvas);
+  --bg-chrome-sidebar: var(--bg-sidebar);
+  --bg-chrome-titlebar: var(--bg-canvas);
+  --bg-glass: var(--bg-elevated);
+  --backdrop-blur-glass: none;
+}

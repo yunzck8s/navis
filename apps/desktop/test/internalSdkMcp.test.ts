@@ -293,6 +293,33 @@ describe("In-process SdkMcpHost & Cowork internal servers bridged via agentRunti
       })) as { result: { isError?: boolean } };
       expect(blockedRes.result.isError).toBe(true);
 
+      const denyHostRequest = async (name: string, target: string) => {
+        const pending = mgr.handleSessionMcpMessage(session.id, "cowork", {
+          jsonrpc: "2.0",
+          id: 99,
+          method: "tools/call",
+          params: { name, arguments: { path: target } },
+        });
+        const [card] = mgr.listPendingApprovals().approvals;
+        expect(card.toolName).toBe(`mcp__cowork__${name}`);
+        const decision = {
+          approvalId: card.id,
+          decision: "deny" as const,
+          reason: "operator denied",
+        };
+        expect(await mgr.decideApproval(decision)).toMatchObject({ ok: true });
+        await expect(pending).resolves.toMatchObject({
+          result: { content: [{ text: expect.stringContaining(decision.reason) }] },
+        });
+        expect(await mgr.decideApproval(decision)).toMatchObject({
+          ok: false,
+          code: "already_resolved",
+        });
+        expect(mgr.getSession(session.id)?.pendingApprovals).toBe(0);
+        return card.id;
+      };
+      const deniedDirectory = await denyHostRequest("request_cowork_directory", repoDir);
+      expect(mgr.getSession(session.id)?.mounts).toHaveLength(0);
       const dirPromise = mgr.handleSessionMcpMessage(session.id, "cowork", {
         jsonrpc: "2.0",
         id: 13,
@@ -326,6 +353,8 @@ describe("In-process SdkMcpHost & Cowork internal servers bridged via agentRunti
 
       // 6. allow_cowork_file_delete upgrades rw mount -> rwd on approval and notifies worker update_mounts
       const targetInRepo = path.join(JSON.parse(dirRes.result.content[0].text).hostPath, "old.txt");
+      const deniedDelete = await denyHostRequest("allow_cowork_file_delete", targetInRepo);
+      expect(mgr.getSession(session.id)?.mounts[0].mode).toBe("rw");
       const delPromise = mgr.handleSessionMcpMessage(session.id, "cowork", {
         jsonrpc: "2.0",
         id: 15,
@@ -349,6 +378,14 @@ describe("In-process SdkMcpHost & Cowork internal servers bridged via agentRunti
       const delRes = await delPromise;
       expect(delRes.result.content[0].text).toContain('"mode":"rwd"');
       expect(mgr.getSession(session.id)?.mounts[0].mode).toBe("rwd");
+      expect(mgr.getSession(session.id)?.pendingApprovals).toBe(0);
+      expect(mgr.listPendingApprovals().approvals).toEqual([]);
+      expect(events.filter((e) => e.type === "approval.resolved")).toMatchObject([
+        { approvalId: deniedDirectory, outcome: "rejected", reason: "operator denied" },
+        { approvalId: pendingDir!.id, outcome: "approved" },
+        { approvalId: deniedDelete, outcome: "rejected", reason: "operator denied" },
+        { approvalId: pendingRwd!.id, outcome: "approved" },
+      ]);
       expect(
         agentSent.some(
           (m) => m.type === "update_mounts" && m.mounts[0]?.mode === "rwd",
@@ -424,6 +461,26 @@ describe("In-process SdkMcpHost & Cowork internal servers bridged via agentRunti
       // Reload still works cleanly
       expect(mgr.reloadMcpServer(extSrv.id).status).toBe("starting");
       expect(mcpSent.some((m) => m.type === "reload_server")).toBe(true);
+
+      // Closing a session while a host tool is waiting must settle its card.
+      const closing = mgr.handleSessionMcpMessage(session.id, "cowork", {
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: {
+          name: "request_cowork_directory",
+          arguments: { path: pickedDir, mode: "rw" },
+        },
+      });
+      const [pendingClose] = mgr.listPendingApprovals().approvals;
+      expect(pendingClose).toBeDefined();
+      await mgr.deleteSession(session.id);
+      await expect(closing).resolves.toMatchObject({
+        result: { content: [{ text: expect.stringContaining("会话已关闭") }] },
+      });
+      expect(events.filter(
+        (e) => e.type === "approval.resolved" && e.approvalId === pendingClose.id,
+      )).toMatchObject([{ outcome: "cancelled" }]);
     } finally {
       mgr.dispose();
       opsDaemon.stop();

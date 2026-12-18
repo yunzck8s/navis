@@ -11,6 +11,11 @@ import type {
 } from "./navisUIMessage";
 import { isToolCallDenied } from "./sessionChatRegistry";
 
+export function isDiagnosticSnapshotAttachmentPath(pathOrName: string): boolean {
+  const normalized = pathOrName.replace(/\\/g, "/").replace(/^\/+/, "");
+  return /^uploads\/\.context\/[^/]+\.json$/i.test(normalized) || /^\.context\/[^/]+\.json$/i.test(normalized);
+}
+
 function buildAttachmentFileParts(
   sessionId: string,
   attachmentNames: readonly string[] | undefined,
@@ -22,7 +27,7 @@ function buildAttachmentFileParts(
   );
   return attachmentNames.map((name) => {
     const meta = uploadMap.get(name);
-    const rel = meta?.relativePath ?? name;
+    const rel = meta?.relativePath ?? name.replace(/^uploads\//, "");
     return {
       type: "file" as const,
       mediaType: meta?.mimeType || guessMimeFromFilename(name),
@@ -47,7 +52,7 @@ function guessMimeFromFilename(name: string): string {
 /**
  * Hydrates a persisted `CoworkSession` timeline into AI SDK v7 `NavisUIMessage[]`.
  * Preserves chronological part order (reasoning, tools, text, sources, subagents, errors)
- * so both `useChat` and Navis's Claude Desktop `TurnStatus` render identically on reload.
+ * so both `useChat` and Navis's `TurnStatus` render identically on reload & tree switches.
  */
 export function timelineToUIMessages(
   session: CoworkSession,
@@ -60,23 +65,50 @@ export function timelineToUIMessages(
       .map((a) => [a.toolCallId!, a] as const),
   );
 
+  let turnId: string | undefined;
   let currentAssistant: NavisUIMessage | null = null;
 
-  const ensureAssistant = (fallbackId: string, timestamp?: string): NavisUIMessage => {
+  const ensureAssistant = (
+    fallbackId: string,
+    timestamp?: string,
+  ): NavisUIMessage => {
     if (!currentAssistant) {
       currentAssistant = {
         id: `asst-${fallbackId}`,
         role: "assistant",
         parts: [],
-        metadata: timestamp ? { timestamp } : undefined,
+        metadata: {
+          ...(timestamp ? { timestamp } : {}),
+          timelineEntryId: fallbackId,
+        },
       };
       result.push(currentAssistant);
     }
     return currentAssistant;
   };
 
+  // A turn may be interrupted or persisted before turn_done arrives.
+  const finishDeliveries = () => {
+    if (!turnId) return;
+    const presentedPaths = session.presentedByTurn?.[turnId];
+    if (presentedPaths) {
+      const outputs = session.outputs.filter((file) =>
+        presentedPaths.includes(file.relativePath),
+      );
+      if (outputs.length)
+        ensureAssistant(turnId).parts.push({
+          type: "data-artifact",
+          id: "session-outputs",
+          data: { outputs, presentedPaths },
+        });
+    }
+    turnId = undefined;
+  };
+
   for (const entry of session.timeline) {
     if (entry.kind === "user") {
+      finishDeliveries();
+      turnId = entry.id;
       currentAssistant = null;
       const fileParts = buildAttachmentFileParts(
         session.id,
@@ -86,10 +118,7 @@ export function timelineToUIMessages(
       result.push({
         id: entry.id,
         role: "user",
-        parts: [
-          { type: "text", text: entry.text },
-          ...fileParts,
-        ],
+        parts: [{ type: "text", text: entry.text }, ...fileParts],
         metadata: {
           timestamp: entry.timestamp,
           timelineEntryId: entry.id,
@@ -266,18 +295,18 @@ export function timelineToUIMessages(
         isError: entry.isError,
       };
       asst.metadata = doneMeta;
-      // Attach session outputs as an artifact card if outputs exist on the final turn
+      finishDeliveries();
       currentAssistant = null;
     }
   }
 
+  finishDeliveries();
   return result;
 }
 
 /**
  * Converts an assistant `NavisUIMessage`'s ordered parts back into `TimelineEntry[]`
- * so Navis's 1:1 Claude Desktop `TurnStatusGroup` and `classifyTurnNarration`
- * operate directly on `useChat` streaming state.
+ * so `TurnStatusGroup` and `classifyTurnNarration` operate directly on `useChat` streaming state.
  */
 export function uiMessageToTurnEntries(
   message: NavisUIMessage,
@@ -321,7 +350,8 @@ export function uiMessageToTurnEntries(
     }
 
     if (part.type === "dynamic-tool") {
-      let status: Extract<TimelineEntry, { kind: "tool" }>["status"] = "running";
+      let status: Extract<TimelineEntry, { kind: "tool" }>["status"] =
+        "running";
       let output: string | undefined;
       let isError: boolean | undefined;
 

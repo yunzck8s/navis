@@ -8,7 +8,7 @@ import type {
   NavisSubagentData,
   NavisUIMessage,
 } from "./navisUIMessage";
-import { isToolCallDenied } from "./sessionChatRegistry";
+import { isToolCallDenied, markToolCallDenied } from "./sessionChatRegistry";
 
 export interface NavisTransportSendBody {
   attachments?: string[];
@@ -17,6 +17,15 @@ export interface NavisTransportSendBody {
   editAndResend?: boolean;
   onReplayRejected?: (reason: string) => void;
   timelineEntryId?: string;
+  /** Temporary model/effort override for `cowork.regenerateTurn` (R10). */
+  profileId?: string;
+  model?: string;
+  effort?: ThinkingEffortLevel;
+  /** R11: Next-turn handshake for `NavisQueueCoordinator` (`cowork.dispatchNextQueued`). */
+  dispatchQueued?: {
+    expectedItemId: string;
+    turnId: string;
+  };
 }
 
 type NavisChunk = UIMessageChunk<NavisMessageMetadata, NavisDataParts>;
@@ -55,7 +64,7 @@ function extractLatestUserPrompt(messages: NavisUIMessage[]): {
 /**
  * Custom AI SDK v7 `ChatTransport` bridging `@ai-sdk/react`'s `useChat` / `Chat`
  * to Electron Preload EIPC (`cowork.sendMessage` / `cowork.regenerateTurn` /
- * `cowork.editAndResend` / `coworkEventBus`).
+ * `cowork.editAndResend` / `cowork.dispatchNextQueued` / `coworkEventBus`).
  *
  * Subscribes synchronously BEFORE invoking IPC so synchronous or immediate
  * worker/test events are never missed, and maintains single-stream 3-channel
@@ -73,8 +82,9 @@ export class ElectronIpcChatTransport
   private createEventToChunkStream(
     chatId: string,
     abortSignal: AbortSignal | undefined,
-    dispatchIpc: () => Promise<{ ok: boolean }>,
+    dispatchIpc: () => Promise<{ ok: boolean; error?: string; reason?: string }>,
     skipInitialStart = false,
+    expectedTurnId?: string,
   ): ReadableStream<NavisChunk> {
     return new ReadableStream<NavisChunk>({
       start: (controller) => {
@@ -85,6 +95,7 @@ export class ElectronIpcChatTransport
         let openReasoningStartedAt: string | null = null;
         const runningTools: Array<{ toolCallId: string; toolName: string }> =
           [];
+        const deliveries = new Set<string>();
         const subagents = new Map<string, NavisSubagentData>();
         const startedAtFallback = new Date().toISOString();
 
@@ -178,6 +189,7 @@ export class ElectronIpcChatTransport
 
         const handleEvent = (ev: CoworkEvent) => {
           if (closed) return;
+          if (expectedTurnId && ev.turnId && ev.turnId !== expectedTurnId) return;
           switch (ev.type) {
             case "session.init": {
               enqueue({
@@ -266,6 +278,12 @@ export class ElectronIpcChatTransport
               }
               break;
             }
+            case "approval.resolved": {
+              if (ev.outcome === "rejected" && ev.toolCallId) {
+                markToolCallDenied(chatId, ev.toolCallId);
+              }
+              break;
+            }
             case "tool.result": {
               closeOpenReasoning(ev.timestamp);
               closeOpenText();
@@ -324,6 +342,7 @@ export class ElectronIpcChatTransport
                 title: ev.title,
                 description: ev.description,
                 role: ev.role,
+                provider: ev.provider,
                 model: ev.model,
                 effort: ev.effort,
                 parentToolCallId: ev.parentToolCallId,
@@ -394,21 +413,22 @@ export class ElectronIpcChatTransport
                 const updated: NavisSubagentData = {
                   ...prev,
                   status: ev.status,
-                  summary: ev.summary,
+                  summary: ev.summary ?? prev.summary,
                   steps: prev.steps?.map((st) =>
                     st.status === "running"
                       ? {
                           ...st,
-                          status:
-                            ev.status === "error"
-                              ? ("error" as const)
-                              : ("done" as const),
+                          status: ev.status,
                         }
                       : st,
                   ),
                   durationMs: elapsed,
                   toolCount: ev.toolCount ?? prev.toolCount,
                   tokens: ev.tokens ?? prev.tokens,
+                  costUsd: ev.costUsd ?? prev.costUsd,
+                  truncated: ev.truncated ?? (ev.status === "truncated" ? true : prev.truncated),
+                  incomplete: ev.incomplete ?? (ev.status === "truncated" ? true : prev.incomplete),
+                  stopReason: ev.stopReason ?? prev.stopReason,
                 };
                 subagents.set(ev.taskId, updated);
                 enqueue({
@@ -420,13 +440,16 @@ export class ElectronIpcChatTransport
               break;
             }
             case "output.updated": {
-              if (ev.outputs.length > 0 || (ev.presentedPaths?.length ?? 0) > 0) {
+              if (ev.presentedPaths?.length) {
+                for (const path of ev.presentedPaths) deliveries.add(path);
                 enqueue({
                   type: "data-artifact",
                   id: "session-outputs",
                   data: {
-                    outputs: ev.outputs,
-                    presentedPaths: ev.presentedPaths,
+                    outputs: ev.outputs.filter((file) =>
+                      deliveries.has(file.relativePath),
+                    ),
+                    presentedPaths: [...deliveries],
                   },
                 });
               }
@@ -448,9 +471,10 @@ export class ElectronIpcChatTransport
             case "turn.done": {
               closeOpenReasoning(ev.timestamp);
               closeOpenText();
+              const failed = ev.isError || ev.status === "failed";
               enqueue({
                 type: "finish",
-                finishReason: ev.isError ? "error" : "stop",
+                finishReason: failed ? "error" : "stop",
                 messageMetadata: {
                   timestamp: ev.timestamp,
                   durationMs: ev.durationMs,
@@ -461,7 +485,7 @@ export class ElectronIpcChatTransport
                   cacheReadTokens: ev.cacheReadTokens,
                   contextWindow: ev.contextWindow,
                   model: ev.model,
-                  isError: ev.isError,
+                  isError: failed,
                 },
               });
               cleanup(unsubscribe, removeAbort);
@@ -525,22 +549,43 @@ export class ElectronIpcChatTransport
     const replay = async (request: () => Promise<{ ok: boolean }>) => {
       try {
         const result = await request();
-        if (!result.ok) extra.onReplayRejected?.("无法重新发送，请检查会话与模型配置");
+        if (!result.ok)
+          extra.onReplayRejected?.("无法重新发送，请检查会话与模型配置");
         return result;
       } catch (error) {
-        extra.onReplayRejected?.(error instanceof Error ? error.message : String(error));
+        extra.onReplayRejected?.(
+          error instanceof Error ? error.message : String(error),
+        );
         throw error;
       }
     };
 
+    if (extra.dispatchQueued) {
+      const { expectedItemId, turnId } = extra.dispatchQueued;
+      return this.createEventToChunkStream(
+        sid,
+        options.abortSignal,
+        () => api.cowork.dispatchNextQueued({ sessionId: sid, expectedItemId, turnId }),
+        false,
+        turnId,
+      );
+    }
+
     if (options.trigger === "regenerate-message") {
       return this.createEventToChunkStream(sid, options.abortSignal, () =>
-        replay(() => api.cowork.regenerateTurn({
-          fromTimelineEntryId: extra.timelineEntryId ?? extractLatestUserPrompt(options.messages).timelineEntryId,
-          sessionId: sid,
-          thinkingEnabled: extra.thinkingEnabled,
-          thinkingEffort: extra.thinkingEffort,
-        })),
+        replay(() =>
+          api.cowork.regenerateTurn({
+            fromTimelineEntryId:
+              extra.timelineEntryId ??
+              extractLatestUserPrompt(options.messages).timelineEntryId,
+            sessionId: sid,
+            thinkingEnabled: extra.thinkingEnabled,
+            thinkingEffort: extra.thinkingEffort,
+            ...(extra.profileId ? { profileId: extra.profileId } : {}),
+            ...(extra.model ? { model: extra.model } : {}),
+            ...(extra.effort ? { effort: extra.effort } : {}),
+          }),
+        ),
       );
     }
 
@@ -551,14 +596,20 @@ export class ElectronIpcChatTransport
 
     if (extra.editAndResend) {
       return this.createEventToChunkStream(sid, options.abortSignal, () =>
-        replay(() => api.cowork.editAndResend({
-          sessionId: sid,
-          entryId: extra.timelineEntryId ?? timelineEntryId ?? options.messageId ?? "",
-          text,
-          attachments: effectiveAttachments,
-          thinkingEnabled: extra.thinkingEnabled,
-          thinkingEffort: extra.thinkingEffort,
-        })),
+        replay(() =>
+          api.cowork.editAndResend({
+            sessionId: sid,
+            entryId:
+              extra.timelineEntryId ??
+              timelineEntryId ??
+              options.messageId ??
+              "",
+            text,
+            attachments: effectiveAttachments,
+            thinkingEnabled: extra.thinkingEnabled,
+            thinkingEffort: extra.thinkingEffort,
+          }),
+        ),
       );
     }
 

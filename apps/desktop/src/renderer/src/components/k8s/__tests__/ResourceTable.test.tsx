@@ -8,10 +8,12 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { navisToast } from "../../../lib/feedback/toast";
 import { useK8sStore } from "../../../store/useK8sStore";
-import { useToastStore } from "../../../store/useToastStore";
+import { NavisToaster } from "../../ui/NavisToaster";
 import {
   parseFractionRatio,
   parseK8sQuantity,
@@ -102,7 +104,9 @@ beforeEach(() => {
     disconnect() {}
   };
 
-  useToastStore.getState().clear();
+  act(() => {
+    navisToast.dismiss();
+  });
   useK8sStore.setState({
     clusters: [
       {
@@ -138,8 +142,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  act(() => {
+    navisToast.dismiss();
+  });
   cleanup();
-  useToastStore.getState().clear();
   HTMLElement.prototype.getBoundingClientRect = origGetBoundingClientRect;
   globalThis.ResizeObserver = origResizeObserver;
   vi.restoreAllMocks();
@@ -383,16 +389,19 @@ describe("ResourceTable", () => {
     ingRender.unmount();
   });
 
-  it("uses single-row non-wrapping toolbar with merged Export dropdown and highlights mutated rows", () => {
+  it("uses single-row non-wrapping toolbar with merged Export dropdown and highlights mutated rows", async () => {
     const pods = makePods(4);
     render(
-      <ResourceTable
-        clusterId="cls-1"
-        gvr="v1/pods"
-        tabId="tab-pods"
-        title="Pods"
-        items={pods}
-      />,
+      <>
+        <NavisToaster />
+        <ResourceTable
+          clusterId="cls-1"
+          gvr="v1/pods"
+          tabId="tab-pods"
+          title="Pods"
+          items={pods}
+        />
+      </>,
     );
 
     const toolbar = screen.getByTestId("k8s-table-toolbar");
@@ -419,9 +428,13 @@ describe("ResourceTable", () => {
     expect(createObjectUrl).toHaveBeenCalledTimes(1);
     expect(clickSpy).toHaveBeenCalledTimes(1);
     expect(revokeObjectUrl).toHaveBeenCalledTimes(1);
-    expect(
-      useToastStore.getState().toasts.some((t) => t.title === "已导出 CSV"),
-    ).toBe(true);
+
+    const toastList = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>("[data-sonner-toaster]");
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+    expect(await within(toastList).findByText("已导出 CSV")).toBeInTheDocument();
 
     // Mutated row highlight
     act(() => {
@@ -451,13 +464,16 @@ describe("ResourceTable", () => {
     try {
       const pods = makePods(3);
       render(
-        <ResourceTable
-          clusterId="cls-1"
-          gvr="v1/pods"
-          tabId="tab-pods"
-          title="Pods"
-          items={pods}
-        />,
+        <>
+          <NavisToaster />
+          <ResourceTable
+            clusterId="cls-1"
+            gvr="v1/pods"
+            tabId="tab-pods"
+            title="Pods"
+            items={pods}
+          />
+        </>,
       );
 
       const checkboxes = screen.getAllByRole("checkbox");
@@ -473,10 +489,18 @@ describe("ResourceTable", () => {
         expect(screen.getByTestId("confirm-dialog-error")).toBeInTheDocument();
       });
 
-      // Exactly ONE aggregated summary toast (not 2 separate toasts)
-      const toasts = useToastStore.getState().toasts;
-      expect(toasts).toHaveLength(1);
-      expect(toasts[0].title).toContain("部分删除失败");
+      // Exactly ONE aggregated summary toast (in-place update via semantic dedup ID)
+      const toastList = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>("[data-sonner-toaster]");
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      });
+      expect(
+        await within(toastList).findByText(/部分删除失败/),
+      ).toBeInTheDocument();
+      expect(
+        toastList.querySelectorAll("[data-sonner-toast]"),
+      ).toHaveLength(1);
 
       // Succeeded row deselected, failed row stays selected
       expect(screen.getByText("已选 1 项")).toBeInTheDocument();
@@ -637,13 +661,16 @@ describe("ResourceTable", () => {
       ];
 
       render(
-        <ResourceTable
-          clusterId="cls-1"
-          gvr="apps/v1/deployments"
-          tabId="tab-deps"
-          title="Deployments"
-          items={deployments}
-        />,
+        <>
+          <NavisToaster />
+          <ResourceTable
+            clusterId="cls-1"
+            gvr="apps/v1/deployments"
+            tabId="tab-deps"
+            title="Deployments"
+            items={deployments}
+          />
+        </>,
       );
 
       // Right-click first deployment row -> opens Portal context menu in document.body
@@ -675,9 +702,17 @@ describe("ResourceTable", () => {
         expect(executeAction).toHaveBeenCalledTimes(2);
       });
 
-      const toasts = useToastStore.getState().toasts;
-      expect(toasts).toHaveLength(1);
-      expect(toasts[0].title).toContain("已重启 2 项资源");
+      const toastList = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>("[data-sonner-toaster]");
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      });
+      expect(
+        await within(toastList).findByText(/已重启 2 项资源/),
+      ).toBeInTheDocument();
+      expect(
+        toastList.querySelectorAll("[data-sonner-toast]"),
+      ).toHaveLength(1);
     } finally {
       (window as unknown as { navis?: unknown }).navis = origNavis;
     }

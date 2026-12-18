@@ -245,6 +245,7 @@ function createMockNavisApi(opts?: {
       ]),
       createSession: vi.fn(async () => mockSession),
       getSession: vi.fn(async () => mockSession),
+      renameSession: vi.fn(async () => undefined),
       deleteSession: vi.fn(async () => ({ ok: true })),
       sendMessage: vi.fn(async () => ({ ok: true })),
       interruptSession: vi.fn(async () => ({ ok: true })),
@@ -270,7 +271,10 @@ function createMockNavisApi(opts?: {
       regenerateTurn: vi.fn(async () => ({ ok: true })),
       editAndResend: vi.fn(async () => ({ ok: true })),
       steerMessage: vi.fn(async () => ({ ok: true, delivered: true })),
+      listBackgroundTasks: vi.fn(async () => []),
+      stopBackgroundTask: vi.fn(async () => ({ ok: true })),
       stopSubagent: vi.fn(async () => ({ ok: true })),
+      workspaceDiff: vi.fn(async () => ""),
       listOutputs: vi.fn(async () => mockSession.outputs),
       readOutputPreview: vi.fn(async () => ({
         relativePath: "audit-report.md",
@@ -288,6 +292,41 @@ function createMockNavisApi(opts?: {
       })),
       searchTranscripts: vi.fn(async () => []),
       compactSession: compactSpy,
+      enqueueFollowUp: vi.fn(async ({ sessionId, itemId, text, attachments }) => {
+        const timestamp = new Date().toISOString();
+        const followUp = [
+          ...(useAppStore.getState().queueBySession[sessionId]?.followUp ?? []),
+          { id: itemId, text, attachments, status: "queued" as const, createdAt: timestamp },
+        ];
+        eventListener?.({
+          type: "queue.updated", sessionId, timestamp, steering: [], followUp,
+          paused: false, unwinding: false, canResume: true, readyForDispatch: false,
+        });
+        return { ok: true, items: followUp };
+      }),
+      dispatchNextQueued: vi.fn(async () => ({ ok: false, reason: "LEGACY_RUNTIME_UNSUPPORTED" })),
+      reorderQueue: vi.fn(async () => ({ ok: false, code: "LEGACY_RUNTIME_UNSUPPORTED" })),
+      updateQueued: vi.fn(async () => ({ ok: false, code: "LEGACY_RUNTIME_UNSUPPORTED" })),
+      promoteQueuedToSteer: vi.fn(async () => ({ ok: false, code: "LEGACY_RUNTIME_UNSUPPORTED" })),
+      resumeQueue: vi.fn(async () => ({ ok: false, code: "LEGACY_RUNTIME_UNSUPPORTED" })),
+      removeQueued: vi.fn(async () => ({ ok: false, code: "LEGACY_RUNTIME_UNSUPPORTED" })),
+      getContextSnapshot: vi.fn(async () => ({
+        contextWindow: 0,
+        totalTokens: 0,
+        percent: 0,
+        breakdown: { systemAndRules: 0, history: 0, toolCache: 0, reasoning: 0 },
+        loadedAgentsFiles: [],
+        activeSkills: [],
+        compactionAnchors: [],
+      })),
+      getSessionTree: vi.fn(async (req) => ({
+        sessionId: req.sessionId,
+        activeLeafId: null,
+        branchCount: 0,
+        nodes: [],
+      })),
+      navigateBranch: vi.fn(async () => ({ ok: false, activeLeafId: null })),
+      forkSession: vi.fn(async () => ({ ok: false })),
       onEvent: (cb) => {
         eventListener = cb;
         return () => {
@@ -841,7 +880,65 @@ describe("getConfiguredProfiles pure filter", () => {
   });
 });
 
+async function openDemoSession() {
+  fireEvent.click(await screen.findByTitle("Q4 运维审计"));
+  await waitFor(() => expect(useAppStore.getState().activeSessionId).toBe("cw-demo-1"));
+}
+
 describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
+  it("starts without selecting history and stages new tasks locally until the first send", async () => {
+    const { api } = createMockNavisApi({ hasConfiguredModel: true });
+    window.navis = api;
+    render(<App />);
+    await screen.findByTitle("Q4 运维审计");
+    expect(api.cowork.getSession).not.toHaveBeenCalled();
+    expect(useAppStore.getState().activeSessionId).toBeNull();
+    for (let i = 0; i < 20; i++) fireEvent.click(screen.getByTestId("new-session-btn"));
+    await act(async () => {
+      const store = useAppStore.getState();
+      await store.setSessionModel("anthropic", "custom");
+      await store.addFolderMount("/repo", "ro");
+      await store.uploadFiles(["/repo/example.txt"]);
+    });
+    expect(api.cowork.createSession).not.toHaveBeenCalled();
+    expect(api.cowork.uploadFiles).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draftSession.uploads[0].name).toBe("example.txt");
+    expect(useAppStore.getState().draftSession.mounts[0].mode).toBe("ro");
+    expect(useAppStore.getState().draftSession.model).toBe("custom");
+    await act(async () => {
+      await useAppStore.getState().removeUploadedFile("", "example.txt");
+      await useAppStore.getState().prepareSessionForSend("分析日志");
+    });
+    expect(api.cowork.createSession).toHaveBeenCalledTimes(1);
+    expect(api.cowork.addFolderMount).toHaveBeenCalledWith(expect.objectContaining({ hostPath: "/repo", mode: "ro" }));
+    expect(useAppStore.getState().activeSession?.timeline.at(-1)?.kind).toBe("user");
+  });
+
+  it("keeps the draft after attachment failure and never routes stale approvals to the homepage", async () => {
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    window.navis = api;
+    render(<App />);
+    await screen.findByTitle("Q4 运维审计");
+    await act(async () => {
+      const store = useAppStore.getState();
+      await store.uploadFiles(["/repo/missing.log"]);
+      await store.sendMessage("查看日志", ["missing.log"]);
+      emit({
+        type: "dialog.requested", sessionId: "cw-demo-1", timestamp: new Date().toISOString(),
+        dialog: {
+          sessionId: "cw-demo-1", id: "other-dialog", requestId: "request",
+          title: "历史任务问题", prompt: "选择历史任务格式", options: [],
+          allowCustomText: true, multiSelect: false, createdAt: new Date().toISOString(),
+        },
+      });
+    });
+    expect(api.cowork.sendMessage).not.toHaveBeenCalled();
+    expect(api.cowork.deleteSession).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().activeSession).toBeNull();
+    expect(useAppStore.getState().draftSession.uploads[0].name).toBe("missing.log");
+    expect(screen.queryByText("选择历史任务格式")).not.toBeInTheDocument();
+  });
+
   it("renders Chinese Claude-style shell, default-collapsed inspector, configured-only model picker, HITL cards, Ctrl+K, Settings, and views", async () => {
     const { api, emit, decideSpy, answerDialogSpy } = createMockNavisApi({
       hasConfiguredModel: true,
@@ -850,6 +947,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     window.navis = api;
 
     render(<App />);
+    await openDemoSession();
 
     // 1. Greeting, centered composer, subtle roadmap line, zero VM Sandbox chrome
     await waitFor(() => {
@@ -1048,8 +1146,11 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       return created;
     });
 
+    const settings = await api.settings.get();
+    api.settings.get = vi.fn(async () => ({ ...settings, autoOpenOutputs: true }));
     window.navis = api;
     render(<App />);
+    await openDemoSession();
 
     fireEvent.click(await screen.findByTestId("nav-skills-mcp"));
     expect(await screen.findByTestId("mcp-empty-state")).toBeInTheDocument();
@@ -1139,6 +1240,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
 
     window.navis = api;
     render(<App />);
+    await openDemoSession();
 
     // 1. Top-left Cowork / K8s / SSH workspace icon switcher
     expect(await screen.findByTestId("workspace-mode-switcher")).toBeInTheDocument();
@@ -1152,14 +1254,16 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(screen.getByTestId("ssh-connection-center")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("nav-mode-cowork"));
 
-    // 2. Borderless editorial suggestions list + shuffle
+    // 2. Context-aware editorial suggestions list + shuffle
     const sugBox = screen.getByTestId("cowork-suggestions");
-    expect(sugBox).toHaveTextContent("为你推荐");
-    expect(sugBox).toHaveTextContent("以只读模式审计当前工作区的安全边界与依赖风险");
+    expect(sugBox).toHaveTextContent("基于当前工作区上下文推荐");
+    expect(sugBox).toHaveTextContent("梳理 infra-config 架构风险");
+    expect(sugBox).toHaveTextContent("只读检查项目风险");
     fireEvent.click(screen.getByTestId("shuffle-suggestions-btn"));
-    expect(sugBox).toHaveTextContent("创建一个每日早间系统健康巡检定时任务");
+    fireEvent.click(screen.getByTestId("shuffle-suggestions-btn"));
+    expect(sugBox).toHaveTextContent("设计每日巡检");
 
-    // 3. Codex Power Slider + Two-View Morph Model Picker + 5-Tier Colors + Stream + Lightning
+    // 3. Slimmed zero-canvas Codex Power Slider + Two-View Morph Model Picker
     const modelTrigger = screen.getByTestId("model-picker-trigger");
     expect(modelTrigger).toHaveTextContent("claude-sonnet-4-5");
     expect(screen.getByTestId("active-effort-badge")).toHaveTextContent("高思考");
@@ -1170,60 +1274,41 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     const sliderRail = screen.getByTestId("effort-slider-rail");
     expect(sliderRail).toBeInTheDocument();
     expect(sliderRail).toHaveAttribute("data-effort", "high");
-    expect(screen.getByTestId("codex-transmission-stream")).toHaveAttribute(
-      "data-tier",
-      "high",
-    );
+    expect(sliderRail.querySelectorAll("canvas")).toHaveLength(0);
     expect(
       screen.queryByTestId("codex-lightning-canvas"),
     ).not.toBeInTheDocument();
 
-    // Clicking max stop activates Max/Ultra state + lightning canvas + thumb bolt + radial particle burst
+    // Clicking max stop activates Max/Ultra state without legacy WebGL/canvas/particles
     fireEvent.click(screen.getByTestId("effort-stop-max"));
     expect(screen.getByTestId("active-effort-badge")).toHaveTextContent(
       "极限思考",
     );
     expect(sliderRail).toHaveAttribute("data-effort", "max");
     expect(sliderRail).toHaveAttribute("data-highlighted", "true");
-    expect(screen.getByTestId("codex-transmission-stream")).toHaveAttribute(
-      "data-tier",
-      "max",
-    );
-    expect(screen.getByTestId("codex-lightning-canvas")).toBeInTheDocument();
-    expect(screen.getByTestId("codex-thumb-bolt")).toBeInTheDocument();
-    expect(screen.getByTestId("codex-max-burst")).toBeInTheDocument();
+    expect(screen.getByTestId("effort-slider-thumb")).toBeInTheDocument();
+    expect(sliderRail.querySelectorAll("canvas")).toHaveLength(0);
 
-    // Keyboard ArrowLeft steps down from max -> high (unmounts lightning, switches stream tier)
+    // Keyboard ArrowLeft steps down from max -> high
     fireEvent.keyDown(sliderRail, { key: "ArrowLeft" });
     expect(screen.getByTestId("active-effort-badge")).toHaveTextContent(
       "高思考",
     );
     expect(sliderRail).toHaveAttribute("data-effort", "high");
-    expect(
-      screen.queryByTestId("codex-lightning-canvas"),
-    ).not.toBeInTheDocument();
-    expect(screen.getByTestId("codex-transmission-stream")).toHaveAttribute(
-      "data-tier",
-      "high",
-    );
+    expect(sliderRail).toHaveAttribute("data-highlighted", "false");
 
-    // Toggle thinking off -> badge becomes "常规" & stream unmounts; clicking low stop re-enables
+    // Toggle thinking off -> badge becomes "常规"; clicking low stop re-enables
     fireEvent.click(screen.getByTestId("thinking-enabled-toggle"));
     expect(screen.getByTestId("active-effort-badge")).toHaveTextContent("常规");
     expect(sliderRail).toHaveAttribute("data-effort", "off");
-    expect(
-      screen.queryByTestId("codex-transmission-stream"),
-    ).not.toBeInTheDocument();
+    expect(sliderRail).toHaveAttribute("data-disabled", "true");
 
     fireEvent.click(screen.getByTestId("effort-stop-low"));
     expect(screen.getByTestId("active-effort-badge")).toHaveTextContent(
       "低思考",
     );
     expect(sliderRail).toHaveAttribute("data-effort", "low");
-    expect(screen.getByTestId("codex-transmission-stream")).toHaveAttribute(
-      "data-tier",
-      "low",
-    );
+    expect(sliderRail).toHaveAttribute("data-disabled", "false");
 
     // Click header toggle to morph to advanced model list, select model, and morph back
     fireEvent.click(screen.getByTestId("model-picker-view-toggle"));
@@ -1403,7 +1488,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(preview).toHaveTextContent("跨供应商直连");
 
     // Toggle Layer 2 Role Overrides on
-    const layer2Switch = screen.getByLabelText("启用按角色覆写子 Agent 模型");
+    const layer2Switch = screen.getByLabelText("启用按角色覆写子智能体 模型");
     fireEvent.click(layer2Switch);
     await waitFor(() => expect(screen.getByTestId("role-overrides-grid")).toBeInTheDocument());
   });
@@ -1413,6 +1498,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -1474,7 +1560,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     const toggle = screen.getByTestId("turn-status-toggle");
     expect(group).toHaveAttribute("data-state", "busy");
     expect(toggle).toHaveAttribute("data-expanded", "false");
-    expect(toggle).toHaveTextContent("正在调度子代理 · Review");
+    expect(toggle).toHaveTextContent("正在调度子智能体 · Review");
 
     fireEvent.click(toggle);
     await waitFor(() =>
@@ -1525,6 +1611,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -1553,7 +1640,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(timeline).not.toHaveTextContent("MiniMax-M4");
   });
 
-  it("optimistically dismisses approval card and flips timeline tool status awaiting_approval -> running", async () => {
+  it("keeps approval card mounted while pending and flips timeline tool status on approval.resolved (R06)", async () => {
     const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     let resolveDecide!: (v: { ok: boolean }) => void;
     api.approval.decide = vi.fn(
@@ -1565,6 +1652,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -1592,6 +1680,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
           id: "apr-ws-1",
           sessionId: "cw-demo-1",
           requestId: "req-ws-1",
+          toolCallId: "tl-ws-1",
           kind: "can_use_tool",
           toolName: "WebSearch",
           title: "确认检索网页",
@@ -1607,13 +1696,11 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(await screen.findByTestId("approval-card-apr-ws-1")).toBeInTheDocument();
     expect(timeline).toHaveTextContent("等待审批");
 
-    fireEvent.click(screen.getByText("允许本次"));
+    fireEvent.click(screen.getByTestId("approval-allow-btn-apr-ws-1"));
 
-    // Optimistic update: card disappears and TurnStatus returns to busy without waiting badge
-    expect(screen.queryByTestId("approval-card-apr-ws-1")).not.toBeInTheDocument();
-    expect(screen.getByTestId("turn-status-group")).toHaveAttribute("data-state", "busy");
-    expect(timeline).toHaveTextContent("正在检索网页");
-    expect(timeline).not.toHaveTextContent("等待审批");
+    // R06: No optimistic dismissal — card stays mounted while awaiting backend approval.resolved
+    expect(screen.getByTestId("approval-card-apr-ws-1")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-allow-btn-apr-ws-1")).toBeDisabled();
 
     await act(async () => {
       resolveDecide({ ok: true });
@@ -1623,6 +1710,24 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       decision: "allow",
       reason: undefined,
     });
+    expect(screen.getByTestId("approval-card-apr-ws-1")).toBeInTheDocument();
+
+    // Authoritative approval.resolved dismisses card and flips tool awaiting_approval -> running
+    act(() => {
+      emit({
+        type: "approval.resolved",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:13:02.000Z",
+        approvalId: "apr-ws-1",
+        toolCallId: "tl-ws-1",
+        outcome: "approved",
+      });
+    });
+
+    expect(screen.queryByTestId("approval-card-apr-ws-1")).not.toBeInTheDocument();
+    expect(screen.getByTestId("turn-status-group")).toHaveAttribute("data-state", "busy");
+    expect(timeline).toHaveTextContent("正在检索网页");
+    expect(timeline).not.toHaveTextContent("等待审批");
   });
 
   it("renders TurnStatusGroup auto-collapse, ApprovalCard keyboard shortcuts, MessageActions visibility, and CodeBlock wrap toggle", async () => {
@@ -1630,6 +1735,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -1664,7 +1770,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(group).toHaveAttribute("data-state", "busy");
     expect(toggle).toHaveTextContent("正在读取网页");
 
-    // 2. ApprovalCard keyboard shortcuts: `1` allows, `Escape` denies
+    // 2. ApprovalCard centralized shortcuts (R13): bare `1` is abolished; `Mod+Enter` allows, `Escape` denies after 220ms handoff lock
     act(() => {
       emit({
         type: "approval.requested",
@@ -1685,7 +1791,10 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       });
     });
     expect(await screen.findByTestId("approval-card-apr-kb-1")).toBeInTheDocument();
+    // Bare `1` must NOT trigger approval decision anymore (R13)
     fireEvent.keyDown(window, { key: "1" });
+    expect(api.approval.decide).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Enter", ctrlKey: true });
     await waitFor(() =>
       expect(api.approval.decide).toHaveBeenCalledWith({
         approvalId: "apr-kb-1",
@@ -1695,6 +1804,13 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     );
 
     act(() => {
+      emit({
+        type: "approval.resolved",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-14T13:30:02.500Z",
+        approvalId: "apr-kb-1",
+        outcome: "approved",
+      });
       emit({
         type: "approval.requested",
         sessionId: "cw-demo-1",
@@ -1714,6 +1830,10 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       });
     });
     expect(await screen.findByTestId("approval-card-apr-kb-2")).toBeInTheDocument();
+    // Wait for global 220ms handoffLockUntil to unlock before denying next card
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 240));
+    });
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() =>
       expect(api.approval.decide).toHaveBeenCalledWith({
@@ -1804,6 +1924,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -1963,6 +2084,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -2094,6 +2216,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -2190,6 +2313,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
     render(<App />);
+    await openDemoSession();
     const composer = await screen.findByTestId("cowork-composer");
     fireEvent.change(composer, { target: { value: "检查集群" } });
     fireEvent.click(screen.getByTestId("cowork-send-btn"));
@@ -2235,6 +2359,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -2346,6 +2471,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -2379,6 +2505,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -2439,8 +2566,17 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     expect(await screen.findByTestId("approval-card-apr-deny-1")).toBeInTheDocument();
     fireEvent.click(screen.getByText("拒绝"));
 
-    // Subsequent error tool.result MUST NOT overwrite "denied" back to "error"
+    // R06: Authoritative approval.resolved(rejected) marks tool as denied, and
+    // subsequent error tool.result MUST NOT overwrite "denied" back to "error"
     act(() => {
+      emit({
+        type: "approval.resolved",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T10:00:01.800Z",
+        approvalId: "apr-deny-1",
+        toolCallId: "tl-deny-1",
+        outcome: "rejected",
+      });
       emit({
         type: "tool.result",
         sessionId: "cw-demo-1",
@@ -2515,6 +2651,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(screen.getByTestId("cowork-empty-stage")).toBeInTheDocument(),
     );
@@ -2555,6 +2692,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
           toolName: "Bash",
           title: "确认执行 Bash 命令",
           summary: "echo hi",
+          riskReason: "询问模式下执行命令前需要确认",
           input: { command: "echo hi" },
           riskLevel: "low",
           createdAt: "2026-12-16T12:00:01.000Z",
@@ -2566,9 +2704,10 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       await screen.findByTestId("approval-card-apr-guard-1"),
     ).toBeInTheDocument();
 
-    // Open Settings modal -> global hotkeys (`1` / `Escape`) MUST NOT fire approval.decide!
+    // Open Settings modal -> global hotkeys (`Mod+Enter` / `1` / `Escape`) MUST NOT fire approval.decide!
     fireEvent.click(screen.getByTestId("open-settings-btn"));
     expect(await screen.findByTestId("settings-modal")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Enter", ctrlKey: true });
     fireEvent.keyDown(window, { key: "1" });
     fireEvent.keyDown(window, { key: "Escape" });
     expect(api.approval.decide).not.toHaveBeenCalled();
@@ -2579,11 +2718,16 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     );
 
     // Inline JSON parameter editor -> forwards updatedInput on Allow
+    expect(screen.getByText("本会话允许此命令")).toBeInTheDocument();
+    expect(screen.getByText("询问模式下执行命令前需要确认")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("approval-edit-input-toggle"));
+    expect(screen.queryByText("本会话允许此命令")).not.toBeInTheDocument();
     fireEvent.change(screen.getByTestId("approval-edit-input-textarea"), {
       target: { value: '{"command":"echo safe"}' },
     });
-    fireEvent.click(screen.getByText("允许本次"));
+    const allowBtn = screen.getByTestId("approval-allow-btn-apr-guard-1");
+    expect(allowBtn).toHaveTextContent("以修改参数允许本次");
+    fireEvent.click(allowBtn);
 
     await waitFor(() =>
       expect(api.approval.decide).toHaveBeenCalledWith({
@@ -2595,10 +2739,74 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     );
   });
 
-  it("sends only the queued snapshot and preserves later draft text and uploads", async () => {
+  it("keeps the draft and attachment on an unacknowledged enqueue and advances only on the Worker offer", async () => {
     const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    vi.mocked(api.cowork.enqueueFollowUp).mockResolvedValueOnce({ ok: false, error: "queue unavailable" });
+    const dispatch = vi.mocked(api.cowork.dispatchNextQueued).mockResolvedValue({ ok: true });
     window.navis = api;
     render(<App />);
+    await openDemoSession();
+    const sessionId = "cw-demo-1";
+    const timestamp = new Date().toISOString();
+    const send = (value: string) => fireEvent.change(screen.getByTestId("cowork-composer"), { target: { value } });
+    const enqueue = () => fireEvent.click(screen.getByTestId("cowork-queue-btn"));
+    send("first");
+    fireEvent.click(screen.getByTestId("cowork-send-btn"));
+    await waitFor(() => expect(api.cowork.sendMessage).toHaveBeenCalledTimes(1));
+    send("next");
+    const composer = screen.getByTestId("cowork-composer");
+    fireEvent.paste(composer, {
+      clipboardData: { files: [new File(["x"], "paste.png", { type: "image/png" })] },
+    });
+    await waitFor(() => expect(api.cowork.uploadPastedFile).toHaveBeenCalled());
+    await act(async () => { enqueue(); });
+    expect(composer).toHaveValue("next");
+    expect(useAppStore.getState().queueBySession[sessionId]).toBeUndefined();
+    await act(async () => { enqueue(); });
+    expect(composer).toHaveValue("");
+    send("last");
+    await act(async () => { enqueue(); });
+    const [next, last] = useAppStore.getState().queueBySession[sessionId]!.followUp;
+    expect(next).toMatchObject({ text: "next", attachments: ["paste.png"] });
+    expect(last).toMatchObject({ text: "last", attachments: [] });
+    expect(api.cowork.enqueueFollowUp).toHaveBeenNthCalledWith(2, {
+      sessionId, itemId: next!.id, text: "next", attachments: ["paste.png"],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    const offer = (followUp: NonNullable<typeof next>[]) => emit({
+      type: "queue.updated", sessionId, timestamp, steering: [], followUp,
+      paused: false, unwinding: false, canResume: true, readyForDispatch: true,
+    });
+    act(() => {
+      emit({ type: "turn.done", sessionId, timestamp, status: "completed" });
+      // Both offers arrive before the SDK drains the last turn.
+      offer([next!, last!]);
+      offer([next!, last!]);
+    });
+    await waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+    expect(dispatch.mock.calls[0]![0].expectedItemId).toBe(next!.id);
+    const turnId = dispatch.mock.calls[0]![0].turnId;
+    act(() => {
+      emit({ type: "queue.started", sessionId, timestamp, turnId, entryId: next!.id, text: next!.text });
+      emit({ type: "text.delta", sessionId, timestamp, turnId, delta: "second answer" });
+      emit({ type: "turn.done", sessionId, timestamp, turnId, status: "completed" });
+      offer([last!]);
+    });
+    await waitFor(() => expect(dispatch).toHaveBeenCalledTimes(2));
+    expect(dispatch.mock.calls[1]![0].expectedItemId).toBe(last!.id);
+    expect(dispatch.mock.calls[1]![0].turnId).not.toBe(turnId);
+    expect(api.cowork.sendMessage).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      emit({ type: "turn.done", sessionId, timestamp, status: "completed" });
+    });
+  });
+
+  it("snapshots queued payload separately from later draft/uploads and dispatches via coordinator handshake (R11)", async () => {
+    const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    vi.mocked(api.cowork.dispatchNextQueued).mockResolvedValue({ ok: true });
+    window.navis = api;
+    render(<App />);
+    await openDemoSession();
     const input = await screen.findByTestId("cowork-composer");
     await waitFor(() => expect(useAppStore.getState().initialized).toBe(true));
     fireEvent.change(input, { target: { value: "first" } });
@@ -2611,6 +2819,11 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       clipboardData: { files: [new File(["x"], "paste.png", { type: "image/png" })] },
     });
     await waitFor(() => expect(api.cowork.uploadPastedFile).toHaveBeenCalledTimes(1));
+
+    const queuedItem = useAppStore.getState().queueBySession["cw-demo-1"]?.followUp[0];
+    expect(queuedItem?.text).toBe("queued");
+    expect(queuedItem?.attachments).toEqual([]);
+
     const finish = () => emit({
       type: "turn.done",
       sessionId: "cw-demo-1",
@@ -2619,12 +2832,28 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       isError: false,
     });
     act(finish);
-    await waitFor(() => expect(api.cowork.sendMessage).toHaveBeenCalledTimes(2));
-    expect(api.cowork.sendMessage).toHaveBeenLastCalledWith(
-      expect.objectContaining({ text: "queued", attachments: [] }),
+
+    // R11: No legacy renderer setTimeout auto-dispatches sendMessage on turn.done
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    expect(api.cowork.sendMessage).toHaveBeenCalledTimes(1);
+
+    // Coordinator-driven dispatchNextQueued sends only the queued item snapshot
+    await act(async () => {
+      await useAppStore.getState().dispatchNextQueued("cw-demo-1", queuedItem!.id);
+    });
+    await waitFor(() =>
+      expect(api.cowork.dispatchNextQueued).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: "cw-demo-1",
+          expectedItemId: queuedItem!.id,
+        }),
+      ),
     );
     expect(screen.getByTestId("cowork-composer")).toHaveValue("draft");
     act(finish);
+
     fireEvent.click(screen.getByTestId("cowork-send-btn"));
     await waitFor(() => expect(api.cowork.sendMessage).toHaveBeenLastCalledWith(
       expect.objectContaining({ text: "draft", attachments: ["paste.png"] }),
@@ -2632,22 +2861,29 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     act(finish);
   });
 
-  it("waits for steering acknowledgement before automatically sending a queued message", async () => {
+  it("promotes queued item to steer via coordinator RPC without legacy auto-dispatch on turn.done (R11)", async () => {
     const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
-    let acknowledge!: (result: { ok: boolean; delivered: boolean }) => void;
-    vi.mocked(api.cowork.steerMessage).mockImplementationOnce(
+    let acknowledge!: (result: { ok: boolean; items?: [] }) => void;
+    vi.mocked(api.cowork.promoteQueuedToSteer).mockImplementationOnce(
       () => new Promise((resolve) => { acknowledge = resolve; }),
     );
     window.navis = api;
     render(<App />);
+    await openDemoSession();
     await waitFor(() => expect(useAppStore.getState().initialized).toBe(true));
     fireEvent.change(screen.getByTestId("cowork-composer"), { target: { value: "first" } });
     fireEvent.click(screen.getByTestId("cowork-send-btn"));
     fireEvent.change(screen.getByTestId("cowork-composer"), { target: { value: "queued" } });
     fireEvent.click(screen.getByTestId("cowork-queue-btn"));
-    const steer = screen.getByLabelText("立即补充指令");
+    const queuedItem = useAppStore.getState().queueBySession["cw-demo-1"]?.followUp[0];
+    expect(queuedItem).toBeDefined();
+
+    const steer = screen.getByTestId("queue-promote-steer-btn");
     fireEvent.click(steer);
-    expect(steer).toBeDisabled();
+    expect(api.cowork.promoteQueuedToSteer).toHaveBeenCalledWith({
+      sessionId: "cw-demo-1",
+      itemId: queuedItem!.id,
+    });
     act(() => emit({
       type: "turn.done",
       sessionId: "cw-demo-1",
@@ -2656,24 +2892,37 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       isError: false,
     }));
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      acknowledge({ ok: true, delivered: true });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      acknowledge({ ok: true, items: [] });
     });
-    expect(screen.queryByTestId("composer-queue-bar")).toBeNull();
+    await waitFor(() =>
+      expect(screen.queryByTestId("composer-queue-bar")).toBeNull(),
+    );
     expect(api.cowork.sendMessage).toHaveBeenCalledTimes(1);
   });
 
-  it("dequeues for the originating session after leaving Cowork", async () => {
+  it("keeps originating session queue intact after leaving Cowork and dispatches via coordinator handshake (R11)", async () => {
     const { api, emit } = createMockNavisApi({ hasConfiguredModel: true });
+    vi.mocked(api.cowork.dispatchNextQueued).mockResolvedValue({ ok: true });
     window.navis = api;
     render(<App />);
+    await openDemoSession();
     await waitFor(() => expect(useAppStore.getState().initialized).toBe(true));
     fireEvent.change(screen.getByTestId("cowork-composer"), { target: { value: "first" } });
     fireEvent.click(screen.getByTestId("cowork-send-btn"));
     fireEvent.change(screen.getByTestId("cowork-composer"), { target: { value: "queued" } });
     fireEvent.click(screen.getByTestId("cowork-queue-btn"));
+    const queuedItem = useAppStore.getState().queueBySession["cw-demo-1"]?.followUp[0];
+    expect(queuedItem).toBeDefined();
+
     act(() => useAppStore.getState().setActiveView("skills-mcp"));
-    expect(screen.queryByTestId("cowork-composer")).toBeNull();
+    expect(screen.getByTestId("cowork-workspace-keepalive")).toHaveAttribute(
+      "data-workspace-active",
+      "false",
+    );
+    expect(screen.getByTestId("cowork-workspace-keepalive")).toHaveAttribute(
+      "inert",
+    );
     const finish = () => emit({
       type: "turn.done",
       sessionId: "cw-demo-1",
@@ -2682,9 +2931,25 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
       isError: false,
     });
     act(finish);
-    await waitFor(() => expect(api.cowork.sendMessage).toHaveBeenLastCalledWith(
-      expect.objectContaining({ sessionId: "cw-demo-1", text: "queued" }),
-    ));
+
+    // R11: Leaving Cowork + turn.done does not trigger legacy auto-send
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    expect(api.cowork.sendMessage).toHaveBeenCalledTimes(1);
+
+    // Coordinator handshake dispatches queued item for originating session even while Cowork is inactive
+    await act(async () => {
+      await useAppStore.getState().dispatchNextQueued("cw-demo-1", queuedItem!.id);
+    });
+    await waitFor(() =>
+      expect(api.cowork.dispatchNextQueued).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: "cw-demo-1",
+          expectedItemId: queuedItem!.id,
+        }),
+      ),
+    );
     act(finish);
   });
 
@@ -2693,6 +2958,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     (window as unknown as { navis: NavisPreloadApi }).navis = api;
 
     render(<App />);
+    await openDemoSession();
     await waitFor(() =>
       expect(useAppStore.getState().initialized).toBe(true),
     );
@@ -2810,6 +3076,45 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
         delta: "重新生成结论：Ingress 与 CoreDNS 均正常。",
       });
       emit({
+        type: "session.tree.updated",
+        sessionId: "cw-demo-1",
+        timestamp: "2026-12-16T12:02:01.000Z",
+        activeLeafId: "asst-branch-2",
+        branchCount: 2,
+        nodes: [
+          {
+            id: "msg-steer-1",
+            parentId: null,
+            type: "message",
+            role: "user",
+            preview: "请优先排查 ingress",
+            timestamp: "2026-12-16T12:00:59.000Z",
+            children: ["asst-branch-1", "asst-branch-2"],
+            isActiveBranch: true,
+          },
+          {
+            id: "asst-branch-1",
+            parentId: "msg-steer-1",
+            type: "message",
+            role: "assistant",
+            preview: "初步结论：Ingress 正常。",
+            timestamp: "2026-12-16T12:01:02.000Z",
+            children: [],
+            isActiveBranch: false,
+          },
+          {
+            id: "asst-branch-2",
+            parentId: "msg-steer-1",
+            type: "message",
+            role: "assistant",
+            preview: "重新生成结论：Ingress 与 CoreDNS 均正常。",
+            timestamp: "2026-12-16T12:02:02.000Z",
+            children: [],
+            isActiveBranch: true,
+          },
+        ],
+      });
+      emit({
         type: "turn.done",
         sessionId: "cw-demo-1",
         timestamp: "2026-12-16T12:02:02.000Z",
@@ -2822,7 +3127,7 @@ describe("Navis Cowork Chinese Claude-style UI smoke tests", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("cowork-timeline")).toHaveTextContent("2 of 2");
+      expect(screen.getByTestId("assistant-branch-nav")).toHaveTextContent("2 / 2");
     });
     // Legacy turns have aggregate usage but no last-request footprint.
     expect(screen.getByTestId("composer-context-gauge")).toHaveTextContent("用量");

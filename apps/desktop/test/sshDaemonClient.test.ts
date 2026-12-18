@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { EIPC_CHANNELS } from "@navis/ipc-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseSshError } from "../src/renderer/src/lib/sshError.js";
@@ -179,8 +182,13 @@ describe("SshBridge", () => {
       failed: {},
     }));
     const emitHolder: { fn: ((ev: unknown) => void) | null } = { fn: null };
+    const diagWorkspaceDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "navis-ssh-daemon-diag-"),
+    );
     const sendMessage = vi.fn(
-      async (_req: { sessionId: string; text: string }) => ({ ok: true }),
+      async (_req: { sessionId: string; text: string; attachments?: string[] }) => ({
+        ok: true,
+      }),
     );
 
     const bridge = new SshBridge({
@@ -206,7 +214,10 @@ describe("SshBridge", () => {
         },
       } as unknown as ConstructorParameters<typeof SshBridge>[0]["opsDaemon"],
       cowork: {
-        createSession: vi.fn(async () => ({ id: "sess-ssh-diag-1" })),
+        createSession: vi.fn(async () => ({
+          id: "sess-ssh-diag-1",
+          workspaceDir: diagWorkspaceDir,
+        })),
         getSession: vi.fn(async () => null),
         sendMessage,
       } as unknown as ConstructorParameters<typeof SshBridge>[0]["cowork"],
@@ -248,27 +259,42 @@ describe("SshBridge", () => {
       expect.objectContaining({ type: "vault.status", unlocked: true }),
     );
 
-    // Secret redaction in diagnosis prompt.
-    const diagRes = await bridge.sendToCoworkDiagnosis({
-      hostId: "h-1",
-      triggerSource: "terminal_error",
-      includeMetricsSnapshot: true,
-      terminalSnippet: [
-        "Authorization: Bearer top-secret-jwt-token",
-        "password=my-db-password",
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nSUPERSECRETKEY\n-----END OPENSSH PRIVATE KEY-----",
-      ].join("\n"),
-    });
-    expect(diagRes).toEqual({ ok: true, sessionId: "sess-ssh-diag-1" });
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    const promptText = sendMessage.mock.calls[0][0].text;
-    expect(promptText).not.toContain("top-secret-jwt-token");
-    expect(promptText).not.toContain("my-db-password");
-    expect(promptText).not.toContain("SUPERSECRETKEY");
-    expect(promptText).toContain("[REDACTED PRIVATE KEY]");
+    // Secret redaction in diagnosis prompt & structured snapshot.
+    try {
+      const diagRes = await bridge.sendToCoworkDiagnosis({
+        hostId: "h-1",
+        triggerSource: "terminal_error",
+        includeMetricsSnapshot: true,
+        terminalSnippet: [
+          "Authorization: Bearer top-secret-jwt-token",
+          "password=my-db-password",
+          "-----BEGIN OPENSSH PRIVATE KEY-----\nSUPERSECRETKEY\n-----END OPENSSH PRIVATE KEY-----",
+        ].join("\n"),
+      });
+      expect(diagRes).toEqual({ ok: true, sessionId: "sess-ssh-diag-1" });
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      const sentCall = sendMessage.mock.calls[0][0];
+      const promptText = sentCall.text;
+      expect(promptText).not.toContain("top-secret-jwt-token");
+      expect(promptText).not.toContain("my-db-password");
+      expect(promptText).not.toContain("SUPERSECRETKEY");
 
-    expect(redactSshDiagnosisText("token=abc123")).toContain("[REDACTED]");
-    bridge.dispose();
+      const snapRelPath = sentCall.attachments?.[0] ?? "";
+      expect(snapRelPath).toMatch(/^uploads\/\.context\/diag-ssh-[0-9a-f-]+\.json$/);
+      const snapRaw = fs.readFileSync(
+        path.join(diagWorkspaceDir, ...snapRelPath.split("/")),
+        "utf8",
+      );
+      expect(snapRaw).not.toContain("top-secret-jwt-token");
+      expect(snapRaw).not.toContain("my-db-password");
+      expect(snapRaw).not.toContain("SUPERSECRETKEY");
+      expect(snapRaw).toContain("[REDACTED PRIVATE KEY]");
+
+      expect(redactSshDiagnosisText("token=abc123")).toContain("[REDACTED]");
+    } finally {
+      bridge.dispose();
+      fs.rmSync(diagWorkspaceDir, { recursive: true, force: true });
+    }
   });
 });
 

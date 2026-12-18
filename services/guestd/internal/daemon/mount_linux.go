@@ -10,6 +10,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/mdlayher/vsock"
 	"github.com/yunzck8s/navis/services/fsguard"
 	"github.com/yunzck8s/navis/services/pkg/vmproto"
 )
@@ -41,7 +42,37 @@ func newDefaultMounter() Mounter {
 	}
 }
 
-func (m *linuxMounter) Mount(_ context.Context, req MountRequest) error {
+func mountPlan9(ctx context.Context, req MountRequest, target string) error {
+	var flags uintptr
+	if req.Mode == vmproto.MountModeRO {
+		flags |= syscall.MS_RDONLY
+	}
+	if req.Plan9Port == 0 {
+		return syscall.Mount(req.ShareName, target, "9p", flags, "trans=virtio,version=9p2000.L,cache=none")
+	}
+
+	// HCS exposes a Plan9 server over AF_VSOCK. The kernel takes its own
+	// reference to the socket during mount, before Control releases the fd.
+	conn, err := vsock.DialContext(ctx, vsock.Host, req.Plan9Port, nil)
+	if err != nil {
+		return fmt.Errorf("dial HCS Plan9 port %d: %w", req.Plan9Port, err)
+	}
+	defer conn.Close()
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var mountErr error
+	if err := raw.Control(func(fd uintptr) {
+		opts := fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d,msize=65536,version=9p2000.L,cache=none,aname=%s", fd, fd, req.ShareName)
+		mountErr = syscall.Mount(req.ShareName, target, "9p", flags, opts)
+	}); err != nil {
+		return err
+	}
+	return mountErr
+}
+
+func (m *linuxMounter) Mount(ctx context.Context, req MountRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -56,7 +87,7 @@ func (m *linuxMounter) Mount(_ context.Context, req MountRequest) error {
 			virtioBase = defaultVirtioFSBaseDir
 		}
 		virtioCandidate := filepath.Join(virtioBase, req.ShareName)
-		if fi, err := os.Stat(virtioCandidate); err == nil && fi.IsDir() {
+		if fi, err := os.Stat(virtioCandidate); req.Plan9Port == 0 && err == nil && fi.IsDir() {
 			backingDir = virtioCandidate
 		} else {
 			if err := os.MkdirAll(m.baseDir, 0o700); err != nil {
@@ -74,11 +105,7 @@ func (m *linuxMounter) Mount(_ context.Context, req MountRequest) error {
 				return fmt.Errorf("restrict 9p backing dir %q permissions: %w", backingDir, err)
 			}
 
-			var flags uintptr
-			if req.Mode == vmproto.MountModeRO {
-				flags |= syscall.MS_RDONLY
-			}
-			if err := syscall.Mount(req.ShareName, backingDir, "9p", flags, "trans=virtio,version=9p2000.L,cache=none"); err != nil {
+			if err := mountPlan9(ctx, req, backingDir); err != nil {
 				return fmt.Errorf("mount 9p share %q at %q: %w", req.ShareName, backingDir, err)
 			}
 			mounted9p = true

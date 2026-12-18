@@ -72,7 +72,7 @@ const RIGHT_RAIL_ITEMS: ReadonlyArray<{
   {
     id: "monitor",
     label: "系统监控",
-    desc: "请先连接一台 SSH 主机以启动无 Agent XTMON/1 实时监控。",
+    desc: "连接主机后查看实时监控。",
     icon: Activity,
   },
   {

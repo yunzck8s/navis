@@ -24,6 +24,7 @@ const steps = [
   "test",
   "check:skills",
   "check:fuses",
+  "check:guards",
   "vet:go",
   "test:go",
   ...(isCi ? [] : ["check:go-fresh"]),

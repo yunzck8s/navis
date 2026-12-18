@@ -1,6 +1,11 @@
 import { useChat } from "@ai-sdk/react";
-import type { CoworkSession, TimelineEntry } from "@navis/ipc-contract";
-import { Upload } from "lucide-react";
+import type {
+  QueuedMessageItem,
+  SessionTreeNode,
+  TimelineEntry,
+} from "@navis/ipc-contract";
+import { GitFork, Upload } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   type DragEvent,
   useCallback,
@@ -11,12 +16,12 @@ import {
   useState,
 } from "react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
+import { fallbackTitle, isPlaceholderTitle } from "../../../shared/sessionTitle";
 import { coworkEventBus } from "../lib/chat/coworkEventBus";
 import type { NavisUIMessage } from "../lib/chat/navisUIMessage";
 import {
   extractLastTurnUsage,
   getOrCreateSessionChat,
-  recordAssistantBranchBeforeRegenerate,
 } from "../lib/chat/sessionChatRegistry";
 import {
   timelineToUIMessages,
@@ -27,6 +32,7 @@ import {
   getModelSpecForProfile,
   getTimeGreeting,
 } from "../lib/modelConfig";
+import { MOTION_SPRING, MOTION_TRANSITION } from "../lib/motion/presets";
 import { getNavisApi } from "../lib/navisClient";
 import { useReducedMotion } from "../lib/useReducedMotion";
 import { cn } from "../lib/utils";
@@ -35,16 +41,21 @@ import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
 import {
   Conversation,
   ConversationContent,
-  ConversationScrollButton,
+  JumpToLatestPill,
+  ScrollHairlineShadow,
 } from "./ai-elements/conversation";
-import { ComposerCard, type QueuedDraftItem } from "./ComposerCard";
+import { ComposerCard } from "./ComposerCard";
 import { ChatEmptyStage } from "./chat/ChatEmptyStage";
 import {
   AssistantMessageItem,
   partitionAssistantEntries,
+  type RegenerateOverrideOptions,
   UserMessageItem,
 } from "./chat/ChatMessageItem";
+import { SessionTreePopover } from "./SessionTreePopover";
+import { TaskActivity } from "./TaskActivity";
 import { PendingTurnStatus } from "./TurnStatus";
+import { NavisIcon } from "./ui/NavisIcon";
 
 function AutoScrollOnSendTrigger({
   triggerCount,
@@ -74,69 +85,36 @@ function computeMessageWeight(msgs: readonly NavisUIMessage[]): number {
   return weight;
 }
 
-function mergeArtifactPartsFromChat(
-  timelineMsgs: NavisUIMessage[],
-  chatMsgs: readonly NavisUIMessage[],
-): NavisUIMessage[] {
-  const lastChatAsst = [...chatMsgs]
-    .reverse()
-    .find((m) => m.role === "assistant");
-  if (!lastChatAsst) return timelineMsgs;
-  const artifactParts = lastChatAsst.parts.filter(
-    (p) => p.type === "data-artifact",
-  );
-  if (artifactParts.length === 0) return timelineMsgs;
-
-  let targetIdx = -1;
-  for (let i = timelineMsgs.length - 1; i >= 0; i--) {
-    if (timelineMsgs[i].role === "assistant") {
-      targetIdx = i;
-      break;
-    }
+function detectDraggedPayloadKind(
+  dataTransfer: DataTransfer | null,
+): "media" | "files" {
+  if (!dataTransfer) return "files";
+  const items = Array.from(dataTransfer.items ?? []);
+  if (
+    items.some(
+      (item) =>
+        item.type.startsWith("image/") || item.type === "application/pdf",
+    )
+  ) {
+    return "media";
   }
-  if (targetIdx === -1) return timelineMsgs;
-
-  const target = timelineMsgs[targetIdx];
-  if (target.parts.some((p) => p.type === "data-artifact")) {
-    return timelineMsgs;
-  }
-  const next = [...timelineMsgs];
-  next[targetIdx] = {
-    ...target,
-    parts: [...target.parts, ...artifactParts],
-  };
-  return next;
+  return "files";
 }
 
-const EMPTY_SESSION_PLACEHOLDER: CoworkSession = {
-  id: "__navis-empty__",
-  title: "新任务",
-  createdAt: "1970-01-01T00:00:00.000Z",
-  updatedAt: "1970-01-01T00:00:00.000Z",
-  profileId: "",
-  model: "",
-  permissionMode: "ask",
-  executionMode: "local",
-  mountCount: 0,
-  outputCount: 0,
-  workspaceDir: "",
-  status: "idle",
-  mounts: [],
-  uploads: [],
-  outputs: [],
-  timeline: [],
-  pendingApprovals: 0,
-};
-
-export function CoworkWorkspace() {
+export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
   const activeSession = useAppStore((s) => s.activeSession);
+  const draftSession = useAppStore((s) => s.draftSession);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+  const submittingApprovalIds = useAppStore((s) => s.submittingApprovalIds);
   const pendingDialogs = useAppStore((s) => s.pendingDialogs);
   const profiles = useAppStore((s) => s.profiles);
   const thinkingEnabled = useAppStore((s) => s.thinkingEnabled);
   const thinkingEffort = useAppStore((s) => s.thinkingEffort);
   const displayName = useAppStore((s) => s.appSettings.displayName);
   const autoScrollOnSend = useAppStore((s) => s.appSettings.autoScrollOnSend);
+  const queueBySession = useAppStore((s) => s.queueBySession);
+  const sessionTreeBySession = useAppStore((s) => s.sessionTreeBySession);
+  const forkOriginBySession = useAppStore((s) => s.forkOriginBySession);
   const reducedMotion = useReducedMotion();
 
   const prepareSessionForSend = useAppStore((s) => s.prepareSessionForSend);
@@ -149,23 +127,35 @@ export function CoworkWorkspace() {
   const answerDialog = useAppStore((s) => s.answerDialog);
   const openSettings = useAppStore((s) => s.openSettings);
   const openArtifactPreview = useAppStore((s) => s.openArtifactPreview);
+  const updateFolderMountMode = useAppStore((s) => s.updateFolderMountMode);
+  const enqueueFollowUp = useAppStore((s) => s.enqueueFollowUp);
+  const reorderQueue = useAppStore((s) => s.reorderQueue);
+  const updateQueued = useAppStore((s) => s.updateQueued);
+  const promoteQueuedToSteer = useAppStore((s) => s.promoteQueuedToSteer);
+  const resumeQueue = useAppStore((s) => s.resumeQueue);
+  const removeQueued = useAppStore((s) => s.removeQueued);
+  const refreshSessionTree = useAppStore((s) => s.refreshSessionTree);
+  const navigateBranch = useAppStore((s) => s.navigateBranch);
+  const forkSession = useAppStore((s) => s.forkSession);
+  const compactSession = useAppStore((s) => s.compactSession);
+  const selectSession = useAppStore((s) => s.selectSession);
 
   const sessionApprovals = useMemo(
     () =>
       pendingApprovals.filter(
-        (a) => !activeSession || a.sessionId === activeSession.id,
+        (a) => activeSession && a.sessionId === activeSession.id,
       ),
     [activeSession, pendingApprovals],
   );
   const sessionDialogs = useMemo(
     () =>
       pendingDialogs.filter(
-        (d) => !activeSession || d.sessionId === activeSession.id,
+        (d) => activeSession && d.sessionId === activeSession.id,
       ),
     [activeSession, pendingDialogs],
   );
 
-  const effectiveSession = activeSession ?? EMPTY_SESSION_PLACEHOLDER;
+  const effectiveSession = activeSession ?? draftSession;
   const chat = getOrCreateSessionChat(effectiveSession, sessionApprovals);
 
   const {
@@ -178,14 +168,20 @@ export function CoworkWorkspace() {
 
   const [draft, setDraft] = useState("");
   const [dragOver, setDragOver] = useState(false);
-  const [hoveredPrompt, setHoveredPrompt] = useState<string | null>(null);
-  const [pendingAttachmentNames, setPendingAttachmentNames] = useState<string[]>(
-    [],
-  );
-  const queuedBySession = useAppStore((s) => s.queuedBySession);
-  const updateQueue = useAppStore((s) => s.updateQueue);
+  const [dragKind, setDragKind] = useState<"media" | "files">("files");
+  const dragDepthRef = useRef(0);
+  const prevVisibleRef = useRef(visible);
+  const [pendingAttachmentNames, setPendingAttachmentNames] = useState<
+    string[]
+  >([]);
   const [steeringDraft, setSteeringDraft] = useState(false);
   const [sendScrollTick, setSendScrollTick] = useState(0);
+  const [treeOpen, setTreeOpen] = useState(false);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [editingHistoryNode, setEditingHistoryNode] = useState<{
+    id: string;
+    preview?: string;
+  } | null>(null);
 
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const composerSlotRef = useRef<HTMLDivElement | null>(null);
@@ -199,16 +195,17 @@ export function CoworkWorkspace() {
   }, [displayName]);
 
   const isWaitingDialog = activeSession?.status === "waiting_dialog";
+  const sessionQueueState = activeSession
+    ? queueBySession[activeSession.id]
+    : undefined;
   const isTurnActive =
+    sessionQueueState?.followUp[0]?.status === "starting" ||
     activeSession?.status === "running" ||
     activeSession?.status === "waiting_approval" ||
     isWaitingDialog ||
     (coworkEventBus.isSessionRunning(effectiveSession.id) &&
       (chatStatus === "submitted" || chatStatus === "streaming"));
 
-  // Foreground session timeline updates atomically with every Zustand CoworkEvent;
-  // when resuming a background stream whose chat messages lead session.timeline,
-  // prefer the richer live chatMessages projection until persisted timeline catches up.
   const timelineMessages = useMemo(
     () =>
       activeSession
@@ -224,7 +221,7 @@ export function CoworkWorkspace() {
     ) {
       return chatMessages;
     }
-    return mergeArtifactPartsFromChat(timelineMessages, chatMessages);
+    return timelineMessages;
   }, [chatMessages, chatStatus, timelineMessages]);
 
   const showEmptyState = messages.length === 0;
@@ -276,11 +273,12 @@ export function CoworkWorkspace() {
   }, [messages]);
 
   const pendingUploads = useMemo(() => {
-    const uploads = activeSession?.uploads ?? [];
+    if (!activeSession) return draftSession.uploads;
+    const uploads = activeSession.uploads;
     if (pendingAttachmentNames.length === 0) return [];
     const allowed = new Set(pendingAttachmentNames);
     return uploads.filter((u) => allowed.has(u.name));
-  }, [activeSession?.uploads, pendingAttachmentNames]);
+  }, [activeSession, draftSession.uploads, pendingAttachmentNames]);
 
   const configuredProfiles = useMemo(
     () => getConfiguredProfiles(profiles),
@@ -288,15 +286,15 @@ export function CoworkWorkspace() {
   );
   const activeProfile = useMemo(() => {
     if (configuredProfiles.length === 0) return null;
-    if (activeSession?.profileId) {
+    if (effectiveSession.profileId) {
       const m = configuredProfiles.find(
-        (p) => p.id === activeSession.profileId,
+        (p) => p.id === effectiveSession.profileId,
       );
       if (m) return m;
     }
     return configuredProfiles[0];
-  }, [activeSession?.profileId, configuredProfiles]);
-  const activeModelId = activeSession?.model || activeProfile?.model || "";
+  }, [effectiveSession.profileId, configuredProfiles]);
+  const activeModelId = effectiveSession.model || activeProfile?.model || "";
 
   const contextUsage = useMemo(() => {
     const { metadata } = extractLastTurnUsage(messages);
@@ -334,15 +332,21 @@ export function CoworkWorkspace() {
     };
   }, [activeModelId, activeProfile, activeSession?.contextTokens, messages]);
 
-  const sessionQueuedItems = activeSession
-    ? (queuedBySession[activeSession.id] ?? [])
-    : [];
+  const sessionTree = activeSession
+    ? sessionTreeBySession[activeSession.id]
+    : undefined;
+  const forkOrigin = activeSession
+    ? forkOriginBySession[activeSession.id]
+    : undefined;
 
   useEffect(() => {
     setPendingAttachmentNames([]);
-  }, [activeSession?.id]);
+    setDraft("");
+    setSteeringDraft(false);
+    setEditingHistoryNode(null);
+    setTreeOpen(false);
+  }, [activeSession?.id, draftSession.key]);
 
-  // Capture Composer Y position before React commits empty <-> active switch
   if (prevEmptyRef.current !== showEmptyState && composerSlotRef.current) {
     prevTopRef.current = composerSlotRef.current.getBoundingClientRect().top;
   }
@@ -370,7 +374,7 @@ export function CoworkWorkspace() {
       el.animate(
         [{ transform: `translateY(${dy}px)` }, { transform: "translateY(0px)" }],
         {
-          duration: 300,
+          duration: 350,
           easing: "cubic-bezier(0.32, 0.72, 0, 1)",
         },
       );
@@ -384,7 +388,6 @@ export function CoworkWorkspace() {
       if (composerSlotRef.current) {
         prevTopRef.current = composerSlotRef.current.getBoundingClientRect().top;
       }
-      setHoveredPrompt(null);
 
       const storeState = useAppStore.getState();
       const configured = getConfiguredProfiles(storeState.profiles);
@@ -392,12 +395,11 @@ export function CoworkWorkspace() {
       const profileValid =
         curSession && configured.some((p) => p.id === curSession.profileId);
 
-      const attachments = pendingUploads.length > 0
-        ? pendingUploads.map((u) => u.relativePath)
-        : undefined;
+      const attachments =
+        pendingUploads.length > 0
+          ? pendingUploads.map((u) => u.relativePath)
+          : undefined;
 
-      // Fast synchronous path when session & profile are already configured:
-      // updates timeline synchronously and subscribes to CoworkEvents in the same tick.
       if (configured.length > 0 && curSession && profileValid) {
         const ts = new Date().toISOString();
         const userEntryId = `user-${crypto.randomUUID()}`;
@@ -408,22 +410,22 @@ export function CoworkWorkspace() {
           attachments,
           timestamp: ts,
         };
-        const trimmedTitle = text.slice(0, 36);
+        const title =
+          !curSession.timeline.length && isPlaceholderTitle(curSession.title)
+            ? fallbackTitle(text)
+            : curSession.title;
         useAppStore.setState((s) => ({
-          activeSession: s.activeSession
-            ? {
-                ...s.activeSession,
-                title:
-                  s.activeSession.timeline.length === 0 &&
-                  (s.activeSession.title === "New Cowork Session" ||
-                    s.activeSession.title === "新任务") &&
-                  trimmedTitle
-                    ? trimmedTitle
-                    : s.activeSession.title,
-                status: "running",
-                timeline: [...s.activeSession.timeline, optimisticEntry],
-              }
-            : null,
+          activeSession: {
+            ...curSession,
+            title,
+            status: "running",
+            timeline: [...curSession.timeline, optimisticEntry],
+          },
+          sessions: s.sessions.map((item) =>
+            item.id === curSession.id
+              ? { ...item, title, status: "running" }
+              : item,
+          ),
         }));
         setDraft("");
         setPendingAttachmentNames([]);
@@ -456,7 +458,7 @@ export function CoworkWorkspace() {
         setPendingAttachmentNames([]);
         setSendScrollTick((n) => n + 1);
         const readyChat = getOrCreateSessionChat(
-          readySession,
+          { ...readySession, timeline: readySession.timeline.slice(0, -1) },
           useAppStore.getState().pendingApprovals,
         );
         const latestState = useAppStore.getState();
@@ -488,197 +490,31 @@ export function CoworkWorkspace() {
     [chatSendMessage, pendingUploads, prepareSessionForSend],
   );
 
-  const handleSend = () => {
-    if (!draft.trim() || isTurnActive || steeringDraft) return;
-    dispatchMessageWithText(draft);
-  };
-
-  const handleStop = () => {
-    void chatStop().catch(() => undefined);
-    void interruptActiveSession();
-  };
-
-  const handleUploadFilesWithScoping = async (paths?: string[]) => {
-    const beforeNames = new Set(
-      (useAppStore.getState().activeSession?.uploads ?? []).map((u) => u.name),
-    );
-    await uploadFiles(paths);
-    const afterUploads =
-      useAppStore.getState().activeSession?.uploads ?? [];
-    const added = afterUploads
-      .filter((u) => !beforeNames.has(u.name))
-      .map((u) => u.name);
-    if (added.length > 0) {
-      setPendingAttachmentNames((prev) =>
-        Array.from(new Set([...prev, ...added])),
+  const restoreRejectedTurn = useCallback(
+    (reason: string) => {
+      if (!activeSession) return;
+      useAppStore.setState((s) =>
+        s.activeSession?.id === activeSession.id
+          ? {
+              activeSession: {
+                ...s.activeSession,
+                timeline: activeSession.timeline,
+                status: "error",
+              },
+            }
+          : s,
       );
-    }
-  };
-
-  const handlePasteFile = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const result = typeof reader.result === "string" ? reader.result : "";
-      const base64 = result.includes(",") ? result.split(",")[1] : result;
-      if (!base64) return;
-      let sid = useAppStore.getState().activeSession?.id;
-      if (!sid) {
-        const created = await useAppStore.getState().createSession();
-        sid = created?.id;
-      }
-      if (!sid) return;
-      const uploaded = await uploadPastedFile(
-        sid,
-        file.name || `pasted-${Date.now()}.png`,
-        file.type || "image/png",
-        base64,
-      );
-      if (uploaded) {
-        setPendingAttachmentNames((prev) =>
-          Array.from(new Set([...prev, uploaded.name])),
-        );
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setDragOver(false);
-    const api = getNavisApi();
-    const paths: string[] = [];
-    for (const file of Array.from(e.dataTransfer.files)) {
-      const viaPreload = api.window.getPathForFile?.(file);
-      const fallbackPath = (file as File & { path?: string }).path;
-      const resolved = viaPreload || fallbackPath;
-      if (resolved) {
-        paths.push(resolved);
-      }
-    }
-    if (paths.length > 0) {
-      void handleUploadFilesWithScoping(paths);
-    }
-  };
-
-  const handleEnqueueDraft = () => {
-    const text = draft.trim();
-    if (!text || !activeSession || steeringDraft) return;
-    const item: QueuedDraftItem = {
-      id: "user-" + crypto.randomUUID(),
-      text,
-      attachments: pendingUploads.map((u) => u.relativePath),
-      thinkingEnabled,
-      thinkingEffort,
-    };
-    updateQueue(activeSession.id, (items) => [...items, item]);
-    setDraft("");
-    setPendingAttachmentNames([]);
-  };
-
-  const handleSteerDraft = async () => {
-    const text = draft.trim();
-    if (!text || !activeSession || steeringDraft) return;
-    setSteeringDraft(true);
-    try {
-      const ok = await steerMessage(
-        activeSession.id,
-        text,
-        pendingUploads.length > 0
-          ? pendingUploads.map((u) => u.relativePath)
-          : undefined,
-        false,
-      );
-      if (ok && useAppStore.getState().activeSession?.id === activeSession.id) {
-        setDraft((current) => current === draft ? "" : current);
-        setPendingAttachmentNames((names) =>
-          names.filter((name) => !pendingAttachmentNames.includes(name)),
-        );
-      }
-    } finally {
-      setSteeringDraft(false);
-    }
-  };
-
-  const handleSteerQueued = async (id: string) => {
-    if (!activeSession) return;
-    const sid = activeSession.id;
-    const item = useAppStore.getState().queuedBySession[sid]?.find((q) => q.id === id);
-    if (!item || item.steering) return;
-    const steering = steerMessage(sid, item.text, item.attachments, false);
-    updateQueue(sid, (items) =>
-      items.map((q) => q.id === id ? { ...q, steering } : q),
-    );
-    const ok = await steering;
-    updateQueue(sid, (items) => ok
-      ? items.filter((q) => q.id !== id)
-      : items.map((q) => q.id === id ? item : q),
-    );
-  };
-
-  const handleRemoveQueued = (id: string) => {
-    if (!activeSession) return;
-    updateQueue(activeSession.id, (items) => items.filter((q) => q.id !== id));
-  };
-
-  const restoreRejectedTurn = useCallback((reason: string) => {
-    if (!activeSession) return;
-    useAppStore.setState((s) =>
-      s.activeSession?.id === activeSession.id
-        ? { activeSession: { ...s.activeSession, timeline: activeSession.timeline, status: "error" } }
-        : s,
-    );
-    useAppStore.getState().showToast(reason);
-  }, [activeSession]);
-
-  const handleRegenerate = useCallback(
-    (pairedUserMessageId: string, assistantMessage: NavisUIMessage) => {
-      if (!activeSession || isTurnActive) return;
-      const targetIdx = activeSession.timeline.findIndex(
-        (e) => e.kind === "user" && e.id === pairedUserMessageId,
-      );
-      if (targetIdx < 0) return;
-      recordAssistantBranchBeforeRegenerate(
-        activeSession.id,
-        pairedUserMessageId,
-        assistantMessage,
-      );
-      useAppStore.setState({
-        activeSession: {
-          ...activeSession,
-          status: "running",
-          timeline: activeSession.timeline.slice(0, targetIdx + 1),
-        },
-      });
-
-      chat.messages = timelineMessages;
-      void chatRegenerate({
-        messageId: pairedUserMessageId,
-        body: {
-          timelineEntryId: pairedUserMessageId,
-          onReplayRejected: restoreRejectedTurn,
-          thinkingEnabled,
-          thinkingEffort,
-        },
-      });
+      useAppStore.getState().showToast(reason);
     },
-    [
-      activeSession,
-      chat,
-      chatRegenerate,
-      isTurnActive,
-      thinkingEffort,
-      thinkingEnabled,
-      timelineMessages,
-      restoreRejectedTurn,
-    ],
+    [activeSession],
   );
 
   const handleEditAndResend = useCallback(
     (userMessage: NavisUIMessage, newText: string) => {
       const trimmed = newText.trim();
       if (!activeSession || isTurnActive || !trimmed) return;
-      const targetEntryId = userMessage.metadata?.timelineEntryId ?? userMessage.id;
-      if (!activeSession.timeline.some((e) => e.kind === "user" && e.id === targetEntryId)) return;
+      const targetEntryId =
+        userMessage.metadata?.timelineEntryId ?? userMessage.id;
 
       useAppStore.setState((s) => {
         if (!s.activeSession || s.activeSession.id !== activeSession.id) {
@@ -741,6 +577,272 @@ export function CoworkWorkspace() {
     ],
   );
 
+  const handleSend = () => {
+    if (!draft.trim() || isTurnActive || steeringDraft) return;
+    if (editingHistoryNode && activeSession) {
+      const nodeId = editingHistoryNode.id;
+      const syntheticUser: NavisUIMessage = {
+        id: nodeId,
+        role: "user",
+        parts: [{ type: "text", text: draft.trim() }],
+        metadata: { timelineEntryId: nodeId },
+      };
+      setEditingHistoryNode(null);
+      setDraft("");
+      handleEditAndResend(syntheticUser, draft.trim());
+      return;
+    }
+    dispatchMessageWithText(draft);
+  };
+
+  const handleStop = () => {
+    void chatStop().catch(() => undefined);
+    void interruptActiveSession();
+  };
+
+  const handleUploadFilesWithScoping = async (paths?: string[]) => {
+    const beforeNames = new Set(
+      (useAppStore.getState().activeSession?.uploads ?? []).map((u) => u.name),
+    );
+    await uploadFiles(paths);
+    const afterUploads = useAppStore.getState().activeSession?.uploads ?? [];
+    const added = afterUploads
+      .filter((u) => !beforeNames.has(u.name))
+      .map((u) => u.name);
+    if (added.length > 0) {
+      setPendingAttachmentNames((prev) =>
+        Array.from(new Set([...prev, ...added])),
+      );
+    }
+  };
+
+  const handlePasteFile = (file: File) => {
+    const target = activeSession?.id ?? draftSession.key;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const base64 = result.includes(",") ? result.split(",")[1] : result;
+      if (!base64) return;
+      const now = useAppStore.getState();
+      if ((now.activeSession?.id ?? now.draftSession.key) !== target) return;
+      const sid = now.activeSession?.id ?? "";
+      const uploaded = await uploadPastedFile(
+        sid,
+        file.name || `pasted-${Date.now()}.png`,
+        file.type || "image/png",
+        base64,
+      );
+      if (uploaded) {
+        setPendingAttachmentNames((prev) =>
+          Array.from(new Set([...prev, uploaded.name])),
+        );
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  useEffect(() => {
+    const wasVisible = prevVisibleRef.current;
+    prevVisibleRef.current = visible;
+    if (!wasVisible && visible && sessionApprovals.length === 0) {
+      queueMicrotask(() => {
+        const el = composerInputRef.current;
+        if (el && !el.closest("[inert]")) {
+          el.focus();
+        }
+      });
+    }
+  }, [visible, sessionApprovals.length]);
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    const api = getNavisApi();
+    const paths: string[] = [];
+    for (const file of Array.from(e.dataTransfer.files)) {
+      const viaPreload = api.window.getPathForFile?.(file);
+      const fallbackPath = (file as File & { path?: string }).path;
+      const resolved = viaPreload || fallbackPath;
+      if (resolved) {
+        paths.push(resolved);
+      }
+    }
+    if (paths.length > 0) {
+      void handleUploadFilesWithScoping(paths);
+    }
+  };
+
+  const handleEnqueueDraft = async () => {
+    const text = draft.trim();
+    if (!text || !activeSession || steeringDraft) return;
+    setSteeringDraft(true);
+    try {
+      const accepted = await enqueueFollowUp(activeSession.id, {
+        text,
+        attachments: pendingUploads.map((u) => u.relativePath),
+      });
+      if (accepted && useAppStore.getState().activeSession?.id === activeSession.id) {
+        setDraft((current) => (current === draft ? "" : current));
+        setPendingAttachmentNames((names) =>
+          names.filter((name) => !pendingAttachmentNames.includes(name)),
+        );
+      }
+    } finally {
+      setSteeringDraft(false);
+    }
+  };
+
+  const handleSteerDraft = async () => {
+    const text = draft.trim();
+    if (!text || !activeSession || steeringDraft) return;
+    setSteeringDraft(true);
+    try {
+      const ok = await steerMessage(
+        activeSession.id,
+        text,
+        pendingUploads.length > 0
+          ? pendingUploads.map((u) => u.relativePath)
+          : undefined,
+        false,
+      );
+      if (
+        ok &&
+        useAppStore.getState().activeSession?.id === activeSession.id
+      ) {
+        setDraft((current) => (current === draft ? "" : current));
+        setPendingAttachmentNames((names) =>
+          names.filter((name) => !pendingAttachmentNames.includes(name)),
+        );
+      }
+    } finally {
+      setSteeringDraft(false);
+    }
+  };
+
+  const handlePromoteQueuedToSteer = (id: string) => {
+    if (!activeSession) return;
+    void promoteQueuedToSteer(activeSession.id, id);
+  };
+
+  const handleRemoveQueued = (id: string) => {
+    if (!activeSession) return;
+    void removeQueued(activeSession.id, id);
+  };
+
+  const handleReorderQueued = (next: QueuedMessageItem[]) => {
+    if (!activeSession) return;
+    void reorderQueue(
+      activeSession.id,
+      next.map((item) => item.id),
+    );
+  };
+
+  const handleEditQueued = (id: string, nextText: string) => {
+    if (!activeSession) return;
+    void updateQueued(activeSession.id, id, nextText);
+  };
+
+  const handleResumeQueue = () => {
+    if (!activeSession) return;
+    void resumeQueue(activeSession.id);
+  };
+
+  const handleOpenTree = useCallback(() => {
+    setTreeOpen(true);
+    if (!activeSession) return;
+    setTreeLoading(true);
+    void refreshSessionTree(activeSession.id).finally(() =>
+      setTreeLoading(false),
+    );
+  }, [activeSession, refreshSessionTree]);
+
+  const handleNavigateBranch = useCallback(
+    (targetEntryId: string) => {
+      if (!activeSession || isTurnActive) return;
+      setTreeOpen(false);
+      void navigateBranch(activeSession.id, targetEntryId);
+    },
+    [activeSession, isTurnActive, navigateBranch],
+  );
+
+  const handleForkFromNode = useCallback(
+    (fromEntryId: string) => {
+      if (!activeSession || isTurnActive) return;
+      setTreeOpen(false);
+      void forkSession(activeSession.id, fromEntryId);
+    },
+    [activeSession, forkSession, isTurnActive],
+  );
+
+  const handleForkCurrentLeaf = useCallback(() => {
+    if (!activeSession || isTurnActive) return;
+    const leafId =
+      activeSession.activeLeafId ??
+      sessionTree?.activeLeafId ??
+      activeSession.timeline[activeSession.timeline.length - 1]?.id;
+    if (!leafId) return;
+    void forkSession(activeSession.id, leafId);
+  }, [activeSession, forkSession, isTurnActive, sessionTree?.activeLeafId]);
+
+  const handleEditFromTree = useCallback((node: SessionTreeNode) => {
+    // R10: Editing from tree strictly prefills Composer without mutating activeLeafId!
+    setTreeOpen(false);
+    setEditingHistoryNode({ id: node.id, preview: node.preview });
+    setDraft(node.preview ?? "");
+    requestAnimationFrame(() => composerInputRef.current?.focus());
+  }, []);
+
+  const handleRegenerate = useCallback(
+    (
+      pairedUserMessageId: string,
+      _assistantMessage: NavisUIMessage,
+      override?: RegenerateOverrideOptions,
+    ) => {
+      if (!activeSession || isTurnActive) return;
+      const targetIdx = activeSession.timeline.findIndex(
+        (e) => e.kind === "user" && e.id === pairedUserMessageId,
+      );
+      if (targetIdx < 0) return;
+      useAppStore.setState({
+        activeSession: {
+          ...activeSession,
+          status: "running",
+          timeline: activeSession.timeline.slice(0, targetIdx + 1),
+        },
+      });
+
+      chat.messages = timelineMessages;
+      void chatRegenerate({
+        messageId: pairedUserMessageId,
+        body: {
+          timelineEntryId: pairedUserMessageId,
+          onReplayRejected: restoreRejectedTurn,
+          thinkingEnabled,
+          thinkingEffort: override?.effort ?? thinkingEffort,
+          ...(override?.profileId ? { profileId: override.profileId } : {}),
+          ...(override?.model ? { model: override.model } : {}),
+          ...(override?.effort ? { effort: override.effort } : {}),
+        },
+      });
+    },
+    [
+      activeSession,
+      chat,
+      chatRegenerate,
+      isTurnActive,
+      thinkingEffort,
+      thinkingEnabled,
+      timelineMessages,
+      restoreRejectedTurn,
+    ],
+  );
+
+  const handleCompactAndRetry = useCallback(() => {
+    if (!activeSession || isTurnActive) return;
+    void compactSession(activeSession.id);
+  }, [activeSession, compactSession, isTurnActive]);
+
   const persistentComposer = (
     <div
       ref={composerSlotRef}
@@ -751,13 +853,13 @@ export function CoworkWorkspace() {
           : "mx-auto max-w-[var(--navis-chat-max-w,760px)]",
       )}
     >
+      <TaskActivity />
       <ComposerCard
         draft={draft}
         onDraftChange={setDraft}
         onSend={handleSend}
         dragOver={dragOver}
         centered={showEmptyState}
-        placeholderOverride={draft ? undefined : hoveredPrompt ?? undefined}
         textareaRef={composerInputRef}
         isTurnActive={isTurnActive}
         onStop={handleStop}
@@ -765,39 +867,91 @@ export function CoworkWorkspace() {
         onUploadFiles={() => void handleUploadFilesWithScoping()}
         onPasteFile={handlePasteFile}
         onRemoveAttachment={async (filename) => {
-          if (!activeSession?.id) return;
+          if (!activeSession) {
+            await removeUploadedFile("", filename);
+            return;
+          }
           const removed = await removeUploadedFile(activeSession.id, filename);
-          if (!removed || useAppStore.getState().activeSession?.id !== activeSession.id) return;
+          if (
+            !removed ||
+            useAppStore.getState().activeSession?.id !== activeSession.id
+          )
+            return;
           setPendingAttachmentNames((prev) =>
             prev.filter((n) => n !== filename),
           );
         }}
         contextUsage={contextUsage}
-        queuedMessages={sessionQueuedItems}
+        queueState={sessionQueueState}
         steeringDraft={steeringDraft}
         onEnqueueDraft={handleEnqueueDraft}
         onSteerDraft={() => void handleSteerDraft()}
-        onSteerQueued={(id) => void handleSteerQueued(id)}
+        onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
         onRemoveQueued={handleRemoveQueued}
+        onReorderQueued={handleReorderQueued}
+        onEditQueued={handleEditQueued}
+        onResumeQueue={handleResumeQueue}
+        onOpenTree={handleOpenTree}
+        onForkSession={handleForkCurrentLeaf}
+        onCompact={(focus) => void compactSession(activeSession?.id, focus)}
+        editingHistoryNode={editingHistoryNode}
+        onCancelEditingHistory={() => {
+          setEditingHistoryNode(null);
+          setDraft("");
+        }}
       />
     </div>
   );
 
   return (
     <main
+      data-density="editorial"
       className="relative flex min-h-0 min-w-0 flex-1 flex-col"
       style={{ backgroundColor: "var(--bg-canvas)" }}
+      onDragEnter={(e) => {
+        e.preventDefault();
+        dragDepthRef.current += 1;
+        setDragKind(detectDraggedPayloadKind(e.dataTransfer));
+        setDragOver(true);
+      }}
       onDragOver={(e) => {
         e.preventDefault();
         setDragOver(true);
       }}
       onDragLeave={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (
+          dragDepthRef.current === 0 ||
+          !e.currentTarget.contains(e.relatedTarget as Node | null)
+        ) {
+          dragDepthRef.current = 0;
           setDragOver(false);
         }
       }}
       onDrop={handleDrop}
     >
+      {forkOrigin && (
+        <div
+          data-testid="fork-origin-banner"
+          className="flex items-center justify-center border-b px-4 py-1 text-[11.5px]"
+          style={{
+            borderColor: "var(--border-hairline)",
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--ink-secondary, var(--text-secondary))",
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => void selectSession(forkOrigin.sourceSessionId)}
+            className="cds-ghost-btn inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[11.5px]"
+            style={{ color: "var(--accent)" }}
+          >
+            <GitFork className="size-3" />
+            <span>分叉自：{forkOrigin.sourceTitle}</span>
+          </button>
+        </div>
+      )}
+
       {showEmptyState ? (
         <ChatEmptyStage
           greeting={greeting}
@@ -805,11 +959,10 @@ export function CoworkWorkspace() {
           sessionApprovals={sessionApprovals}
           sessionDialogs={sessionDialogs}
           persistentComposer={persistentComposer}
-          onDecideApproval={(id, decision, reason, updatedInput) =>
-            void decideApproval(id, decision, reason, updatedInput)
+          onDecideApproval={(id, decision, reasonOrOptions, updatedInput) =>
+            void decideApproval(id, decision, reasonOrOptions, updatedInput)
           }
           onAnswerDialog={(id, answer) => void answerDialog(id, answer)}
-          onHoverPromptChange={setHoveredPrompt}
           onSelectSuggestion={(prompt) => {
             setDraft(prompt);
             requestAnimationFrame(() => composerInputRef.current?.focus());
@@ -822,9 +975,10 @@ export function CoworkWorkspace() {
             role="log"
             aria-live="polite"
             initial="instant"
-            resize={autoScrollOnSend ? "smooth" : "instant"}
+            resize="instant"
             className="navis-chat-log min-h-0 flex-1"
           >
+            <ScrollHairlineShadow />
             <AutoScrollOnSendTrigger
               triggerCount={sendScrollTick}
               enabled={autoScrollOnSend}
@@ -839,7 +993,10 @@ export function CoworkWorkspace() {
                       uploads={activeSession?.uploads}
                       message={msg}
                       isTurnActive={isTurnActive}
+                      sessionTree={sessionTree}
                       onEditAndResend={handleEditAndResend}
+                      onNavigateBranch={handleNavigateBranch}
+                      onForkFromNode={handleForkFromNode}
                     />
                   );
                 }
@@ -856,8 +1013,15 @@ export function CoworkWorkspace() {
                     isLastMessage={idx === messages.length - 1}
                     isWaitingDialog={isWaitingDialog}
                     sessionApprovals={sessionApprovals}
+                    sessionTree={sessionTree}
+                    profiles={profiles}
                     onRegenerate={handleRegenerate}
+                    onNavigateBranch={handleNavigateBranch}
+                    onForkFromNode={handleForkFromNode}
+                    onOpenTree={handleOpenTree}
+                    onCompactAndRetry={handleCompactAndRetry}
                     onOpenSettingsModels={() => openSettings("models")}
+                    onOpenSettingsDeveloper={() => openSettings("developer")}
                     onOpenArtifact={(relPath) =>
                       void openArtifactPreview(relPath, false)
                     }
@@ -870,23 +1034,34 @@ export function CoworkWorkspace() {
               )}
             </ConversationContent>
 
-            <ConversationScrollButton
-              data-testid="scroll-to-bottom-btn"
-              className="navis-scroll-latest bottom-2 rounded-full border border-[var(--border-machined)] bg-[var(--bg-popover)] text-[var(--text-primary)] shadow-[var(--shadow-popover)] hover:bg-[var(--bg-hover)]"
-            />
+            <JumpToLatestPill isTurnActive={isTurnActive} />
           </Conversation>
 
           <div className="navis-composer-mask shrink-0 px-6 pt-3 pb-5">
             <div className="mx-auto flex w-full max-w-[var(--navis-chat-max-w,760px)] flex-col gap-3">
               {sessionApprovals.length > 0 && (
                 <div className="cds-approval-promote max-h-[42vh] space-y-2.5 overflow-y-auto">
-                  {sessionApprovals.map((approval, idx) => (
+                  {sessionApprovals.map((approval) => (
                     <ApprovalCard
                       key={approval.id}
                       approval={approval}
-                      isPrimary={idx === 0}
-                      onDecide={(id, decision, reason, updatedInput) =>
-                        void decideApproval(id, decision, reason, updatedInput)
+                      submitting={Boolean(submittingApprovalIds[approval.id])}
+                      onDowngradeRwd={
+                        approval.mountId
+                          ? (mountId) =>
+                              void updateFolderMountMode(
+                                mountId ?? approval.mountId!,
+                                "rw",
+                              )
+                          : undefined
+                      }
+                      onDecide={(id, decision, reasonOrOptions, updatedInput) =>
+                        void decideApproval(
+                          id,
+                          decision,
+                          reasonOrOptions,
+                          updatedInput,
+                        )
                       }
                     />
                   ))}
@@ -911,37 +1086,76 @@ export function CoworkWorkspace() {
         </>
       )}
 
-      {dragOver && (
-        <div
-          className="cds-drop-ring-in pointer-events-none absolute inset-3 z-20 flex items-center justify-center rounded-[22px] border border-dashed"
-          style={{
-            borderColor: "var(--accent)",
-            backgroundColor:
-              "color-mix(in srgb, var(--accent) 8%, var(--bg-canvas) 88%)",
-            boxShadow:
-              "inset 0 0 0 1px var(--accent), inset 0 0 26px -2px color-mix(in srgb, var(--accent) 26%, transparent)",
-          }}
-        >
-          <div className="cds-drop-icon-rise flex flex-col items-center gap-2">
-            <div
-              className="flex size-10 items-center justify-center rounded-xl text-white"
-              style={{ backgroundColor: "var(--accent)" }}
+      <SessionTreePopover
+        open={treeOpen}
+        tree={sessionTree}
+        loading={treeLoading}
+        onClose={() => setTreeOpen(false)}
+        onNavigateBranch={handleNavigateBranch}
+        onEditNode={handleEditFromTree}
+        onForkNode={handleForkFromNode}
+        onRefresh={() => {
+          if (!activeSession) return;
+          setTreeLoading(true);
+          void refreshSessionTree(activeSession.id).finally(() =>
+            setTreeLoading(false),
+          );
+        }}
+      />
+
+      <AnimatePresence>
+        {dragOver && (
+          <motion.div
+            key="cowork-drop-overlay"
+            data-testid="cowork-drop-overlay"
+            initial={{ opacity: 0, scale: 1.01 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{
+              opacity: 0,
+              scale: 0.99,
+              transition: MOTION_TRANSITION.exitPopover,
+            }}
+            transition={MOTION_SPRING.popover}
+            className="pointer-events-none absolute inset-3 z-20 flex items-center justify-center rounded-[22px] border border-dashed"
+            style={{
+              borderColor: "var(--accent)",
+              backgroundColor:
+                "color-mix(in srgb, var(--accent) 8%, var(--bg-canvas) 88%)",
+              boxShadow:
+                "inset 0 0 0 1px var(--accent), inset 0 0 26px -2px color-mix(in srgb, var(--accent) 26%, transparent)",
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 12, scale: 0.92 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              transition={MOTION_SPRING.tactile}
+              className="flex flex-col items-center gap-2"
             >
-              <Upload className="size-4" />
-            </div>
-            <span
-              className="rounded-xl px-4 py-1.5 text-[13px] font-medium"
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                color: "var(--text-primary)",
-                boxShadow: "var(--shadow-popover)",
-              }}
-            >
-              松开即可上传文件到当前任务
-            </span>
-          </div>
-        </div>
-      )}
+              <div
+                className="flex size-10 items-center justify-center rounded-xl"
+                style={{
+                  backgroundColor: "var(--accent-solid, var(--accent))",
+                  color: "var(--ink-on-accent, #ffffff)",
+                }}
+              >
+                <NavisIcon icon={Upload} scale="lg" />
+              </div>
+              <span
+                className="rounded-xl px-4 py-1.5 text-[13px] font-medium"
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  color: "var(--ink-primary, var(--text-primary))",
+                  boxShadow: "var(--shadow-md)",
+                }}
+              >
+                {dragKind === "media"
+                  ? "松开即可附加图片 / PDF 到当前对话"
+                  : "松开即可上传文件到当前任务"}
+              </span>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </main>
   );
 }

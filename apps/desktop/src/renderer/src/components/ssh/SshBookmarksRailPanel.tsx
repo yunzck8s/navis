@@ -1,9 +1,9 @@
 import type { SshBookmark } from "@navis/ipc-contract";
 import { Bookmark, FolderOpen, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { parseSshError } from "../../lib/sshError";
-import { useToastStore } from "../../store/useToastStore";
 import { Button, EmptyState, IconButton } from "../ui";
 
 export interface SshBookmarksRailPanelProps {
@@ -47,16 +47,14 @@ export function SshBookmarksRailPanel({
         label,
         remotePath: activeCwd,
       });
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已收藏当前目录书签",
+      navisToast.success("已收藏当前目录书签", {
+        id: `navis:ssh:bookmark:${hostId}:${activeCwd}`,
         description: activeCwd,
       });
       void loadBookmarks();
     } catch (err) {
-      useToastStore.getState().push({
-        tone: "error",
-        title: "保存书签失败",
+      navisToast.error("保存书签失败", {
+        id: `navis:ssh:bookmark:${hostId}:${activeCwd}`,
         description: parseSshError(err).message,
       });
     }
@@ -67,9 +65,8 @@ export function SshBookmarksRailPanel({
       await getNavisApi().ssh.deleteBookmark({ bookmarkId: id });
       setBookmarks((prev) => prev.filter((b) => b.id !== id));
     } catch (err) {
-      useToastStore.getState().push({
-        tone: "error",
-        title: "删除书签失败",
+      navisToast.error("删除书签失败", {
+        id: `navis:ssh:bookmark:delete:${id}`,
         description: parseSshError(err).message,
       });
     }

@@ -1,10 +1,12 @@
 # Navis 系统架构、目录结构与模块边界设计（v2）
 
-> **目标技术栈**：`Electron（硬核安全 Fuses + WebContentsView + Typed EIPC + Utility Process 池）` + `Vercel AI SDK v6（自控多模型内核）` + `Vite / Rolldown + React 19 / TypeScript / Tailwind CSS v4 / shadcn/ui` + `Rust (napi-rs)` + `Go 1.26 系统服务群（四协议原生直通网关 + HCS Micro-VM + MCP + Policy/SQLite + K8s/SSH）` + `Swift (macOS Virtualization.framework)`  
+> **目标技术栈**：`Electron（硬核安全 Fuses + WebContentsView + Typed EIPC + Utility Process 池）` + `Pi 1.10.0 嵌入式 AI 运行时（@earendil-works/pi-*）` + `Vite / Rolldown + React 19 / TypeScript / Tailwind CSS v4 / shadcn/ui / @ai-sdk/react + Streamdown 2.x / Motion 15 / Sonner 2` + `Rust (napi-rs)` + `Go 1.26 系统服务群（四协议原生直通网关 + HCS Micro-VM + MCP + Policy/SQLite + K8s/SSH）` + `Swift (macOS Virtualization.framework)`  
 > **目标平台**：Windows 10/11（主力）+ macOS（Apple Silicon / Intel）  
 > **核心架构决策**：
 > - [ADR-0001：全面转向 Electron + Cowork 多语言沙箱架构](adr/0001-electron-cowork-stack.md)（基础桌面壳、Rust/Go/Swift 多语言沙箱、4 盘 Micro-VM、原生毛玻璃）
-> - [ADR-0002：去除外部黑盒 CLI，全面迁移至 Electron Utility Process 内自控 Vercel AI SDK v6 多模型内核](adr/0002-vercel-ai-sdk-v6-core.md)（局部替代 ADR-0001 第 4 项决策）
+> - [ADR-0002：去除外部黑盒 CLI，全面迁移至 Electron Utility Process 内自控多模型内核](adr/0002-vercel-ai-sdk-v6-core.md)（Worker 运行时部分已由 ADR-0004 替代）
+> - [ADR-0003：AI SDK v7 与 Renderer `@ai-sdk/react` + `ai-elements` + Streamdown 2.x 受控 UI 边界](adr/0003-vercel-ai-sdk-v7-and-chat-ui.md)（Worker 侧已由 ADR-0004 替代，Renderer 侧受控 UI 边界严格保留）
+> - [ADR-0004：Worker AI 运行时全面迁移至嵌入式 Pi 1.10.0，保留 Renderer `@ai-sdk/react` 边界与零退化安全护栏](adr/0004-pi-agent-runtime.md)（现行 Worker AI 运行时权威规范）
 
 ---
 
@@ -12,7 +14,7 @@
 
 1. **硬核桌面壳安全隔离与前后端彻底解耦**
    - Electron 构建期通过 `@electron/fuses` 全锁生产安全熔丝（`RunAsNode=false`、`EnableCookieEncryption=true`、`EnableNodeOptionsEnvironmentVariable=false`、`EnableNodeCliInspectArguments=false`、`EnableEmbeddedAsarIntegrityValidation=true`、`OnlyLoadAppFromAsar=true`）。
-   - 渲染层禁用 `<webview>`，全部基于现代安全视图（`sandbox: true`、`contextIsolation: true`、`nodeIntegration: false`、`webviewTag: false`、`disableDialogs: true`）；Preload 暴露前严格校验 `location.origin` 与顶层帧上下文，严禁泄漏裸 `ipcRenderer`；**`apps/desktop/src/renderer/` 严禁 `import` `ai` 或 `@ai-sdk/*`**。
+   - 渲染层禁用 `<webview>`，全部基于现代安全视图（`sandbox: true`、`contextIsolation: true`、`nodeIntegration: false`、`webviewTag: false`、`disableDialogs: true`）；Preload 暴露前严格校验 `location.origin` 与顶层帧上下文，严禁泄漏裸 `ipcRenderer`；**`apps/desktop/src/main/` 与 `apps/desktop/src/workers/` 严禁 `import` `ai` 或 `@ai-sdk/*`**；`apps/desktop/src/renderer/` 仅通过 `ElectronIpcChatTransport` 与 `CoworkEvent` 消费 `@ai-sdk/react`（`Chat`/`useChat`）与 `ai` 浏览器安全 UI 类型（严禁导入服务端 Provider SDK 或直连 LLM）。
    - AI 执行内核、外部 MCP 插件、全文检索、本地终端与系统级能力全部外移至 **Utility Process 池**、**Rust 进程内原生层** 或 **独立 Go/Swift 服务**，确保渲染层、主进程与外部工具故障隔离。
 2. **控制面与数据面分离（IPC 性能红线）**
    - **控制面**：通过共享契约包 `packages/ipc-contract`（TypeScript + `zod@^3.25.76`）定义强类型命名空间 EIPC（`$eipc_message$_navis.<domain>_$_<method>`），覆盖 12 个业务域（`window` / `cowork` / `approval` / `models` / `vm` / `skills` / `mcp` / `schedules` / `settings` / `storage` / `k8s` / `ssh`）。
@@ -21,9 +23,9 @@
    - 宿主机真实 API Key（加密存于 Windows DPAPI / macOS Keychain）、`~/.kube/config`、SSH 私钥与 Agent Socket **永远只留在宿主机 `ops-daemon` 与系统密钥库中，绝不注入 `agentRuntimeWorker` 或 Linux Micro-VM**。
    - Main 为每个 `(sessionId, profileId)` 向 `ops-daemon` 签发一次性 256-bit Lease Token（支持跨供应商子 Agent 按需追加独立租约，并在会话结束时统一吊销）；`agentRuntimeWorker` 仅持 Lease Token（或无密本地端点的 `navis-local-no-key`）访问 `ops-daemon` `/proxy/<profileId>/*` 与 `/mcp`。
    - 文件系统实施三道刚性防线：Local 模式经 `SessionPathTranslator` + Rust `@navis/native` `safe_fs` 句柄级 containment（防 `..` 与符号链接/重解析点逃逸）+ `hideGlobs` + Windows Job Object（`KILL_ON_JOB_CLOSE`）；VM 模式全部文件读写与 Shell 命令经 Main `VmClient` → `vmproto` → `cowork-svc`（`GetClientTokenFromConn` + `ValidateWritePathAsUser` + `systemDriveGate`）/ `navis-vm-darwin` → `navis-guestd`（硬锁 `/sessions/`，拒绝 `/run/navis/9p` 与 `/mnt/host`）→ `navis-fsguard` FUSE 强制执行 `ro` / `rw`（可写禁删，返 `EACCES` 触发 `upgrade_rwd` 提权审批）/ `rwd` / `hidefs`，绝不绕过 `fsguard` 直写宿主机盘。
-4. **自控 Vercel AI SDK v6 多模型内核 + 双轨四原生协议网关**
+4. **嵌入式 Pi 1.10.0 多模型内核 + 双轨四原生协议网关（ADR-0004）**
    - 彻底去除外部黑盒 CLI（Claude Code / Codex）与消费级官方 OAuth 订阅轨道，模型配置收敛为 **双轨（`api-key` / `external-gateway`）× 四原生协议（`anthropic` / `openai-responses` / `openai-chat` / `google`）**。
-   - AI 核心运行在宿主机 Utility Process `agentRuntimeWorker.ts` 内，锁定 **AI SDK v6（`ai@^6` / `@ai-sdk/provider@3.x` / `LanguageModelV3`）**，完整掌控流式思考、三层工具、三通道无重复 HITL 审批、真正跨供应商主/子 Agent 调度、两级自动与手动上下文压缩以及自管 `agent-messages.jsonl` 断点续聊。
+   - AI 核心运行在宿主机 Utility Process `agentRuntimeWorker.ts` 内，采用 MIT 许可的嵌入式 **`@earendil-works/pi-{coding-agent,agent-core,ai,mcp}@1.10.0`**（位于 `apps/desktop/src/workers/pi/`，静态内联扩展零 `jiti`，GA 关闭 Codemode），完整掌控流式思考、可插拔 Local/VM `Operations` 双沙箱、R19 Fail-Closed 审批扩展守卫、版本化三通道无重复 HITL 审批、真正跨供应商主/子 Agent 调度、原生 JSONL 树分支持久化（`pi-session.jsonl`）、两级自动与手动上下文压缩以及 R14 非破坏历史会话迁移。
 5. **开源可复现 VM 镜像边界与无虚拟化降级兜底**
    - 采用开源可复现 **4 盘 Linux Micro-VM 拓扑**，全部 Linux 镜像、内核与 Go/Swift 守护进程通过 `build/vm-image/` 流水线构建；Micro-VM 仅承担隔离文件/Shell 工具沙箱职责，无需在镜像内维护外部 LLM CLI 或 API Key。
    - 在硬件虚拟化不可用的机器上，经用户显式签署 **`LocalExecConsent`** 后降级至本机 `LocalExecutionBackend`（`safe_fs` + Job Object + 剥离环境 LLM 凭据）。
@@ -40,8 +42,8 @@
 | :--- | :--- | :--- |
 | **Monorepo 与构建** | **npm workspaces** + **`electron-vite` (Vite / Rolldown)** + `electron-builder` / MSIX 打包 | 统一管理 Electron 壳、IPC 契约、React 前端、Rust 插件、Swift 桥接与 Go 服务 |
 | **外层桌面壳** | **Electron** + `@electron/fuses` 全锁 + `WebContentsView` + `@navis/ipc-contract` + Utility Process 池 | 跨平台一致渲染、强进程隔离与 `navis-file://` 安全预览 |
-| **自控 AI 内核** | **Vercel AI SDK v6**（`ai@^6.0.348` + 4 原生 Provider SDK + `@ai-sdk/mcp@^1.0.110`）运行于 `agentRuntimeWorker` | `streamText` 多步回合、5 档思考/推理流、三层工具与风险门控、真正跨供应商子 Agent、上下文自动/手动压缩、自管 `agent-messages.jsonl` 续聊 |
-| **前端 UI** | **React 19 + TypeScript + Tailwind CSS v4 + shadcn/ui + Zustand + Monaco + Dockview + xterm.js** | Cowork 会话/审批/目录授权/产出物/跨供应商模型与路由配置、K8s 多集群工作台与 Linux SSH/SFTP 工作台（零 `ai`/`@ai-sdk/*` 导入） |
+| **嵌入式 AI 内核** | **Pi 1.10.0**（`@earendil-works/pi-{coding-agent,agent-core,ai,mcp}@1.10.0` + `typebox` + `pdfjs-dist`）运行于 `agentRuntimeWorker`（`src/workers/pi/`） | `AgentSession` 多步回合、5 档思考/推理流、可插拔 Local/VM `Operations`、R19 Fail-Closed 审批守卫、版本化三通道 HITL、真正跨供应商子 Agent、原生 `pi-session.jsonl` 树分支与队列协调、上下文自动/手动压缩（`src/main/` 与 `src/workers/` 零 `ai`/`@ai-sdk/*` 导入） |
+| **前端 UI** | **React 19 + TypeScript + Tailwind CSS v4 + shadcn/ui + `@ai-sdk/react` (`ElectronIpcChatTransport`) + Streamdown 2.x + Motion 15 + Sonner 2 + Zustand + Monaco + Dockview + xterm.js** | 5 套离线可变字体、OKLCH 温润宣石/哑光曜石双主题、Cowork 会话/树分支/队列/审批/产出物/模型路由、K8s 多集群工作台与 Linux SSH/SFTP 工作台（Renderer 仅保留 `@ai-sdk/react` + `ai` UI 类型，严禁直连模型或导入 Provider SDK） |
 | **进程内原生层（Rust）** | `packages/navis-native`（**Rust + `napi-rs`**） | `safe_fs` 防符号链接逃逸、`process_job`（Windows Job Object）、DPAPI/Keychain、WinINet/系统根 CA |
 | **Windows VM 服务（Go）** | `services/cowork-svc`（**Go 1.26 LocalSystem 服务 + `--console` 开发模式**） | Named Pipe 鉴权、HCS v2 Micro-VM 生命周期、Plan9 动态挂载、`systemDriveGate`、`gvisor-tap-vsock` 虚拟网关、`vmproto` 远端工具 RPC 转发与零丢控制帧 |
 | **macOS VM 层（Swift）** | `packages/navis-swift`（**Swift Package `navis-vm-darwin`**） | `VZVirtualMachine` + VirtioFS + vsock + 并发 RPC 派发，复用同一套 4 盘 Linux 镜像与 `vmproto` 协议，无需 root 提权 |
@@ -53,13 +55,13 @@
 ```mermaid
 flowchart TB
   subgraph Electron["Electron 应用进程群 (6 项 Fuses 全锁 + sandbox=true + Typed EIPC)"]
-    UI["Renderer (React 19, 严禁 import ai/*)\nCowork / TurnStatus / ApprovalCard / SubagentTreeCard / K8s & SSH 工作台"]
+    UI["Renderer (React 19 + @ai-sdk/react ElectronIpcChatTransport + Streamdown 2.x)\nCowork / TurnStatus / ApprovalCard / SubagentTreeCard / K8s & SSH 工作台"]
     Preload["preload/index.ts (origin + top-frame 强校验, 零裸 ipcRenderer)"]
-    Main["Main Process\nCoworkManager / OpsDaemonClient / VmClient(单例) / CoworkHostTools(internalMcp) / SettingsStore"]
+    Main["Main Process (零 ai/@ai-sdk/*)\nCoworkManager / OpsDaemonClient / VmClient(单例) / CoworkHostTools(internalMcp) / SettingsStore"]
     Rust["@navis/native (Rust napi-rs .node)\nsafe_fs / JobObject / DPAPI / Keychain / WinINet / RootCA"]
 
-    subgraph Workers["Utility Process 隔离池"]
-      AgentW["agentRuntimeWorker (Vercel AI SDK v6)\nstreamText / ProviderFactory / toolRiskPolicy / BuiltinTools\nLocal & VmExecutionBackend / @ai-sdk/mcp / SubagentOrchestrator / ContextCompactor / transcriptStore"]
+    subgraph Workers["Utility Process 隔离池 (零 ai/@ai-sdk/*)"]
+      AgentW["agentRuntimeWorker (Pi 1.10.0 · src/workers/pi/)\nPiSessionHost / piModelBridge / toolRiskPolicy / navisToolsFactory\nLocalOperations & VmOperations / piMcpBridge / PiSubagentOrchestrator / NavisQueueCoordinator / piSessionPersistence"]
       McpW["mcpRuntimeWorker (第三方外部 Stdio/HTTP MCP 隔离宿主)"]
       SearchW["transcriptSearchWorker (transcript.jsonl 离线全文检索)"]
       StallW["stallSamplerWorker (主进程事件循环卡顿看门狗)"]
@@ -109,37 +111,46 @@ navis/
 ├── .github/workflows/
 │   └── build-vm-image.yml               # Linux 4 盘 VM 镜像 x64/arm64 开源 CI 流水线
 │
-├── apps/desktop/                        # 【Electron 桌面壳、AI SDK v6 内核与 React 19 工作台】
-│   ├── package.json                     # 锁定 ai@^6.0.348 + 5 个 @ai-sdk/* + zod@^3.25.76
-│   ├── electron.vite.config.ts          # Vite / Rolldown 多入口构建（Main / Preload / 5 Workers / Renderer）
-│   ├── electron-builder.yml             # Windows NSIS/MSIX + macOS DMG 打包（unpack *.node + Go extraResources）
+├── apps/desktop/                        # 【Electron 桌面壳、Pi 1.10.0 运行时与 React 19 工作台】
+│   ├── package.json                     # 锁定 @earendil-works/pi-*@1.10.0 + Renderer @ai-sdk/react + ai + 5 离线可变字体
+│   ├── electron.vite.config.ts          # Vite / Rolldown 多入口构建（Main / Preload / Workers / Renderer）
+│   ├── electron-builder.yml             # Windows NSIS/MSIX + macOS DMG 打包（smartUnpack: false + 精确 asarUnpack + Go extraResources）
 │   ├── scripts/flip-fuses.mjs           # @electron/fuses 6 项生产安全熔丝锁定与校验脚本
 │   └── src/
-│       ├── main/                        # 主进程：index / coworkManager / opsDaemonClient / vmClient / ipcHandlers
+│       ├── main/                        # 主进程（零 ai/@ai-sdk/*）：index / coworkManager / opsDaemonClient / vmClient / ipcHandlers
 │       │                                #        modelPresets / modelCatalog / settingsStore / storageManager
 │       │                                #        k8sBridge / sshBridge / localPtyManager / internalMcp/
+│       ├── shared/                      # 跨进程共享校验器（workerEnv.ts R04 / channelBApprovalValidation.ts R06）
 │       ├── preload/index.ts             # origin & top-frame 强校验 + 冻结 Typed EIPC 桥接（零裸 ipcRenderer）
-│       ├── workers/
+│       ├── workers/                     # Utility Process 隔离池（全目录零 ai/@ai-sdk/*）
 │       │   ├── workerMessages.ts        # AgentWorker* / McpWorker* / SearchWorker* / StallWorker* 强类型协议
-│       │   ├── agentRuntimeWorker.ts    # Vercel AI SDK v6 Utility Process 入口 (navis-agent-runtime)
-│       │   ├── agent/                   # 自控多模型内核模块集：
-│       │   │   ├── types.ts             #   ExecutionBackend / AgentHostBridge / TranscriptRecord 等内部契约
-│       │   │   ├── providerFactory.ts   #   四协议模型工厂、思考档位、Prompt Caching、<think> 中间件
-│       │   │   ├── toolRiskPolicy.ts    #   引擎无关风险评估与只读 Shell 词法分析器 + MCP annotations 门控
-│       │   │   ├── executionBackend.ts  #   LocalExecutionBackend (@navis/native) 与 VmExecutionBackend (vmproto)
-│       │   │   ├── builtinTools.ts      #   Read / Write / Edit / Glob / Grep / Bash / ask_user / Task / stop_task
-│       │   │   ├── hostToolBridge.ts    #   Worker ↔ Main 异步 RPC 桥（acquire_model_lease / mcp_rpc / vm_*）
-│       │   │   ├── mcpToolAggregator.ts #   @ai-sdk/mcp 直连 /mcp + RPC 聚合内部宿主与外部 mcpRuntimeWorker 工具
-│       │   │   ├── approvalGate.ts      #   AI SDK v6 needsApproval 暂停/恢复、updatedInput 覆写与 denied 保护
-│       │   │   ├── subagentOrchestrator.ts # 真正跨供应商子 Agent 调度（动态 Lease、只读收敛、并发上限 4、stop_task）
-│       │   │   ├── contextCompactor.ts  #   70% pruneMessages + 82% LLM 摘要自动压缩与手动 /compact
-│       │   │   ├── transcriptStore.ts   #   agent-messages.jsonl 追加存储、compaction 锚点与老会话回填
-│       │   │   └── sessionRunner.ts     #   streamText 回合循环与 15 种 CoworkEvent 映射
+│       │   ├── agentRuntimeWorker.ts    # Pi 1.10.0 Utility Process 入口 (navis-agent-runtime)
+│       │   ├── pi/                      # 嵌入式 Pi 1.10.0 运行时模块集：
+│       │   │   ├── types.ts             #   PiHostToolBridge / NavisControlledToolDefinition 等契约
+│       │   │   ├── piModelBridge.ts     #   每任务隔离 ModelRuntime、四协议映射、思考档位与 Lease 轮换（R20）
+│       │   │   ├── thinkTagStream.ts    #   本地模型 <think> 流式提取器
+│       │   │   ├── toolRiskPolicy.ts    #   统一归一化风险评估、只读 Shell 词法分析器与 MCP annotations 门控
+│       │   │   ├── executionCore.ts     #   Local/VM 共享沙箱原语、hideGlobs 与子进程 env 二次过滤（R04）
+│       │   │   ├── localOperations.ts   #   LocalOperations（@navis/native safe_fs + JobObject）
+│       │   │   ├── vmOperations.ts      #   VmOperations（vmproto → guestd → fsguard + R01 8 MiB 截断拒写）
+│       │   │   ├── navisToolsFactory.ts #   Tier-1 工具装配（read/write/edit/ls/find/grep/bash/webfetch/read_pdf/ask_user/task/stop_task）
+│       │   │   ├── hostToolBridge.ts    #   Worker ↔ Main 异步 RPC 桥（acquire_*_lease / revoke / cancel_mcp / mcp_rpc / vm_* / host_dialog）
+│       │   │   ├── navisApprovalExtension.ts # R19 Fail-Closed 审批扩展守卫与 R06 版本化 Channel B 决策状态机
+│       │   │   ├── piMcpBridge.ts       #   @earendil-works/pi-mcp (2026-07-28) 直连 /mcp + R07 内部唯一 UUID invocationId + 外部 MCP 聚合
+│       │   │   ├── mcpModelOutput.ts    #   K8s/外部 MCP 6 级 Token 预算与分页裁切
+│       │   │   ├── piSubagentOrchestrator.ts # 跨供应商子 Agent（R09/R20/R21/R22/R23 终态白名单与三入口取消守卫）
+│       │   │   ├── navisCompactionExtension.ts # 70% 软修剪 + 82% 结构化摘要自动/手动压缩
+│       │   │   ├── piSessionPersistence.ts # 固定 pi-session.jsonl 树持久化、查看/编辑分支分离与隔离 Fork（R10）
+│       │   │   ├── legacySessionMigration.ts # R14 非破坏 agent-messages.jsonl → pi-session.jsonl 四类历史审批对账
+│       │   │   ├── queueCoordinator.ts  #   R11 单一队列协调器（starting 锁、entryId 归属回滚与 unwinding/canResume）
+│       │   │   ├── attemptCancellationGuard.ts # R23 主子任务共用三入口取消守卫（保留 Pi WeakMap 身份）
+│       │   │   ├── piEventBridge.ts     #   Pi AgentSessionEvent → CoworkEvent（18+7 增量事件）映射
+│       │   │   └── piSessionHost.ts     #   PiSessionHost 会话生命周期与全部 Worker 指令调度
 │       │   ├── mcpRuntimeWorker.ts      # 第三方外部 Stdio/HTTP MCP Server 隔离宿主
 │       │   ├── transcriptSearchWorker.ts# transcript.jsonl 离线全文检索
 │       │   ├── stallSamplerWorker.ts    # 主进程事件循环卡顿看门狗
 │       │   └── ptyHostWorker.ts         # 本地终端进程隔离
-│       └── renderer/                    # React 19 + Tailwind v4 + Zustand 工作台（Cowork / K8s / SSH / Settings）
+│       └── renderer/                    # React 19 + Tailwind v4 + @ai-sdk/react + Streamdown 2.x + Motion 15 + Sonner 2 工作台
 │
 ├── packages/
 │   ├── ipc-contract/                    # 【共享强类型 EIPC 契约】@navis/ipc-contract (TypeScript + zod@^3.25.76)
@@ -201,7 +212,7 @@ navis/
      - `navis.k8s` / `navis.ssh`：K8s 多集群/Helm/SSA Diff/Port-Forward/Audit 与 Linux SSH/SFTP/XTMON/Tunnel/Local PTY 控制面。
    - 实时流事件采用 15 种判别联合类型：`session.init`（含 `engine: "ai-sdk"`、`provider`、`model`、`mcpStatus`）、`text.delta`、`thinking.delta`、`tool.call`、`tool.result`、`approval.requested`、`dialog.requested`、`subagent.started`、`subagent.progress`、`subagent.done`、`output.updated`、`mounts.updated`、`mcp.status`、`turn.done`、`error`。
 4. **专用 Utility Process 隔离池（`apps/desktop/src/workers/`）**
-   - `agentRuntimeWorker`（`serviceName: "navis-agent-runtime"`）：承载 Vercel AI SDK v6 自控多模型内核、内置工具、风险策略、Local/VM 双执行后端、跨供应商子 Agent 编排、`@ai-sdk/mcp` 客户端、两级上下文压缩与 `agent-messages.jsonl` 持久化；
+   - `agentRuntimeWorker`（`serviceName: "navis-agent-runtime"`）：承载嵌入式 Pi 1.10.0 运行时（`apps/desktop/src/workers/pi/`）、可插拔 Local/VM `Operations` 双沙箱、R19 Fail-Closed 审批扩展守卫、版本化 Channel B HITL、跨供应商子 Agent 编排、`@earendil-works/pi-mcp` 客户端、两级上下文压缩、`NavisQueueCoordinator` 队列协调器与 `pi-session.jsonl` 原生树持久化；
    - `mcpRuntimeWorker`：独立托管用户自定义第三方 Stdio/HTTP MCP Server（含 Windows Job Object 与代理环境继承），经 Main `mcp_rpc` 桥接至 `agentRuntimeWorker`；
    - `transcriptSearchWorker`：对 `<workspaceDir>/transcript.jsonl` 执行离线全文检索；
    - `stallSamplerWorker`：主进程心跳与事件循环卡顿看门狗；
@@ -286,44 +297,35 @@ navis/
 | **轨道一：内置直连网关 (`api-key`)** | Anthropic API、OpenAI API、**Google Gemini API**、**DeepSeek、Kimi (Moonshot)、智谱 GLM / Z.ai、Qwen、MiniMax、OpenRouter、Ollama / vLLM** | `agentRuntimeWorker` 按 Profile 的 `protocol` 实例化对应 AI SDK v6 原生 Provider，指向 `http://127.0.0.1:<port>/proxy/<profileId>`（或无密本地 Ollama） | 真实 API Key 仅经 Rust DPAPI/Keychain 加密留宿主机；Worker 仅获一次性 256-bit Lease Token；统一 SQLite Token/缓存/费用账本与同协议 429/5xx Fallback |
 | **轨道二：外部兼容网关 (`external-gateway`)** | 自建或团队部署的 **LiteLLM、New API、One API、OpenRouter 网关、企业内部网关** | Profile 配置 `Base URL + Virtual Key + Protocol (anthropic / openai-responses / openai-chat / google)`，经同一 Lease Token 代理机制接入 | 与轨道一共享统一零凭据隔离与费用记账 |
 
-#### 四原生协议与 AI SDK v6 Provider 映射
+#### 四原生协议与 Pi 1.10.0 (`@earendil-works/pi-ai`) 协议映射
 
-| 协议 (`ModelProtocol`) | AI SDK v6 包 | 鉴权头模式 | 思考/推理与缓存特性 |
+| 协议 (`ModelProtocol`) | Pi 1.10.0 底层 API (`piModelBridge.ts`) | 鉴权头模式 | 思考/推理与缓存特性 |
 | :--- | :--- | :--- | :--- |
-| **`anthropic`** | `@ai-sdk/anthropic@^3.0.148` | `x-api-key` / `bearer`（代理仅传 `apiKey: leaseToken`，严禁双传 `authToken`） | Claude 4.6+ 自适应思考 (`adaptive`)、国产 Anthropic 兼容预算思考 (`budgetTokens`)、原生 System `ephemeral` Prompt Caching |
-| **`openai-responses`** | `@ai-sdk/openai@^3.0.149` | `bearer` | 默认 Responses API，`store: false` + `include: ["reasoning.encrypted_content"]` + `promptCacheKey: sessionId` + 6 档 `reasoningEffort` |
-| **`openai-chat`** | `@ai-sdk/openai-compatible@^2.0.96` | `bearer` / `none` | 强制 `includeUsage: true`，按 `name` 注入 `providerOptions`（Qwen/DeepSeek/GLM/MiniMax 思考开关），原生往返 `reasoning_content`，本地 Ollama/vLLM 额外包裹 `extractReasoningMiddleware({ tagName: "think" })` |
-| **`google`** | `@ai-sdk/google@^3.0.155` | `x-goog-api-key` | 直连 `/v1beta` `streamGenerateContent`；Gemini 2.5 `thinkingBudget` / Gemini 3+ `thinkingLevel`、`includeThoughts: true` 与 `thoughtSignature` 往返 |
+| **`anthropic`** | `anthropic-messages` | `x-api-key` / `bearer`（代理仅传 256-bit Lease Token） | Claude 4.6+ 自适应思考与国产 Anthropic 兼容预算思考、原生 Prompt Caching |
+| **`openai-responses`** | `openai-responses` | `bearer` | 默认 Responses API、无状态加密推理与 6 档 `reasoningEffort`、会话级 Prompt Cache Key |
+| **`openai-chat`** | `openai-completions` | `bearer` / `none` | `compat` Schema 精准适配 Qwen/DeepSeek/GLM/MiniMax 思考与 `reasoning_content`；本地 Ollama/vLLM 额外挂载 `thinkTagStream.ts` 实时 `<think>` 提取 |
+| **`google`** | `google-generative-ai` | `x-goog-api-key` | 直连 `/v1beta` `streamGenerateContent`；Gemini 2.5 `thinkingBudget` / Gemini 3+ `thinkingLevel`、`includeThoughts` 与 `thoughtSignature` 往返 |
 
 ---
 
-### 4.7 Vercel AI SDK v6 自控内核、三层工具、三通道 HITL 与跨供应商子 Agent
+### 4.7 Pi 1.10.0 嵌入式运行时、三层工具、版本化三通道 HITL 与跨供应商子 Agent（ADR-0004）
 
-1. **回合引擎与事件映射（`sessionRunner.ts`）**
-   - 以 `streamText` + `stopWhen: stepCountIs(50)` + `prepareStep` 驱动多步回合，实时将 `fullStream`（`text-delta`、`reasoning-delta`、`tool-call`、`tool-approval-request`、`tool-result`、`tool-output-denied`、`finish`）映射为 15 种 `CoworkEvent`，保证前端 `TurnStatus`、旁白分类器、`ApprovalCard`、`SubagentTreeCard` 零破坏复用，且每轮（含中断/异常）均必发 `turn.done`。
-   - 中断与取消统一调用无参 `AbortController.abort()`（或 `DOMException(..., "AbortError")`），严禁传普通字符串。
+1. **会话宿主与事件映射（`piSessionHost.ts` + `piEventBridge.ts`）**
+   - 基于 `@earendil-works/pi-coding-agent@1.10.0` `createAgentSession()` 驱动多步回合（全部扩展通过 `DefaultResourceLoader({ noExtensions: true, extensionFactories })` 静态内联加载，零 `jiti`，GA 关闭 `codemode`），实时映射 18 种基础 + 7 种增量 `CoworkEvent`（`tool.delta`、`skill.activated`、`approval.updated`、`approval.resolved` 四终态、`queue.updated`、`session.tree.updated`、`compaction.status`），经 `ElectronIpcChatTransport` 对接 Renderer `@ai-sdk/react` `Chat` 与 `Streamdown 2.x`。
+   - 主子任务共用 `createAttemptCancellationGuard()`（R23，三入口取消拦截，统一使用无参或 `new DOMException(reason, "AbortError")` 中止）。
 2. **三层统一工具体系**
-   - **层一（内置工具 `builtinTools.ts`）**：`Read`、`Write`、`Edit`、`Glob`、`Grep`、`Bash`、`ask_user`、`Task`、`stop_task`；根据会话模式透明绑定 `LocalExecutionBackend`（`@navis/native`）或 `VmExecutionBackend`（`vmproto` → `guestd` → `fsguard`）。
+   - **层一（可插拔内置工具 `navisToolsFactory.ts`）**：`read`、`write`、`edit`、`ls`、`find`、覆写 `grep`、定制 `bash`（含后台任务、`controlledWebCommand` 与 `navis-ensure-kubectl`）、`webfetch`（R05 仅 `80`/`443` 端口 + 逐跳跨源授权）、`read_pdf`（纯 JS `pdfjs-dist`）、`ask_user`、`task`、`stop_task`；透明绑定 `LocalOperations`（`@navis/native`）或 `VmOperations`（`vmproto` → `guestd` → `fsguard` + R01 8 MiB 截断拒写）；只读会话物理移除写/编排工具。
    - **层二（进程内 Cowork 宿主工具 `internalMcp/`）**：`cowork`（`present_files` / `list_session_workspace` / `request_cowork_directory` / `allow_cowork_file_delete`）、`scheduled-tasks`、`skills`，经 Worker ↔ Main `mcp_rpc` 桥接并保留 `mcp__<server>__*` 命名。
-   - **层三（MCP 生态工具 `mcpToolAggregator.ts`）**：
-     - `ops-daemon /mcp`（33 个 Workspace / K8s / SSH 工具）：由 `@ai-sdk/mcp` 通过 Streamable HTTP（携带 Lease Token 与 `X-Navis-Session-Id`）直连；
-     - 用户外部 MCP（Stdio / HTTP）：由 `mcpRuntimeWorker` 隔离托管，经 Main `mcp_rpc` 暴露并规范化空 `properties: {}`，受 MCP `annotations`（`readOnlyHint` / `destructiveHint`）风险门控。
-3. **三通道无重复 HITL 审批（`toolRiskPolicy.ts` + `approvalGate.ts`）**
-   ```text
-   AI SDK v6 工具调用
-     ├─ 内置高危工具 / 外部用户 MCP ──► AI SDK v6 needsApproval 暂停流 + tool-approval-response 恢复 ──┐
-     ├─ rw 目录删文件被 fsguard 拦截 ──► fs_delete_blocked (先升 rwd 再恢复执行)                      ├──► 前端统一 HITL 审批卡
-     ├─ ops-daemon /mcp 变更类工具   ──► Go policy.ApprovalGate 独占阻塞 (客户端免重复弹窗 + SSA Diff) ──┤        │
-     └─ ask_user / 目录挂载          ──► 交互式追问卡 / 宿主目录选择弹窗 (响应 AbortSignal)           ──┘   批准 / 覆写 / 拒绝
-   ```
-   - 完整保留只读 Shell 词法分析器（`scanShellScript` / `isSafeReadOnlyBashCommand`）与 `ask` / `auto` / `bypass` 三档权限策略；`destructive` 等级硬禁 `allow_always`；支持审批恢复前覆写 `updatedInput`；遇 `tool-output-denied` 时保护前端 `denied` 工具态不被错误结果覆写。
-4. **真正跨供应商主/子 Agent 调度（`subagentOrchestrator.ts`）**
-   - `Task` 工具根据 `AgentModelConfig`（全局默认 + `Explore` / `Plan` / `Review` / `General` 角色覆写）按需通过 `acquire_model_lease` 申请目标供应商的独立 256-bit Lease Token 并实例化原生 `LanguageModel`（例如主 Agent 用 Claude/GPT，子 Agent `Explore` 用 DeepSeek/Gemini）。
-   - `Explore`/`Plan`/`Review` 自动收敛为只读工具集；最大嵌套深度 1、单会话并发上限 4、最大步数 25；`stop_task` 精确取消指定子任务；实时发射 `subagent.started` / `subagent.progress` / `subagent.done` 驱动 `SubagentTreeCard`。
-5. **标准化 Session Workspace、两级上下文压缩与双文件断点续聊**
-   - 每个会话拥有隔离目录 `<workspaceDir>`（VM 内映射 `/sessions/<sessionId>/`）：`uploads/`（只读输入）、`outputs/`（产出物，支持 `navis-file://` 安全预览）、`mnt/<alias>/`（宿主机挂载目录，受 `ro`/`rw`/`rwd`/`hidefs` 保护）、`scratchpad/`。
-   - **双文件持久化**：保留 `transcript.jsonl`（`TimelineEntry` 行格式供 `transcriptSearchWorker` 全文检索），新增 `agent-messages.jsonl`（`AgentTranscriptStore` 追加保存 `ModelMessage[]`、`compaction` 锚点与 `approval_checkpoint`），支持跨重启与热切模型无损续聊，并自动从老会话 `session.timeline` 合成 `legacyTimelineSeed` 平滑迁移。
-   - **两级上下文压缩（`contextCompactor.ts`）**：`prepareStep` 在 `>= 70%` 上下文水位执行 `pruneMessages` + 超大旧工具输出截断（> 8 KiB），`>= 82%` 执行 LLM 结构化摘要压缩并写 `compaction` 锚点（绝不拆散 `tool-call`/`tool-result` 配对）；同时提供 `cowork.compactSession` EIPC 与对话输入框 `/compact` 手动触发。
+   - **层三（MCP 生态工具 `piMcpBridge.ts` + `mcpModelOutput.ts`）**：
+     - `ops-daemon /mcp`（33 个 Workspace / K8s / SSH 工具）：由 `@earendil-works/pi-mcp@1.10.0`（锁定 `protocol: "2026-07-28"`、360s 超时、`openGetStream: false`）直连，每次调用内部强制生成唯一 UUID `_meta.navisInvocationId` 并配合 Go `PropagateRequestCancellation: true` 与 `POST /api/approvals/cancel-by-invocation`（R07）；
+     - 用户外部 MCP（Stdio / HTTP）：由 `mcpRuntimeWorker` 隔离托管，受 MCP `annotations`（`readOnlyHint` / `destructiveHint`）及只读会话 `(serverId, rawToolName)` 稳定映射白名单门控（R03）。
+3. **R19 Fail-Closed 守卫与版本化三通道无重复 HITL（`navisApprovalExtension.ts` + `shared/channelBApprovalValidation.ts`）**
+   - 任何主/子会话启动或 `session.reload()` 均先通过 `assertRequiredNavisExtensionsReady()` 确证 `<inline:navis-approval>` 零错误且 `tool_call` 处理器就绪，否则立即 `dispose()` 并抛 `ApprovalExtensionInitError`（0 回合、0 执行）。
+   - Channel A（`mcp__navis__*`）独占 Go `policy.ApprovalGate` + SQLite CAS 决胜与 PROD/查元失败禁 `allow_always`（R02/R07）；Channel B（内置高危工具与外部 MCP）由 Main 与 Worker 共享单一校验模块实施按 `action` 判别联合、`decision` 单一规范字段、必填 `revision`/`confirmToken`、`approval.updated` 原位刷新与权威 `approval.resolved` 移卡（R06）；Channel C（`upgrade_rwd`）与 Channel A 双端硬拒 `updatedInput`。
+4. **真正跨供应商主/子 Agent 调度（`piSubagentOrchestrator.ts`）**
+   - 按 `AgentModelConfig` 申请每任务隔离的 `ModelRuntime` + 独立 256-bit `taskScope` 模型/MCP 租约（R20/R21，部分签发失败即时回滚，吊销失败入队重试）；`Explore`/`Plan`/`Review` 物理只读且不改写父权限；显式 `stopReason` 白名单输出 `done | truncated | error | stopped` 四终态（R22）。
+5. **原生 JSONL 树持久化、队列协调、两级压缩与非破坏历史迁移**
+   - 固定 `<workspaceDir>/pi-session.jsonl` 存储原生树分支，分离查看/编辑分支并持久化 `activeLeafId`，`regenerateTurnWithRollback` 直调真实 `session.refreshContext()`，`forkSession` 隔离目标目录（R10）；旧 `agent-messages.jsonl` 与 `transcript.jsonl` 保持只读不删，首次打开由 `legacySessionMigration.ts` 完成四类历史审批幂等对账（R14）；`NavisQueueCoordinator` 统一管理 Follow-Up 预启动锁定、`entryId` 归属回滚与 `unwinding`/`canResume` 广播（R11）；`navisCompactionExtension.ts` 实施 70% 软修剪 + 82% 结构化摘要自动/手动压缩。
 
 ---
 
@@ -340,7 +342,7 @@ navis/
 
 ### 5.2 核心多语言依赖选型清单
 
-- **Electron & AI 内核 / 前端侧**：`Electron` + `@electron/fuses` + `electron-vite` (Vite/Rolldown) + `electron-builder`；**Vercel AI SDK v6**（锁定 `ai@^6.0.348`、`@ai-sdk/anthropic@^3.0.148`、`@ai-sdk/openai@^3.0.149`、`@ai-sdk/openai-compatible@^2.0.96`、`@ai-sdk/google@^3.0.155`、`@ai-sdk/mcp@^1.0.110`，共享 `@ai-sdk/provider@3.x` 与 `zod@^3.25.76`）；`React 19` + `TypeScript 5` + `Tailwind CSS v4` + `lucide-react` + `Zustand` + `Vitest` + `dockview` + `@xterm/xterm` + `monaco-editor` + `@tanstack/react-virtual`。
+- **Electron & AI 内核 / 前端侧**：`Electron 45` + `@electron/fuses` + `electron-vite` (Vite/Rolldown) + `electron-builder`；Worker 侧锁定 **`@earendil-works/pi-{coding-agent,agent-core,ai,mcp}@1.10.0`** + `typebox` + `pdfjs-dist`（零 `ai`/`@ai-sdk/*` 导入）；Renderer 侧保留 **`@ai-sdk/react` + `ai` UI 类型**（仅经 `ElectronIpcChatTransport` / `CoworkEvent` 消费）+ `streamdown@2.x` + `motion@15` + `sonner@2` + 5 套 `@fontsource-variable/*` 离线可变字体 + `React 19` + `TypeScript 5` + `Tailwind CSS v4` + `lucide-react` + `Zustand` + `Vitest` + `dockview` + `@xterm/xterm` + `monaco-editor` + `@tanstack/react-virtual`。
 - **Rust 侧（`packages/navis-native`）**：`napi` + `napi-derive`、`windows` crate（File/JobObject/DPAPI/WinINet/CryptoAPI）。
 - **Go 侧（`services/`，以零 CGo 为第一原则）**：零 CGo 纯 Go 四协议原生直通 LLM 网关、`github.com/modelcontextprotocol/go-sdk`（MCP Server + 30s SSE Keep-Alive）、`modernc.org/sqlite`（纯 Go SQLite WAL）、`github.com/coder/websocket`、`github.com/Microsoft/go-winio`（Windows Named Pipe）、`github.com/containers/gvisor-tap-vsock`（用户态网络栈）、`github.com/hanwen/go-fuse/v2`（Linux FUSE）、`k8s.io/client-go`、`helm.sh/helm/v4`、`sigs.k8s.io/kustomize/api`、`golang.org/x/crypto/ssh`、`github.com/pkg/sftp/v2`。
 - **Swift 侧（`packages/navis-swift`）**：Apple `Virtualization.framework`（Swift Package Manager，macOS 13+）。

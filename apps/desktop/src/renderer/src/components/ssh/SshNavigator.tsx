@@ -2,20 +2,20 @@ import {
   Clock,
   Flame,
   Home,
-  LayoutGrid,
   Plus,
   Server,
+  SquareTerminal,
   Star,
-  Terminal,
   X,
 } from "lucide-react";
 import { useEffect, useMemo } from "react";
 import { isProdEnv } from "../../lib/opsTheme";
 import { type SshQuickView, useSshStore } from "../../store/useSshStore";
+import { NavisIcon } from "../ui/NavisIcon";
 import { SshFolderTree } from "./SshFolderTree";
 import { SshLocalShellPicker } from "./SshLocalShellPicker";
 import { disposeSshTerminalSession } from "./SshTerminalPane";
-import { openConcurrentWorkspace, openCreateHostModal } from "./sshUiEvents";
+import { openCreateHostModal } from "./sshUiEvents";
 
 export function SshNavigator() {
   const hosts = useSshStore((s) => s.hosts);
@@ -67,6 +67,7 @@ export function SshNavigator() {
   return (
     <div
       data-testid="ssh-navigator"
+      data-density="compact"
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       {/* Top Primary Actions */}
@@ -75,20 +76,23 @@ export function SshNavigator() {
           type="button"
           onClick={() => openCreateHostModal({ groupId: selectedGroupId })}
           data-testid="ssh-nav-create-host-btn"
-          className="cds-ghost-btn group flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-2 text-[13px] font-medium"
+          className="cds-ghost-btn group flex h-8 w-full cursor-pointer items-center justify-between rounded-lg border px-2.5 text-[12.5px] font-medium active:scale-[0.98]"
           style={{
             backgroundColor: "var(--bg-elevated)",
-            color: "var(--text-primary)",
-            boxShadow:
-              "inset 0 0 0 1px var(--border-hairline), var(--specular-top)",
+            borderColor: "var(--border-subtle)",
+            color: "var(--ink-primary)",
+            boxShadow: "var(--specular-top)",
           }}
         >
-          <span className="flex items-center gap-2.5">
+          <span className="flex items-center gap-2">
             <span
-              className="flex size-5 items-center justify-center rounded-md text-white"
-              style={{ backgroundColor: "var(--accent)" }}
+              className="flex size-4 items-center justify-center rounded"
+              style={{
+                backgroundColor: "var(--accent-solid)",
+                color: "var(--ink-on-accent)",
+              }}
             >
-              <Plus className="size-3.5" />
+              <NavisIcon icon={Plus} scale="xs" />
             </span>
             <span>新建主机</span>
           </span>
@@ -103,37 +107,21 @@ export function SshNavigator() {
             workspaceMode === "home" && selectedGroupId === null
               ? {
                   backgroundColor: "var(--bg-active)",
-                  color: "var(--text-primary)",
+                  color: "var(--ink-primary)",
                   fontWeight: 500,
                 }
-              : { color: "var(--text-secondary)" }
+              : { color: "var(--ink-secondary)" }
           }
         >
           <span className="flex items-center gap-2">
-            <Home className="size-3.5 shrink-0" />
+            <NavisIcon icon={Home} scale="sm" />
             <span>连接中心 (Home)</span>
           </span>
           <span
             className="font-mono text-[10.5px] tabular-nums"
-            style={{ color: "var(--text-muted)" }}
+            style={{ color: "var(--ink-tertiary)" }}
           >
             {counts.all}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            const ids = Array.from(new Set(openTabs.map((t) => t.hostId)));
-            openConcurrentWorkspace(ids);
-          }}
-          data-testid="ssh-nav-concurrent-btn"
-          className="navis-row-hover flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-[12.5px]"
-          style={{ color: "var(--text-secondary)" }}
-        >
-          <span className="flex items-center gap-2">
-            <LayoutGrid className="size-3.5 shrink-0" />
-            <span>多主机并发会话</span>
           </span>
         </button>
 
@@ -280,14 +268,18 @@ export function SshNavigator() {
                         style={{ backgroundColor: dotColor }}
                       />
                     </span>
-                    <Terminal className="size-3 shrink-0 opacity-70" />
+                    <NavisIcon
+                      icon={SquareTerminal}
+                      scale="xs"
+                      className="opacity-75"
+                    />
                     <span className="min-w-0 flex-1 truncate">{tab.title}</span>
                     {prod && (
                       <span
                         className="shrink-0 rounded px-1 py-0.2 text-[9.5px] font-semibold"
                         style={{
-                          backgroundColor: "var(--danger-soft)",
-                          color: "var(--danger)",
+                          backgroundColor: "var(--sem-danger-soft)",
+                          color: "var(--sem-danger)",
                         }}
                       >
                         PROD
@@ -301,11 +293,11 @@ export function SshNavigator() {
                         closeTab(tab.tabId);
                       }}
                       className="flex size-4 shrink-0 cursor-pointer items-center justify-center rounded opacity-0 hover:bg-[var(--bg-hover)] group-hover:opacity-100"
-                      style={{ color: "var(--text-muted)" }}
+                      style={{ color: "var(--ink-tertiary)" }}
                       title="关闭终端会话"
                       aria-label={`关闭会话 ${tab.title}`}
                     >
-                      <X className="size-3" />
+                      <NavisIcon icon={X} scale="xs" />
                     </button>
                   </div>
                 );

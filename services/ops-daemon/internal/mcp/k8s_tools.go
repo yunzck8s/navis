@@ -19,7 +19,86 @@ import (
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/k8s/types"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/k8s/watch"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/policy"
+	"github.com/yunzck8s/navis/services/ops-daemon/internal/store"
 )
+
+// IsProdK8sClusterMeta mirrors UI opsTheme.isProdEnv using trusted cluster metadata
+// (customLabels["env"|"environment"], alias, name, and contextName).
+func IsProdK8sClusterMeta(customLabels map[string]string, alias, name, contextName string) bool {
+	for k, v := range customLabels {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "env" || lk == "environment" {
+			lv := strings.ToLower(strings.TrimSpace(v))
+			if lv == "prod" || lv == "production" {
+				return true
+			}
+		}
+	}
+	return prodHostNameRe.MatchString(alias) ||
+		prodHostNameRe.MatchString(name) ||
+		prodHostNameRe.MatchString(contextName)
+}
+
+// classifyK8sClusterProd resolves trusted cluster metadata from store and/or the
+// live ClusterClientProvider. Returns an error on DB error or missing cluster record
+// so ApprovalGate enforces fail-closed behavior (R02).
+func (s *Server) classifyK8sClusterProd(ctx context.Context, clusterID string) (bool, error) {
+	cid := strings.TrimSpace(clusterID)
+	if cid == "" {
+		return false, errors.New("mcp: k8s clusterId is empty")
+	}
+
+	var (
+		foundStore   bool
+		storeRec     store.K8sCluster
+		foundSummary bool
+		summaryRec   types.ClusterSummary
+	)
+
+	if s.store != nil {
+		rec, err := s.store.GetK8sCluster(ctx, cid)
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				return false, fmt.Errorf("mcp: k8s cluster metadata lookup failed: %w", err)
+			}
+		} else {
+			storeRec = rec
+			foundStore = true
+		}
+	}
+
+	if s.k8s != nil && s.k8s.Clusters != nil {
+		for _, c := range s.k8s.Clusters.ListClusterSummaries() {
+			if c.ID == cid {
+				summaryRec = c
+				foundSummary = true
+				break
+			}
+		}
+	}
+
+	if !foundStore && !foundSummary {
+		return false, fmt.Errorf("mcp: k8s cluster metadata not found for %s", cid)
+	}
+
+	isProd := (foundSummary && IsProdK8sClusterMeta(summaryRec.CustomLabels, summaryRec.Alias, summaryRec.Name, summaryRec.ContextName)) ||
+		(foundStore && IsProdK8sClusterMeta(storeRec.CustomLabels, storeRec.Alias, storeRec.Name, storeRec.ContextName))
+	return isProd, nil
+}
+
+func (s *Server) k8sApprovalMeta(ctx context.Context, clusterID, title, summary, diffPreview string) policy.ApprovalMeta {
+	cid := strings.TrimSpace(clusterID)
+	isProd, err := s.classifyK8sClusterProd(ctx, cid)
+	return policy.ApprovalMeta{
+		Title:         title,
+		Summary:       summary,
+		DiffPreview:   diffPreview,
+		ClusterID:     cid,
+		TargetScope:   "k8s:" + cid,
+		IsProdTarget:  isProd,
+		EnvUnverified: err != nil,
+	}
+}
 
 // K8sServices bundles the Kubernetes multi-cluster engine dependencies used by
 // the built-in Navis K8s MCP tool suite.
@@ -221,11 +300,13 @@ func (s *Server) registerK8sReadOnlyTools(srv *sdk.Server) {
 
 		if revealSecret {
 			target := formatTargetLabel(in.Namespace, in.Name)
-			meta := policy.ApprovalMeta{
-				Title:     fmt.Sprintf("Reveal Secret %s/%s values", in.Namespace, in.Name),
-				Summary:   fmt.Sprintf("Reveal unmasked Secret %s data/stringData on cluster %s", target, in.ClusterID),
-				ClusterID: in.ClusterID,
-			}
+			meta := s.k8sApprovalMeta(
+				ctx,
+				in.ClusterID,
+				fmt.Sprintf("Reveal Secret %s/%s values", in.Namespace, in.Name),
+				fmt.Sprintf("Reveal unmasked Secret %s data/stringData on cluster %s", target, in.ClusterID),
+				"",
+			)
 			_, err = s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_read_secret_values", meta, in, fetchFn)
 			return nil, out, err
 		}
@@ -440,6 +521,13 @@ func (s *Server) registerK8sMutatingTools(srv *sdk.Server) {
 		if strings.TrimSpace(in.ClusterID) == "" || strings.TrimSpace(in.YAML) == "" {
 			return nil, applyYamlDiffOut{}, errors.New("clusterId and yaml are required")
 		}
+		if ReadOnlyFromContext(ctx) {
+			meta := s.k8sApprovalMeta(ctx, in.ClusterID, "Apply YAML manifest", fmt.Sprintf("Server-Side Apply on cluster %s", in.ClusterID), "")
+			_, execErr := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_apply_yaml_diff", meta, map[string]any{"clusterId": in.ClusterID, "namespace": in.Namespace}, func(context.Context) (string, error) {
+				return "", policy.ErrReadOnlySessionBlocked
+			})
+			return nil, applyYamlDiffOut{}, execErr
+		}
 		diffRes, err := s.k8s.Applier.SsaDiff(ctx, types.SsaDiffRequest{
 			ClusterID:    in.ClusterID,
 			YAML:         in.YAML,
@@ -492,12 +580,7 @@ func (s *Server) registerK8sMutatingTools(srv *sdk.Server) {
 			YAMLBytes:      len(in.YAML),
 			ContainsSecret: containsSecret,
 		}
-		meta := policy.ApprovalMeta{
-			Title:       strings.TrimSpace(title),
-			Summary:     summary,
-			DiffPreview: diffPreview,
-			ClusterID:   in.ClusterID,
-		}
+		meta := s.k8sApprovalMeta(ctx, in.ClusterID, strings.TrimSpace(title), summary, diffPreview)
 		_, execErr := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_apply_yaml_diff", meta, sanitizedInput, func(ctx context.Context) (string, error) {
 			res, applyErr := s.k8s.Applier.ApplyYAML(ctx, types.ApplyYamlRequest{
 				ClusterID:    in.ClusterID,
@@ -551,12 +634,13 @@ func (s *Server) registerK8sMutatingTools(srv *sdk.Server) {
 		}
 		target := formatTargetLabel(in.Namespace, in.Name)
 		diffPreview := fmt.Sprintf("--- %s/%s\n+++ %s/%s\n- spec.replicas: %s\n+ spec.replicas: %d\n", gvrStr, target, gvrStr, target, currentReplicas, in.Replicas)
-		meta := policy.ApprovalMeta{
-			Title:       fmt.Sprintf("Scale %s to %d replicas", target, in.Replicas),
-			Summary:     fmt.Sprintf("Scale %s %s from %s to %d replicas on cluster %s", gvrStr, target, currentReplicas, in.Replicas, in.ClusterID),
-			DiffPreview: diffPreview,
-			ClusterID:   in.ClusterID,
-		}
+		meta := s.k8sApprovalMeta(
+			ctx,
+			in.ClusterID,
+			fmt.Sprintf("Scale %s to %d replicas", target, in.Replicas),
+			fmt.Sprintf("Scale %s %s from %s to %d replicas on cluster %s", gvrStr, target, currentReplicas, in.Replicas, in.ClusterID),
+			diffPreview,
+		)
 		var out types.ActionResult
 		replicas := in.Replicas
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_scale", meta, in, func(ctx context.Context) (string, error) {
@@ -601,12 +685,13 @@ func (s *Server) registerK8sMutatingTools(srv *sdk.Server) {
 		}
 		target := formatTargetLabel(in.Namespace, in.Name)
 		diffPreview := fmt.Sprintf("--- %s/%s\n+++ %s/%s\n+ spec.template.metadata.annotations[\"kubectl.kubernetes.io/restartedAt\"]: <now>\n", gvrStr, target, gvrStr, target)
-		meta := policy.ApprovalMeta{
-			Title:       fmt.Sprintf("Rollout restart %s", target),
-			Summary:     fmt.Sprintf("Trigger rolling restart of %s %s on cluster %s", gvrStr, target, in.ClusterID),
-			DiffPreview: diffPreview,
-			ClusterID:   in.ClusterID,
-		}
+		meta := s.k8sApprovalMeta(
+			ctx,
+			in.ClusterID,
+			fmt.Sprintf("Rollout restart %s", target),
+			fmt.Sprintf("Trigger rolling restart of %s %s on cluster %s", gvrStr, target, in.ClusterID),
+			diffPreview,
+		)
 		var out types.ActionResult
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_rollout_restart", meta, in, func(ctx context.Context) (string, error) {
 			res, execErr := s.k8s.Mutator.RolloutRestart(ctx, types.ActionRequest{
@@ -650,12 +735,7 @@ func (s *Server) registerK8sMutatingTools(srv *sdk.Server) {
 			title = fmt.Sprintf("Uncordon node %s", in.NodeName)
 			diffPreview = fmt.Sprintf("--- v1/nodes/%s\n+++ v1/nodes/%s\n- spec.unschedulable: true\n+ spec.unschedulable: false\n", in.NodeName, in.NodeName)
 		}
-		meta := policy.ApprovalMeta{
-			Title:       title,
-			Summary:     fmt.Sprintf("%s on cluster %s", title, in.ClusterID),
-			DiffPreview: diffPreview,
-			ClusterID:   in.ClusterID,
-		}
+		meta := s.k8sApprovalMeta(ctx, in.ClusterID, title, fmt.Sprintf("%s on cluster %s", title, in.ClusterID), diffPreview)
 		var out types.ActionResult
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_cordon", meta, in, func(ctx context.Context) (string, error) {
 			res, execErr := s.k8s.Mutator.Execute(ctx, types.ActionRequest{
@@ -685,6 +765,13 @@ func (s *Server) registerK8sMutatingTools(srv *sdk.Server) {
 		if err := helm.ValidateUntrustedHelmUpgradeInput(in); err != nil {
 			return nil, types.HelmRelease{}, err
 		}
+		if ReadOnlyFromContext(ctx) {
+			meta := s.k8sApprovalMeta(ctx, in.ClusterID, fmt.Sprintf("Helm upgrade %s/%s (%s)", in.Namespace, in.ReleaseName, in.Chart), fmt.Sprintf("Upgrade Helm release %s/%s on cluster %s", in.Namespace, in.ReleaseName, in.ClusterID), "")
+			_, execErr := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_helm_upgrade", meta, map[string]any{"clusterId": in.ClusterID, "namespace": in.Namespace, "releaseName": in.ReleaseName}, func(context.Context) (string, error) {
+				return "", policy.ErrReadOnlySessionBlocked
+			})
+			return nil, types.HelmRelease{}, execErr
+		}
 		diff, err := s.k8s.Helm.PreviewUpgradeDiff(ctx, in)
 		if err != nil {
 			return nil, types.HelmRelease{}, err
@@ -712,12 +799,13 @@ func (s *Server) registerK8sMutatingTools(srv *sdk.Server) {
 			YAMLBytes:      len(in.ValuesYAML),
 			ContainsSecret: containsSecret,
 		}
-		meta := policy.ApprovalMeta{
-			Title:       fmt.Sprintf("Helm upgrade %s/%s (%s)", in.Namespace, in.ReleaseName, in.Chart),
-			Summary:     fmt.Sprintf("Upgrade Helm release %s/%s to chart %s on cluster %s", in.Namespace, in.ReleaseName, in.Chart, in.ClusterID),
-			DiffPreview: diff,
-			ClusterID:   in.ClusterID,
-		}
+		meta := s.k8sApprovalMeta(
+			ctx,
+			in.ClusterID,
+			fmt.Sprintf("Helm upgrade %s/%s (%s)", in.Namespace, in.ReleaseName, in.Chart),
+			fmt.Sprintf("Upgrade Helm release %s/%s to chart %s on cluster %s", in.Namespace, in.ReleaseName, in.Chart, in.ClusterID),
+			diff,
+		)
 		var out types.HelmRelease
 		_, execErr := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_helm_upgrade", meta, sanitizedInput, func(ctx context.Context) (string, error) {
 			rel, upgErr := s.k8s.Helm.UpgradeRelease(ctx, in)
@@ -773,12 +861,13 @@ func (s *Server) registerK8sDestructiveTools(srv *sdk.Server) {
 		if in.Force {
 			action = "force_delete"
 		}
-		meta := policy.ApprovalMeta{
-			Title:       fmt.Sprintf("Delete %s %s", gvr.Resource, target),
-			Summary:     fmt.Sprintf("%s %s %s on cluster %s", strings.ToUpper(action), gvr.String(), target, in.ClusterID),
-			DiffPreview: diffPreview,
-			ClusterID:   in.ClusterID,
-		}
+		meta := s.k8sApprovalMeta(
+			ctx,
+			in.ClusterID,
+			fmt.Sprintf("Delete %s %s", gvr.Resource, target),
+			fmt.Sprintf("%s %s %s on cluster %s", strings.ToUpper(action), gvr.String(), target, in.ClusterID),
+			diffPreview,
+		)
 		var out types.ActionResult
 		_, execErr := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_delete_resource", meta, in, func(ctx context.Context) (string, error) {
 			res, delErr := s.k8s.Mutator.Execute(ctx, types.ActionRequest{
@@ -835,12 +924,13 @@ func (s *Server) registerK8sDestructiveTools(srv *sdk.Server) {
 		if len(podLines) > 0 {
 			diffPreview += strings.Join(podLines, "\n") + "\n"
 		}
-		meta := policy.ApprovalMeta{
-			Title:       fmt.Sprintf("Drain node %s", in.NodeName),
-			Summary:     fmt.Sprintf("Cordon and drain node %s on cluster %s (ignoreDaemonSets=%v, deleteEmptyDirData=%v)", in.NodeName, in.ClusterID, in.IgnoreDaemonSets, in.DeleteEmptyDirData),
-			DiffPreview: diffPreview,
-			ClusterID:   in.ClusterID,
-		}
+		meta := s.k8sApprovalMeta(
+			ctx,
+			in.ClusterID,
+			fmt.Sprintf("Drain node %s", in.NodeName),
+			fmt.Sprintf("Cordon and drain node %s on cluster %s (ignoreDaemonSets=%v, deleteEmptyDirData=%v)", in.NodeName, in.ClusterID, in.IgnoreDaemonSets, in.DeleteEmptyDirData),
+			diffPreview,
+		)
 		var out types.ActionResult
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_drain_node", meta, in, func(ctx context.Context) (string, error) {
 			res, drainErr := s.k8s.Mutator.Drain(ctx, types.ActionRequest{
@@ -887,12 +977,13 @@ func (s *Server) registerK8sDestructiveTools(srv *sdk.Server) {
 		}
 		cmdPreview += " -- " + strings.Join(in.Command, " ")
 
-		meta := policy.ApprovalMeta{
-			Title:       fmt.Sprintf("Exec in %s/%s", in.Namespace, in.Pod),
-			Summary:     fmt.Sprintf("Execute command in %s/%s on cluster %s", in.Namespace, in.Pod, in.ClusterID),
-			DiffPreview: cmdPreview,
-			ClusterID:   in.ClusterID,
-		}
+		meta := s.k8sApprovalMeta(
+			ctx,
+			in.ClusterID,
+			fmt.Sprintf("Exec in %s/%s", in.Namespace, in.Pod),
+			fmt.Sprintf("Execute command in %s/%s on cluster %s", in.Namespace, in.Pod, in.ClusterID),
+			cmdPreview,
+		)
 		var out stream.ExecResult
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_exec_command", meta, in, func(ctx context.Context) (string, error) {
 			res, execErr := s.k8s.Exec.RunExecCommand(ctx, in.ClusterID, in.Namespace, in.Pod, in.Container, in.Command)
@@ -951,12 +1042,13 @@ func (s *Server) registerK8sDestructiveTools(srv *sdk.Server) {
 			YAMLBytes:      manifestBytes,
 			ContainsSecret: containsSecret,
 		}
-		meta := policy.ApprovalMeta{
-			Title:       fmt.Sprintf("Helm uninstall %s/%s", in.Namespace, in.ReleaseName),
-			Summary:     fmt.Sprintf("Uninstall Helm release %s/%s on cluster %s", in.Namespace, in.ReleaseName, in.ClusterID),
-			DiffPreview: diffPreview,
-			ClusterID:   in.ClusterID,
-		}
+		meta := s.k8sApprovalMeta(
+			ctx,
+			in.ClusterID,
+			fmt.Sprintf("Helm uninstall %s/%s", in.Namespace, in.ReleaseName),
+			fmt.Sprintf("Uninstall Helm release %s/%s on cluster %s", in.Namespace, in.ReleaseName, in.ClusterID),
+			diffPreview,
+		)
 		var out helmUninstallOut
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "k8s_helm_uninstall", meta, sanitizedInput, func(ctx context.Context) (string, error) {
 			info, unErr := s.k8s.Helm.UninstallRelease(ctx, in.ClusterID, in.Namespace, in.ReleaseName)

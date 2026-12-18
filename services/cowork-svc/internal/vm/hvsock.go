@@ -53,6 +53,38 @@ type HVSocketListener struct {
 	closed   bool
 }
 
+// ConnectEx can stay pending during boot even after go-winio's context
+// expires. Allow a fresh connection attempt and discard any late socket.
+func dialGuest(ctx context.Context, slots chan struct{}, dial func() (net.Conn, error)) (net.Conn, error) {
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	type result struct {
+		conn net.Conn
+		err error
+	}
+	done := make(chan result)
+	go func() {
+		defer func() { <-slots }()
+		conn, err := dial()
+		select {
+		case done <- result{conn, err}:
+		case <-ctx.Done():
+			if err == nil && conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}()
+	select {
+	case r := <-done:
+		return r.conn, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // NewHVSocketListener constructs an HVSocketListener bound to vmID and vsock port.
 func NewHVSocketListener(transport HVSockTransport, vmID guid.GUID, port uint32) (*HVSocketListener, error) {
 	if transport == nil {

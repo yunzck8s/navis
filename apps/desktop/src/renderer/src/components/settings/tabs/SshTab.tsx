@@ -281,7 +281,7 @@ export function SshTab({ highlightedAnchor }: { highlightedAnchor: string | null
       <SettingsSection
         id="ssh-terminal-defaults"
         title="终端默认设置"
-        description="应用于新打开的 SSH 终端会话（与 K8s 工作台共享单活跃 WebGL 终端渲染池）。"
+        description="仅对新终端生效。"
         highlighted={highlightedAnchor === "ssh-terminal-defaults"}
       >
         <SettingsRow
@@ -308,8 +308,8 @@ export function SshTab({ highlightedAnchor }: { highlightedAnchor: string | null
               <Keyboard className="mt-0.5 size-3.5 shrink-0" style={{ color: "var(--text-muted)" }} />
               <div>
                 <span className="font-medium" style={{ color: "var(--text-primary)" }}>快捷键冲突保护：</span>
-                当焦点位于终端（<code className="font-mono">.xterm</code>）或远程编辑器（<code className="font-mono">.monaco-editor</code>）内时，
-                <code className="font-mono">Ctrl+C</code>、<code className="font-mono">Ctrl+R</code>、<code className="font-mono">Ctrl+W</code>、<code className="font-mono">Esc</code> 及 Vim 按键会直接透传至远端，不会被 Navis 全局快捷键拦截。
+                在终端或远程编辑器中，
+                <code className="font-mono">Ctrl+C</code>、<code className="font-mono">Ctrl+R</code>、<code className="font-mono">Ctrl+W</code>、<code className="font-mono">Esc</code> 及 Vim 按键直接发送至远端。
               </div>
             </div>
           }
@@ -319,7 +319,7 @@ export function SshTab({ highlightedAnchor }: { highlightedAnchor: string | null
       <SettingsSection
         id="ssh-connection-shell"
         title="连接保活与 Shell 增强"
-        description="控制心跳探测、断线重连体验，以及交互式 Shell 协议增强策略。"
+        description="设置保活、重连和 Shell 集成。"
         highlighted={highlightedAnchor === "ssh-connection-shell"}
       >
         <SettingsRow
@@ -347,7 +347,7 @@ export function SshTab({ highlightedAnchor }: { highlightedAnchor: string | null
       <SettingsSection
         id="ssh-monitor-sftp"
         title="无 Agent 监控与 SFTP 默认值"
-        description="配置 XTMON/1 无 Agent 探针采样节拍及 SFTP 批量传输默认行为。"
+        description="设置监控频率和 SFTP 传输方式。"
         highlighted={highlightedAnchor === "ssh-monitor-sftp"}
       >
         <SettingsRow

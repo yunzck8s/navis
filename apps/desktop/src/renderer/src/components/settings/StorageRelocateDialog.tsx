@@ -244,7 +244,7 @@ export function StorageRelocateDialog({
                 style={{ backgroundColor: "var(--bg-elevated)" }}
               >
                 <div
-                  className="h-full transition-all"
+                  className="h-full transition-[width]"
                   style={{
                     width: `${progressPct}%`,
                     backgroundColor: "var(--accent)",

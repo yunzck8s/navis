@@ -5,7 +5,9 @@ package mcp
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,12 +29,51 @@ const (
 	SessionIDHeader = "X-Navis-Session-Id"
 )
 
-type ctxKeySessionID struct{}
+// LeaseClaims carries the trusted server-side identity bound to an active
+// /api/leases or /api/mcp-leases token (R03).
+type LeaseClaims struct {
+	WorkspaceSessionID string `json:"workspaceSessionId"`
+	TaskScope          string `json:"taskScope"`
+	ReadOnly           bool   `json:"readOnly"`
+}
 
-// SessionIDFromContext extracts the session ID sent via X-Navis-Session-Id.
+var (
+	ErrLeaseSessionMismatch       = errors.New("mcp: X-Navis-Session-Id header does not match lease claims")
+	ErrSessionStoreUnavailable    = errors.New("mcp: session store unavailable")
+	ErrWorkspaceNotFound          = errors.New("mcp: root session record missing or workspaceDir empty")
+	ErrSessionlessWorkspaceDenied = errors.New("mcp: sessionless diagnostic scope cannot access workspace filesystem")
+)
+
+// WorkspaceSessionIDFromContext returns the trusted root Cowork session ID bound to ctx.
+func WorkspaceSessionIDFromContext(ctx context.Context) string {
+	return policy.WorkspaceSessionIDFromContext(ctx)
+}
+
+// SessionIDFromContext bridges legacy MCP callers (including ssh_tools_mutating.go)
+// directly to WorkspaceSessionIDFromContext so approvals and audit logs always receive
+// the trusted non-empty root session ID (R03).
 func SessionIDFromContext(ctx context.Context) string {
-	v, _ := ctx.Value(ctxKeySessionID{}).(string)
-	return v
+	return WorkspaceSessionIDFromContext(ctx)
+}
+
+// TaskScopeFromContext returns the trusted execution task scope from ctx.
+func TaskScopeFromContext(ctx context.Context) string {
+	return policy.TaskScopeFromContext(ctx)
+}
+
+// ReadOnlyFromContext reports whether ctx is bound to a read-only root session or child lease.
+func ReadOnlyFromContext(ctx context.Context) bool {
+	return policy.ReadOnlyFromContext(ctx)
+}
+
+// InvocationIDFromContext returns the unique per-invocation ID extracted from MCP _meta.
+func InvocationIDFromContext(ctx context.Context) string {
+	return policy.InvocationIDFromContext(ctx)
+}
+
+// ToolCallIDFromContext returns the model toolCallId extracted from MCP _meta.
+func ToolCallIDFromContext(ctx context.Context) string {
+	return policy.ToolCallIDFromContext(ctx)
 }
 
 // Server wraps the MCP SDK server with Bearer auth and policy enforcement.
@@ -47,7 +88,7 @@ type Server struct {
 	httpHandler http.Handler
 
 	mu             sync.RWMutex
-	tokenValidator func(token string) (string, bool)
+	tokenValidator func(token string) (LeaseClaims, bool)
 }
 
 // Option configures optional capabilities on the MCP Server.
@@ -83,7 +124,35 @@ func New(version, token, defaultWorkspace string, st *store.Store, gate *policy.
 	}
 
 	srv := sdk.NewServer(&sdk.Implementation{Name: ServerName, Version: version}, nil)
+	// R07: Extract per-invocation _meta.navisInvocationId and _meta.navisToolCallId into ctx.
+	// If _meta.navisInvocationId is absent, synthesize a fresh random ID per request
+	// (never falling back to model toolCallId).
+	srv.AddReceivingMiddleware(func(next sdk.MethodHandler) sdk.MethodHandler {
+		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
+			if method == "tools/call" && req != nil {
+				var invID, tcID string
+				if params := req.GetParams(); params != nil {
+					if meta := params.GetMeta(); meta != nil {
+						if v, ok := meta["navisInvocationId"].(string); ok {
+							invID = strings.TrimSpace(v)
+						}
+						if v, ok := meta["navisToolCallId"].(string); ok {
+							tcID = strings.TrimSpace(v)
+						}
+					}
+				}
+				if invID == "" {
+					invID = newInvocationID()
+				}
+				ctx = policy.WithInvocationMeta(ctx, invID, tcID)
+			}
+			return next(ctx, method, req)
+		}
+	})
 	s.sdkServer = srv
+	if s.gate != nil {
+		s.gate.SetProdTargetClassifier(s.classifyTargetProd)
+	}
 	s.registerTools(srv)
 	if s.k8s != nil {
 		s.registerK8sTools(srv)
@@ -95,16 +164,28 @@ func New(version, token, defaultWorkspace string, st *store.Store, gate *policy.
 	// JSONResponse: false uses Streamable HTTP SSE with go-sdk's DefaultStreamKeepAlive (30s)
 	// so long-running HITL approvals (up to 5m) emit SSE keep-alive comments and never hit
 	// Node undici headersTimeout.
+	// PropagateRequestCancellation: true ties >= 2026-07-28 POST cancellation directly to the
+	// tool handler ctx so aborting an HTTP POST immediately cancels pending approvals (R07).
 	s.httpHandler = sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return srv },
-		&sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: false},
+		&sdk.StreamableHTTPOptions{
+			Stateless:                    true,
+			JSONResponse:                 false,
+			PropagateRequestCancellation: true,
+		},
 	)
 	return s
 }
 
-// SetTokenValidator configures a secondary Bearer token validator (e.g., Gateway Lease Tokens)
-// returning the associated session ID and validity.
-func (s *Server) SetTokenValidator(fn func(token string) (string, bool)) {
+func newInvocationID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return "inv_" + hex.EncodeToString(b[:])
+}
+
+// SetTokenValidator configures a secondary Bearer token validator (e.g., Gateway or MCP Lease Tokens)
+// returning the trusted LeaseClaims and validity.
+func (s *Server) SetTokenValidator(fn func(token string) (LeaseClaims, bool)) {
 	s.mu.Lock()
 	s.tokenValidator = fn
 	s.mu.Unlock()
@@ -113,20 +194,63 @@ func (s *Server) SetTokenValidator(fn func(token string) (string, bool)) {
 // SDKServer returns the underlying MCP SDK server (used by tests and future extensions).
 func (s *Server) SDKServer() *sdk.Server { return s.sdkServer }
 
-// Handler serves /mcp with Bearer token authentication and session ID extraction.
+func (s *Server) classifyTargetProd(ctx context.Context, targetScope string) (bool, error) {
+	scope := strings.TrimSpace(targetScope)
+	if scope == "" {
+		return false, nil
+	}
+	if clusterID, ok := strings.CutPrefix(scope, "k8s:"); ok {
+		return s.classifyK8sClusterProd(ctx, clusterID)
+	}
+	if hostID, ok := strings.CutPrefix(scope, "ssh:"); ok {
+		return s.classifySSHHostProd(ctx, hostID)
+	}
+	if strings.Contains(scope, ":") {
+		return false, fmt.Errorf("mcp: unsupported targetScope %q", scope)
+	}
+	return false, nil
+}
+
+// isRootSessionReadOnly strictly verifies the root session exists in SQLite with a
+// non-empty workspaceDir and returns its read_only flag. Missing records, empty
+// workspaceDir, or store/DB failures ALWAYS fail closed with an error.
+func (s *Server) isRootSessionReadOnly(ctx context.Context, wsSessionID string) (bool, error) {
+	wsSessionID = strings.TrimSpace(wsSessionID)
+	if wsSessionID == "" {
+		return false, ErrWorkspaceNotFound
+	}
+	if s.store == nil {
+		return false, ErrSessionStoreUnavailable
+	}
+	sess, err := s.store.GetSession(ctx, wsSessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, fmt.Errorf("%w: %v", ErrWorkspaceNotFound, err)
+		}
+		return false, fmt.Errorf("%w: %v", ErrSessionStoreUnavailable, err)
+	}
+	if strings.TrimSpace(sess.WorkspaceDir) == "" {
+		return false, ErrWorkspaceNotFound
+	}
+	return sess.ReadOnly, nil
+}
+
+// Handler serves /mcp with Bearer token authentication, LeaseClaims enforcement,
+// X-Navis-Session-Id consistency checks, and fail-closed root session verification.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		authorized := s.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
-		leaseSessID := ""
+		isMasterToken := s.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
+		authorized := isMasterToken
+		var claims LeaseClaims
 		if !authorized && got != "" {
 			s.mu.RLock()
 			fn := s.tokenValidator
 			s.mu.RUnlock()
 			if fn != nil {
-				if sid, ok := fn(got); ok {
+				if c, ok := fn(got); ok {
 					authorized = true
-					leaseSessID = sid
+					claims = c
 				}
 			}
 		}
@@ -134,26 +258,73 @@ func (s *Server) Handler() http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		sessID := strings.TrimSpace(r.Header.Get(SessionIDHeader))
-		if sessID == "" {
-			sessID = leaseSessID
+
+		hdrSess := strings.TrimSpace(r.Header.Get(SessionIDHeader))
+		if isMasterToken {
+			if hdrSess != "" {
+				claims.WorkspaceSessionID = hdrSess
+				claims.TaskScope = hdrSess
+			}
+		} else {
+			claims.WorkspaceSessionID = strings.TrimSpace(claims.WorkspaceSessionID)
+			claims.TaskScope = strings.TrimSpace(claims.TaskScope)
+			if claims.TaskScope == "" {
+				claims.TaskScope = claims.WorkspaceSessionID
+			}
+			// R03: Reject tampered X-Navis-Session-Id headers that conflict with lease claims.
+			if hdrSess != "" && hdrSess != claims.WorkspaceSessionID && hdrSess != claims.TaskScope {
+				http.Error(w, ErrLeaseSessionMismatch.Error(), http.StatusForbidden)
+				return
+			}
 		}
-		ctx := context.WithValue(r.Context(), ctxKeySessionID{}, sessID)
+
+		var rootReadOnly bool
+		if claims.WorkspaceSessionID != "" || !isMasterToken {
+			ro, err := s.isRootSessionReadOnly(r.Context(), claims.WorkspaceSessionID)
+			if err != nil {
+				status := http.StatusForbidden
+				if errors.Is(err, ErrSessionStoreUnavailable) {
+					status = http.StatusServiceUnavailable
+				}
+				http.Error(w, err.Error(), status)
+				return
+			}
+			rootReadOnly = ro
+		}
+
+		ctx := policy.WithSessionContext(
+			r.Context(),
+			claims.WorkspaceSessionID,
+			claims.TaskScope,
+			claims.ReadOnly || rootReadOnly,
+		)
 		s.httpHandler.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
+// resolveWorkspace strictly resolves the workspace directory for the trusted root
+// WorkspaceSessionID and NEVER falls back to s.defaultWS (dataDir/sessions).
+// Sessionless diagnostic calls are explicitly rejected from filesystem access (R03).
 func (s *Server) resolveWorkspace(ctx context.Context) (string, error) {
-	sessID := SessionIDFromContext(ctx)
-	if sessID != "" && s.store != nil {
-		if sess, err := s.store.GetSession(ctx, sessID); err == nil && sess.WorkspaceDir != "" {
-			return sess.WorkspaceDir, nil
+	wsSessionID := strings.TrimSpace(WorkspaceSessionIDFromContext(ctx))
+	if wsSessionID == "" {
+		return "", ErrSessionlessWorkspaceDenied
+	}
+	if s.store == nil {
+		return "", ErrSessionStoreUnavailable
+	}
+	sess, err := s.store.GetSession(ctx, wsSessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return "", fmt.Errorf("%w: %v", ErrWorkspaceNotFound, err)
 		}
+		return "", fmt.Errorf("%w: %v", ErrSessionStoreUnavailable, err)
 	}
-	if s.defaultWS != "" {
-		return s.defaultWS, nil
+	wsDir := strings.TrimSpace(sess.WorkspaceDir)
+	if wsDir == "" {
+		return "", ErrWorkspaceNotFound
 	}
-	return "", errors.New("no workspace directory configured for session")
+	return wsDir, nil
 }
 
 func (s *Server) registerTools(srv *sdk.Server) {

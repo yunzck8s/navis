@@ -37,18 +37,21 @@ func (s *Server) registerSSHMutatingTools(srv *sdk.Server) {
 		}
 
 		// Read existing remote file BEFORE approval so human sees the real Unified Diff.
+		// Skip remote read in read-only sessions so gate immediately blocks with 0 remote I/O.
 		oldText := ""
-		if existing, rErr := s.ssh.SFTP.ReadFile(ctx, sshsftp.ReadFileRequest{
-			HostID:   in.HostID,
-			Path:     in.Path,
-			MaxBytes: sshsftp.MaxInlineEditBytes,
-			Encoding: "utf-8",
-		}); rErr == nil {
-			oldText = existing.Content
-		} else if se, ok := sshtypes.AsError(rErr); !ok || se.Code != sshtypes.ErrCodeNotFound {
-			// If it's not a benign "new file" case, surface read error (e.g., FILE_TOO_LARGE / PERMISSION_DENIED).
-			if !strings.Contains(strings.ToLower(rErr.Error()), "not found") {
-				return nil, out, rErr
+		if !ReadOnlyFromContext(ctx) {
+			if existing, rErr := s.ssh.SFTP.ReadFile(ctx, sshsftp.ReadFileRequest{
+				HostID:   in.HostID,
+				Path:     in.Path,
+				MaxBytes: sshsftp.MaxInlineEditBytes,
+				Encoding: "utf-8",
+			}); rErr == nil {
+				oldText = existing.Content
+			} else if se, ok := sshtypes.AsError(rErr); !ok || se.Code != sshtypes.ErrCodeNotFound {
+				// If it's not a benign "new file" case, surface read error (e.g., FILE_TOO_LARGE / PERMISSION_DENIED).
+				if !strings.Contains(strings.ToLower(rErr.Error()), "not found") {
+					return nil, out, rErr
+				}
 			}
 		}
 
@@ -57,7 +60,7 @@ func (s *Server) registerSSHMutatingTools(srv *sdk.Server) {
 			diffPreview = RedactSensitiveText(diffPreview)
 		}
 
-		hostTitle, isProd := s.lookupSSHHostMeta(ctx, in.HostID)
+		hostTitle, isProd, metaErr := s.lookupSSHHostMeta(ctx, in.HostID)
 		title := fmt.Sprintf("Write file %s on %s", in.Path, hostTitle)
 		riskOverride := ""
 		if isProd {
@@ -77,11 +80,14 @@ func (s *Server) registerSSHMutatingTools(srv *sdk.Server) {
 			"preserveMode": in.PreserveMode == nil || *in.PreserveMode,
 		}
 		meta := policy.ApprovalMeta{
-			Title:        title,
-			Summary:      summary,
-			DiffPreview:  diffPreview,
-			ClusterID:    in.HostID,
-			RiskOverride: riskOverride,
+			Title:         title,
+			Summary:       summary,
+			DiffPreview:   diffPreview,
+			ClusterID:     in.HostID,
+			TargetScope:   "ssh:" + strings.TrimSpace(in.HostID),
+			IsProdTarget:  isProd,
+			EnvUnverified: metaErr != nil,
+			RiskOverride:  riskOverride,
 		}
 
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "ssh_sftp_write_diff", meta, auditInput, func(ctx context.Context) (string, error) {
@@ -138,7 +144,7 @@ func (s *Server) registerSSHMutatingTools(srv *sdk.Server) {
 			prefix = "sudo -n "
 		}
 		cmd := fmt.Sprintf("%ssystemctl %s -- %s", prefix, act, shellSingleQuote(strings.TrimSpace(in.Unit)))
-		hostTitle, isProd := s.lookupSSHHostMeta(ctx, in.HostID)
+		hostTitle, isProd, metaErr := s.lookupSSHHostMeta(ctx, in.HostID)
 		title := fmt.Sprintf("systemctl %s %s on %s", act, in.Unit, hostTitle)
 		riskOverride := ""
 		if isProd {
@@ -147,11 +153,14 @@ func (s *Server) registerSSHMutatingTools(srv *sdk.Server) {
 		}
 
 		meta := policy.ApprovalMeta{
-			Title:        title,
-			Summary:      fmt.Sprintf("Execute %s on %s", cmd, hostTitle),
-			DiffPreview:  cmd,
-			ClusterID:    in.HostID,
-			RiskOverride: riskOverride,
+			Title:         title,
+			Summary:       fmt.Sprintf("Execute %s on %s", cmd, hostTitle),
+			DiffPreview:   cmd,
+			ClusterID:     in.HostID,
+			TargetScope:   "ssh:" + strings.TrimSpace(in.HostID),
+			IsProdTarget:  isProd,
+			EnvUnverified: metaErr != nil,
+			RiskOverride:  riskOverride,
 		}
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "ssh_systemd_reload_or_restart", meta, in, func(ctx context.Context) (string, error) {
 			runner := s.sshRunner()
@@ -192,7 +201,7 @@ func (s *Server) registerSSHMutatingTools(srv *sdk.Server) {
 			return nil, out, errors.New("at least one of mode, owner, or group is required")
 		}
 
-		hostTitle, isProd := s.lookupSSHHostMeta(ctx, in.HostID)
+		hostTitle, isProd, metaErr := s.lookupSSHHostMeta(ctx, in.HostID)
 		var previewParts []string
 		recFlag := ""
 		if in.Recursive {
@@ -213,11 +222,14 @@ func (s *Server) registerSSHMutatingTools(srv *sdk.Server) {
 		}
 
 		meta := policy.ApprovalMeta{
-			Title:        title,
-			Summary:      fmt.Sprintf("Apply %s on %s", cmdPreview, hostTitle),
-			DiffPreview:  cmdPreview,
-			ClusterID:    in.HostID,
-			RiskOverride: riskOverride,
+			Title:         title,
+			Summary:       fmt.Sprintf("Apply %s on %s", cmdPreview, hostTitle),
+			DiffPreview:   cmdPreview,
+			ClusterID:     in.HostID,
+			TargetScope:   "ssh:" + strings.TrimSpace(in.HostID),
+			IsProdTarget:  isProd,
+			EnvUnverified: metaErr != nil,
+			RiskOverride:  riskOverride,
 		}
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "ssh_sftp_chmod_chown", meta, in, func(ctx context.Context) (string, error) {
 			if s.ssh == nil || s.ssh.SFTP == nil {
@@ -252,16 +264,19 @@ func (s *Server) registerSSHDestructiveTools(srv *sdk.Server) {
 		if strings.TrimSpace(in.HostID) == "" || strings.TrimSpace(in.Command) == "" {
 			return nil, out, errors.New("hostId and command are required")
 		}
-		hostTitle, isProd := s.lookupSSHHostMeta(ctx, in.HostID)
+		hostTitle, isProd, metaErr := s.lookupSSHHostMeta(ctx, in.HostID)
 		title := fmt.Sprintf("Execute command on %s", hostTitle)
 		if isProd {
 			title = fmt.Sprintf("[PROD] Execute command on %s", hostTitle)
 		}
 		meta := policy.ApprovalMeta{
-			Title:       title,
-			Summary:     fmt.Sprintf("Run command on %s: %s", hostTitle, in.Command),
-			DiffPreview: in.Command,
-			ClusterID:   in.HostID,
+			Title:         title,
+			Summary:       fmt.Sprintf("Run command on %s: %s", hostTitle, in.Command),
+			DiffPreview:   in.Command,
+			ClusterID:     in.HostID,
+			TargetScope:   "ssh:" + strings.TrimSpace(in.HostID),
+			IsProdTarget:  isProd,
+			EnvUnverified: metaErr != nil,
 		}
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "ssh_exec_command", meta, in, func(ctx context.Context) (string, error) {
 			runner := s.sshRunner()
@@ -299,7 +314,7 @@ func (s *Server) registerSSHDestructiveTools(srv *sdk.Server) {
 		if strings.TrimSpace(in.HostID) == "" || strings.TrimSpace(in.Command) == "" {
 			return nil, out, errors.New("hostId and command are required")
 		}
-		hostTitle, isProd := s.lookupSSHHostMeta(ctx, in.HostID)
+		hostTitle, isProd, metaErr := s.lookupSSHHostMeta(ctx, in.HostID)
 		title := fmt.Sprintf("Execute SUDO command on %s", hostTitle)
 		if isProd {
 			title = fmt.Sprintf("[PROD] Execute SUDO command on %s", hostTitle)
@@ -310,10 +325,13 @@ func (s *Server) registerSSHDestructiveTools(srv *sdk.Server) {
 			"command": in.Command,
 		}
 		meta := policy.ApprovalMeta{
-			Title:       title,
-			Summary:     fmt.Sprintf("Run privileged sudo command on %s (single-use, uncached)", hostTitle),
-			DiffPreview: "sudo -- /bin/sh -c " + shellSingleQuote(in.Command),
-			ClusterID:   in.HostID,
+			Title:         title,
+			Summary:       fmt.Sprintf("Run privileged sudo command on %s (single-use, uncached)", hostTitle),
+			DiffPreview:   "sudo -- /bin/sh -c " + shellSingleQuote(in.Command),
+			ClusterID:     in.HostID,
+			TargetScope:   "ssh:" + strings.TrimSpace(in.HostID),
+			IsProdTarget:  isProd,
+			EnvUnverified: metaErr != nil,
 		}
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "ssh_sudo_exec", meta, sanitizedInput, func(ctx context.Context) (string, error) {
 			runner := s.sshRunner()
@@ -371,16 +389,19 @@ func (s *Server) registerSSHDestructiveTools(srv *sdk.Server) {
 			}
 		}
 
-		hostTitle, isProd := s.lookupSSHHostMeta(ctx, in.HostID)
+		hostTitle, isProd, metaErr := s.lookupSSHHostMeta(ctx, in.HostID)
 		title := fmt.Sprintf("Delete %d remote path(s) on %s", len(in.Paths), hostTitle)
 		if isProd {
 			title = fmt.Sprintf("[PROD] Delete %d remote path(s) on %s", len(in.Paths), hostTitle)
 		}
 		meta := policy.ApprovalMeta{
-			Title:       title,
-			Summary:     fmt.Sprintf("Delete %s (recursive=%v) on %s", strings.Join(in.Paths, ", "), in.Recursive, hostTitle),
-			DiffPreview: strings.Join(in.Paths, "\n"),
-			ClusterID:   in.HostID,
+			Title:         title,
+			Summary:       fmt.Sprintf("Delete %s (recursive=%v) on %s", strings.Join(in.Paths, ", "), in.Recursive, hostTitle),
+			DiffPreview:   strings.Join(in.Paths, "\n"),
+			ClusterID:     in.HostID,
+			TargetScope:   "ssh:" + strings.TrimSpace(in.HostID),
+			IsProdTarget:  isProd,
+			EnvUnverified: metaErr != nil,
 		}
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "ssh_sftp_delete", meta, in, func(ctx context.Context) (string, error) {
 			if s.ssh == nil || s.ssh.SFTP == nil {
@@ -424,16 +445,19 @@ func (s *Server) registerSSHDestructiveTools(srv *sdk.Server) {
 			return nil, out, fmt.Errorf("unsupported signal %q (only TERM/SIGTERM and KILL/SIGKILL allowed)", in.Signal)
 		}
 
-		hostTitle, isProd := s.lookupSSHHostMeta(ctx, in.HostID)
+		hostTitle, isProd, metaErr := s.lookupSSHHostMeta(ctx, in.HostID)
 		title := fmt.Sprintf("Signal PID %d (%s) on %s", in.PID, upperSig, hostTitle)
 		if isProd {
 			title = fmt.Sprintf("[PROD] Signal PID %d (%s) on %s", in.PID, upperSig, hostTitle)
 		}
 		meta := policy.ApprovalMeta{
-			Title:       title,
-			Summary:     fmt.Sprintf("Send %s to PID %d on %s (sudo=%v)", upperSig, in.PID, hostTitle, in.UseSudo),
-			DiffPreview: fmt.Sprintf("kill -s %s -- %d", upperSig, in.PID),
-			ClusterID:   in.HostID,
+			Title:         title,
+			Summary:       fmt.Sprintf("Send %s to PID %d on %s (sudo=%v)", upperSig, in.PID, hostTitle, in.UseSudo),
+			DiffPreview:   fmt.Sprintf("kill -s %s -- %d", upperSig, in.PID),
+			ClusterID:     in.HostID,
+			TargetScope:   "ssh:" + strings.TrimSpace(in.HostID),
+			IsProdTarget:  isProd,
+			EnvUnverified: metaErr != nil,
 		}
 		_, err := s.gate.ExecuteWithMeta(ctx, SessionIDFromContext(ctx), "ssh_signal_process", meta, in, func(ctx context.Context) (string, error) {
 			if s.ssh == nil || s.ssh.Processes == nil {

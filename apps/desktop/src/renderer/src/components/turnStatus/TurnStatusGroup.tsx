@@ -1,8 +1,5 @@
-import { type ReactNode, useMemo, useState } from "react";
-import {
-  type FormattedToolAction,
-  formatToolAction,
-} from "../../lib/modelConfig";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import type { FormattedToolAction } from "../../lib/modelConfig";
 import { cn } from "../../lib/utils";
 import {
   ParallelSubagentGroup,
@@ -22,9 +19,11 @@ import {
 import { NoteStepRow, ThinkingBody, ThinkingStepRow } from "./ThinkingStepView";
 import {
   getStepOutcomeBadge,
+  resolveEnhancedToolAction,
   resolveToolStepState,
   ToolBody,
   ToolStepRow,
+  type ToolTimelineEntry,
 } from "./ToolStepView";
 import {
   DisclosureCaret,
@@ -121,7 +120,7 @@ export function TurnStatusGroup({
       [...entries]
         .reverse()
         .find(
-          (e): e is Extract<WorkEntry, { kind: "tool" }> =>
+          (e): e is ToolTimelineEntry =>
             e.kind === "tool" && e.status === "awaiting_approval",
         ),
     [entries],
@@ -134,7 +133,7 @@ export function TurnStatusGroup({
   );
   const hasFailed = entries.some(
     (e) =>
-      (e.kind === "tool" && e.status === "error") ||
+      (e.kind === "tool" && resolveToolStepState(e) === "failed") ||
       (e.kind === "subagent" && e.status === "error"),
   );
 
@@ -160,11 +159,24 @@ export function TurnStatusGroup({
         : rawState;
 
   const toolEntries = entries.filter(
-    (e): e is Extract<WorkEntry, { kind: "tool" }> => e.kind === "tool",
+    (e): e is ToolTimelineEntry => e.kind === "tool",
   );
   const subagentEntries = entries.filter(
-    (e): e is Extract<WorkEntry, { kind: "subagent" }> => e.kind === "subagent",
+    (e): e is SubagentTimelineEntry => e.kind === "subagent",
   );
+
+  const agentsOnly =
+    subagentEntries.length === entries.length && entries.length > 0;
+  const agentsRunning = subagentEntries.some(
+    (entry) => entry.status === "running",
+  );
+  const wereRunning = useRef(agentsRunning);
+  useEffect(() => {
+    if (wereRunning.current && !agentsRunning && agentsOnly && !hasFailed) {
+      setOpen(false);
+    }
+    wereRunning.current = agentsRunning;
+  }, [agentsRunning, agentsOnly, hasFailed, setOpen]);
 
   const isMergedSingleThinking =
     entries.length === 1 &&
@@ -175,7 +187,7 @@ export function TurnStatusGroup({
   const liveFace: TurnFace = useMemo(() => {
     if (liveState === "blocked") {
       if (awaitingTool) {
-        const act = formatToolAction(awaitingTool.toolName, awaitingTool.input);
+        const act = resolveEnhancedToolAction(awaitingTool);
         return {
           state: "blocked",
           label: `等待审批 · ${act.label}`,
@@ -192,7 +204,7 @@ export function TurnStatusGroup({
         .reverse()
         .find((t) => t.status === "running");
       if (runningTool) {
-        const act = formatToolAction(runningTool.toolName, runningTool.input);
+        const act = resolveEnhancedToolAction(runningTool);
         return {
           state: "busy",
           label: act.liveLabel,
@@ -210,10 +222,10 @@ export function TurnStatusGroup({
           state: "busy",
           label:
             progress ||
-            `正在调度子代理 · ${runningSub.role || runningSub.title}…`,
+            `正在调度子智能体 · ${runningSub.role || runningSub.title}…`,
           trailingBadge:
             runningSubs.length > 1
-              ? `${runningSubs.length} 个子代理`
+              ? `${runningSubs.length} 个子智能体`
               : undefined,
         };
       }
@@ -222,7 +234,7 @@ export function TurnStatusGroup({
         tailEntry?.kind === "thinking" && tailEntry.streaming;
       if (!isStreamingThinkingAtTail && toolEntries.length > 0) {
         const lastTool = toolEntries[toolEntries.length - 1];
-        const act = formatToolAction(lastTool.toolName, lastTool.input);
+        const act = resolveEnhancedToolAction(lastTool);
         return {
           state: "busy",
           label: act.liveLabel,
@@ -235,20 +247,43 @@ export function TurnStatusGroup({
       };
     }
 
-    const caption = formatSettledGroupCaption(entries);
+    if (agentsOnly) {
+      const truncated = subagentEntries.filter(
+        (s) => s.status === "truncated",
+      ).length;
+      const stopped = subagentEntries.filter(
+        (s) => s.status === "stopped",
+      ).length;
+      const failed = subagentEntries.filter((s) => s.status === "error").length;
+      const detail = [
+        truncated && `${truncated} 个已截断`,
+        stopped && `${stopped} 个已停止`,
+        failed && `${failed} 个失败`,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        state: liveState,
+        label:
+          `${subagentEntries.length} 个子智能体` +
+          (detail ? ` · ${detail}` : "已完成"),
+      };
+    }
+
     if (isMergedSingleTool && toolEntries[0]) {
       const single = toolEntries[0];
-      const act = formatToolAction(single.toolName, single.input);
+      const act = resolveEnhancedToolAction(single);
       const outcome = getStepOutcomeBadge(resolveToolStepState(single));
       return {
         state: liveState,
-        label: caption,
+        label: act.label,
         meta: act.detail,
         outcomeWord: outcome?.text,
         outcomeTone: outcome?.color,
       };
     }
 
+    const caption = formatSettledGroupCaption(entries);
     return {
       state: liveState,
       label: caption,
@@ -258,6 +293,7 @@ export function TurnStatusGroup({
     awaitingTool,
     toolEntries,
     subagentEntries,
+    agentsOnly,
     entries,
     isMergedSingleTool,
   ]);
@@ -281,7 +317,10 @@ export function TurnStatusGroup({
   const shownFace = useSettledFace(liveFace, faceSwapKey, {
     minMs: (prev) => {
       if (prev.state === "busy" && liveFace.state === "busy") {
-        if (prev.label === "正在思考…" && busyStepKeys) {
+        if (
+          subagentEntries.length ||
+          (prev.label === "正在思考…" && busyStepKeys)
+        ) {
           return 0;
         }
         return entries.length === 0 ? 650 : 2000;
@@ -299,7 +338,7 @@ export function TurnStatusGroup({
     for (const e of entries) {
       const ts =
         e.kind === "thinking" || e.kind === "subagent"
-          ? e.startedAt ?? e.timestamp
+          ? (e.startedAt ?? e.timestamp)
           : e.timestamp;
       const ms = Date.parse(ts);
       if (Number.isFinite(ms) && ms < earliestMs) {
@@ -329,14 +368,14 @@ export function TurnStatusGroup({
       return [
         {
           key: entries[0].id,
-          node: <ToolBody entry={entries[0]} />,
+          node: <ToolBody entry={entries[0]} sessionId={sessionId} />,
         },
       ];
     }
 
     const grouped: Array<
       | { kind: "thinking"; entry: Extract<WorkEntry, { kind: "thinking" }> }
-      | { kind: "tool"; entry: Extract<WorkEntry, { kind: "tool" }> }
+      | { kind: "tool"; entry: ToolTimelineEntry }
       | { kind: "note"; entry: Extract<WorkEntry, { kind: "text" }> }
       | { kind: "subagents"; entries: SubagentTimelineEntry[] }
     > = [];
@@ -381,7 +420,13 @@ export function TurnStatusGroup({
       if (g.entries.length > 1) {
         return {
           key: `pg-${g.entries[0].id}`,
-          node: <ParallelSubagentGroup entries={g.entries} sessionId={sessionId} />,
+          node: (
+            <ParallelSubagentGroup
+              nested={agentsOnly}
+              entries={g.entries}
+              sessionId={sessionId}
+            />
+          ),
         };
       }
       return {
@@ -389,7 +434,7 @@ export function TurnStatusGroup({
         node: <SubagentTreeCard entry={g.entries[0]} sessionId={sessionId} />,
       };
     });
-  }, [entries, isMergedSingleThinking, isMergedSingleTool, sessionId]);
+  }, [entries, isMergedSingleThinking, isMergedSingleTool, sessionId, agentsOnly]);
 
   const canExpand = cardItems.length > 0;
   const isBusy = shownFace.state === "busy";
@@ -429,10 +474,10 @@ export function TurnStatusGroup({
                 )}
                 style={
                   isBlocked
-                    ? { color: "var(--warning)" }
+                    ? { color: "var(--sem-warning)" }
                     : isBusy
                       ? undefined
-                      : { color: "var(--text-secondary)" }
+                      : { color: "var(--ink-secondary)" }
                 }
               >
                 {shownFace.label}
@@ -440,7 +485,7 @@ export function TurnStatusGroup({
               {shownFace.meta && (
                 <span
                   className="min-w-0 truncate font-mono text-[11.5px]"
-                  style={{ color: "var(--text-muted)" }}
+                  style={{ color: "var(--ink-tertiary)" }}
                 >
                   {shownFace.meta}
                 </span>
@@ -458,7 +503,7 @@ export function TurnStatusGroup({
           {shownFace.trailingBadge && (
             <span
               className="shrink-0 text-[11.5px]"
-              style={{ color: "var(--text-muted)" }}
+              style={{ color: "var(--ink-tertiary)" }}
             >
               {shownFace.trailingBadge}
             </span>

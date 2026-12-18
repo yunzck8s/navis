@@ -27,10 +27,10 @@ import {
   useRef,
   useState,
 } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { k8sWsClient } from "../../lib/k8sWsClient";
 import { getNavisApi } from "../../lib/navisClient";
 import { useK8sStore } from "../../store/useK8sStore";
-import { useToastStore } from "../../store/useToastStore";
 import { Button, ConfirmDialog, IconButton } from "../ui";
 
 export const MAX_LOG_LINES = 20_000;
@@ -59,7 +59,7 @@ const ANSI_FG_COLORS: Record<number, string> = {
   32: "var(--success)",
   33: "var(--warning)",
   34: "var(--accent)",
-  35: "var(--claude)",
+  35: "var(--sem-reasoning)",
   36: "var(--accent-hover)",
   37: "var(--text-secondary)",
   90: "var(--text-muted)",
@@ -67,7 +67,7 @@ const ANSI_FG_COLORS: Record<number, string> = {
   92: "var(--success)",
   93: "var(--warning)",
   94: "var(--accent)",
-  95: "var(--claude)",
+  95: "var(--sem-reasoning)",
   96: "var(--accent-hover)",
   97: "var(--text-primary)",
 };
@@ -200,10 +200,10 @@ export interface JsonLogInfo {
 }
 
 const LEVEL_TONE_STYLES: Record<JsonLogLevelTone, { bg: string; fg: string }> = {
-  danger: { bg: "var(--danger-soft)", fg: "var(--danger)" },
-  warning: { bg: "var(--warning-soft)", fg: "var(--warning)" },
-  info: { bg: "var(--accent-soft)", fg: "var(--accent)" },
-  muted: { bg: "var(--bg-hover)", fg: "var(--text-muted)" },
+  danger: { bg: "var(--sem-danger-soft)", fg: "var(--sem-danger)" },
+  warning: { bg: "var(--sem-warning-soft)", fg: "var(--sem-warning)" },
+  info: { bg: "var(--sem-info-soft)", fg: "var(--sem-info)" },
+  muted: { bg: "var(--bg-hover)", fg: "var(--ink-tertiary)" },
 };
 
 function classifyLogLevel(rawLevel: unknown): {
@@ -277,10 +277,10 @@ interface ContainerBadgeToken {
 
 const CONTAINER_BADGE_TOKENS: readonly ContainerBadgeToken[] = [
   { bg: "var(--accent-soft)", fg: "var(--accent)" },
-  { bg: "var(--success-soft)", fg: "var(--success)" },
-  { bg: "var(--warning-soft)", fg: "var(--warning)" },
-  { bg: "var(--claude-soft)", fg: "var(--claude)" },
-  { bg: "var(--bg-hover)", fg: "var(--text-secondary)" },
+  { bg: "var(--sem-success-soft)", fg: "var(--sem-success)" },
+  { bg: "var(--sem-warning-soft)", fg: "var(--sem-warning)" },
+  { bg: "var(--sem-info-soft)", fg: "var(--sem-info)" },
+  { bg: "var(--bg-hover)", fg: "var(--ink-secondary)" },
 ];
 
 function getContainerToken(
@@ -582,14 +582,52 @@ export function PodLogsTab({
     overscan: 20,
   });
 
+  // Only re-measure virtual rows when layout mode (`jsonPretty` / `wrap`) changes —
+  // NEVER on every appended log line/chunk so streaming 10,000+ lines stays flat O(1).
+  const prevLayoutModeRef = useRef({ jsonPretty, wrap });
   useEffect(() => {
+    if (
+      prevLayoutModeRef.current.jsonPretty === jsonPretty &&
+      prevLayoutModeRef.current.wrap === wrap
+    ) {
+      return;
+    }
+    prevLayoutModeRef.current = { jsonPretty, wrap };
     virtualizer.measure();
-  }, [jsonPretty, wrap, displayedEntries.length, virtualizer]);
+  }, [jsonPretty, wrap, virtualizer]);
 
-  // Auto-follow bottom when new lines arrive
+  // Re-measure wrapped lines only when viewport width actually resizes (rAF-throttled)
+  useEffect(() => {
+    if (!wrap) return;
+    const el = scrollParentRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.clientWidth;
+    let rafId: number | null = null;
+    const observer = new ResizeObserver(() => {
+      const nextWidth = el.clientWidth;
+      if (nextWidth === lastWidth) return;
+      lastWidth = nextWidth;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        virtualizer.measure();
+      });
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [wrap, virtualizer]);
+
+  // Auto-follow bottom when new lines arrive, batched via rAF to avoid scroll thrashing
   useEffect(() => {
     if (!follow || displayedEntries.length === 0) return;
-    virtualizer.scrollToIndex(displayedEntries.length - 1, { align: "end" });
+    const targetIdx = displayedEntries.length - 1;
+    const rafId = requestAnimationFrame(() => {
+      virtualizer.scrollToIndex(targetIdx, { align: "end" });
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [displayedEntries.length, follow, virtualizer]);
 
   const jumpToMatch = useCallback(
@@ -628,11 +666,9 @@ export function PodLogsTab({
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    useToastStore.getState().push({
-      tone: "success",
-      title: "已导出 Pod 日志",
-      description: `共导出 ${displayedEntries.length.toLocaleString()} 行日志`,
-      meta: `${namespace}/${pod}`,
+    navisToast.success("已导出 Pod 日志", {
+      id: `k8s:logs:export:${namespace}:${pod}`,
+      description: `${namespace}/${pod} · 共导出 ${displayedEntries.length.toLocaleString()} 行日志`,
     });
   };
 
@@ -657,10 +693,9 @@ export function PodLogsTab({
     copyTimerRef.current = setTimeout(() => {
       setCopiedLines(false);
     }, 1400);
-    useToastStore.getState().push({
-      tone: "success",
-      title: `已复制 ${selectedEntries.length} 行日志`,
-      meta: `${namespace}/${pod}`,
+    navisToast.micro(`已复制 ${selectedEntries.length} 行日志`, {
+      id: `k8s:logs:copy:${namespace}:${pod}`,
+      description: `${namespace}/${pod}`,
     });
   };
 
@@ -1122,6 +1157,11 @@ export function PodLogsTab({
       {/* Virtualized Log Stream */}
       <div
         ref={scrollParentRef}
+        onWheel={(e) => {
+          if (e.deltaY < 0 && follow) {
+            setFollow(false);
+          }
+        }}
         onScroll={(e) => {
           const el = e.currentTarget;
           const nearBottom =
@@ -1129,6 +1169,10 @@ export function PodLogsTab({
           if (!nearBottom && follow) {
             setFollow(false);
           }
+        }}
+        style={{
+          fontVariantLigatures: "none",
+          fontFeatureSettings: '"liga" 0, "calt" 0',
         }}
         className="min-h-0 flex-1 overflow-auto font-mono text-[11.5px] leading-[20px] select-text"
       >
@@ -1201,8 +1245,11 @@ export function PodLogsTab({
                 >
                   {timestamps && entry.tsMs > 0 && (
                     <span
-                      className="shrink-0 select-none"
-                      style={{ color: "var(--text-muted)" }}
+                      className="shrink-0 tabular-nums select-none"
+                      style={{
+                        color: "var(--text-muted)",
+                        fontVariantNumeric: "tabular-nums",
+                      }}
                     >
                       {formatLogTs(entry.tsMs)}
                     </span>
@@ -1267,10 +1314,9 @@ export function PodLogsTab({
           setEntries([]);
           setSelectedSeqs(new Set());
           lastSelectedIdxRef.current = null;
-          useToastStore.getState().push({
-            tone: "info",
-            title: "已清空日志缓冲",
-            meta: `${namespace}/${pod}`,
+          navisToast.info("已清空日志缓冲", {
+            id: `k8s:logs:clear:${namespace}:${pod}`,
+            description: `${namespace}/${pod}`,
           });
         }}
         tone="warning"

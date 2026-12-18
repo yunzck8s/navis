@@ -17,6 +17,10 @@ import type {
   K8sStartPortForwardRequest,
 } from "@navis/ipc-contract";
 import { create } from "zustand";
+import {
+  type NavisToastAction,
+  navisToast,
+} from "../lib/feedback/toast";
 import { type ParsedK8sError, parseK8sError } from "../lib/k8sError";
 import {
   type K8sWsConnectionState,
@@ -25,7 +29,6 @@ import {
 } from "../lib/k8sWsClient";
 import { getNavisApi } from "../lib/navisClient";
 import { useAppStore } from "./useAppStore";
-import { type ToastAction, useToastStore } from "./useToastStore";
 
 export type K8sMainTabType =
   | "catalog"
@@ -657,23 +660,17 @@ export const useK8sStore = create<K8sState>((set, get) => ({
 
   connectCluster: async (clusterId) => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
     const meta = formatClusterLabel(get().clusters, clusterId);
+    const toastId = `navis:k8s:connect:${clusterId}`;
     if (!api.k8s?.connectCluster) {
       const parsed = parseK8sError("K8s 集群连接通道尚未就绪");
-      toast.push({
-        tone: "error",
-        title: "连接集群失败",
-        description: parsed.message,
-        meta,
+      navisToast.error("连接集群失败", {
+        id: toastId,
+        description: `${parsed.message} · ${meta}`,
       });
       return null;
     }
-    const toastId = toast.push({
-      tone: "loading",
-      title: "正在连接集群…",
-      meta,
-    });
+    navisToast.loading(`正在连接集群 ${meta}…`, { id: toastId });
     try {
       const updated = await api.k8s.connectCluster({ clusterId });
       set((s) => ({
@@ -683,13 +680,11 @@ export const useK8sStore = create<K8sState>((set, get) => ({
       }));
       const nextMeta = updated.alias || updated.name || meta;
       if (updated.status === "access_granted") {
-        toast.update(toastId, {
-          tone: "success",
-          title: "已连接集群",
+        navisToast.success("已连接集群", {
+          id: toastId,
           description: updated.k8sVersion
-            ? `Kubernetes ${updated.k8sVersion}`
-            : undefined,
-          meta: nextMeta,
+            ? `${nextMeta} · Kubernetes ${updated.k8sVersion}`
+            : nextMeta,
         });
         void Promise.allSettled([
           get().fetchCapabilities(clusterId),
@@ -698,11 +693,9 @@ export const useK8sStore = create<K8sState>((set, get) => ({
         ]).then((results) => {
           const failed = results.filter((r) => r.status === "rejected");
           if (failed.length > 0) {
-            useToastStore.getState().push({
-              tone: "warning",
-              title: "集群元数据部分加载失败",
-              description: "Capabilities 或命名空间列表未能完整同步，请稍后刷新。",
-              meta: nextMeta,
+            navisToast.warning("集群元数据部分加载失败", {
+              id: `navis:k8s:meta:${clusterId}`,
+              description: `${nextMeta}：Capabilities 或命名空间列表未能完整同步，请稍后刷新。`,
             });
           }
         });
@@ -710,42 +703,38 @@ export const useK8sStore = create<K8sState>((set, get) => ({
         const parsed = updated.statusMessage
           ? parseK8sError(updated.statusMessage)
           : null;
-        toast.update(toastId, {
-          tone:
-            updated.status === "offline" ||
-            updated.status === "error" ||
-            updated.status === "access_denied"
-              ? "error"
-              : "warning",
-          title: parsed?.title ?? "集群暂未就绪",
-          description:
-            parsed?.message ??
-            (updated.statusMessage || `当前状态：${updated.status}`),
-          meta: nextMeta,
-          actions: [
-            {
-              label: "重试",
-              onClick: () => void get().connectCluster(clusterId),
-            },
-          ],
-        });
+        const isErr =
+          updated.status === "offline" ||
+          updated.status === "error" ||
+          updated.status === "access_denied";
+        const title = parsed?.title ?? "集群暂未就绪";
+        const desc = `${parsed?.message ?? (updated.statusMessage || `当前状态：${updated.status}`)} · ${nextMeta}`;
+        const opts = {
+          id: toastId,
+          description: desc,
+          action: {
+            label: "重试",
+            onClick: () => void get().connectCluster(clusterId),
+          },
+        };
+        if (isErr) {
+          navisToast.error(title, opts);
+        } else {
+          navisToast.warning(title, opts);
+        }
       }
       return updated;
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-        meta,
-        actions:
+      navisToast.error(parsed.title, {
+        id: toastId,
+        description: `${parsed.message} · ${meta}`,
+        action:
           parsed.actionHint === "retry" || parsed.actionHint === "reconnect"
-            ? [
-                {
-                  label: "重试",
-                  onClick: () => void get().connectCluster(clusterId),
-                },
-              ]
+            ? {
+                label: "重试",
+                onClick: () => void get().connectCluster(clusterId),
+              }
             : undefined,
       });
       return null;
@@ -754,22 +743,16 @@ export const useK8sStore = create<K8sState>((set, get) => ({
 
   disconnectCluster: async (clusterId) => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
     const meta = formatClusterLabel(get().clusters, clusterId);
+    const toastId = `navis:k8s:connect:${clusterId}`;
     if (!api.k8s?.disconnectCluster) {
-      toast.push({
-        tone: "error",
-        title: "断开集群失败",
-        description: "K8s 集群断开通道尚未就绪",
-        meta,
+      navisToast.error("断开集群失败", {
+        id: toastId,
+        description: `K8s 集群断开通道尚未就绪 · ${meta}`,
       });
       return null;
     }
-    const toastId = toast.push({
-      tone: "loading",
-      title: "正在断开集群连接…",
-      meta,
-    });
+    navisToast.loading(`正在断开集群 ${meta}…`, { id: toastId });
     try {
       const updated = await api.k8s.disconnectCluster({ clusterId });
       set((s) => {
@@ -785,27 +768,22 @@ export const useK8sStore = create<K8sState>((set, get) => ({
           detailItemsCache: nextDetailCache,
         };
       });
-      toast.update(toastId, {
-        tone: "info",
-        title: "已断开集群连接",
-        meta: updated.alias || updated.name || meta,
+      navisToast.info("已断开集群连接", {
+        id: toastId,
+        description: updated.alias || updated.name || meta,
       });
       return updated;
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-        meta,
-        actions:
+      navisToast.error(parsed.title, {
+        id: toastId,
+        description: `${parsed.message} · ${meta}`,
+        action:
           parsed.actionHint === "retry"
-            ? [
-                {
-                  label: "重试",
-                  onClick: () => void get().disconnectCluster(clusterId),
-                },
-              ]
+            ? {
+                label: "重试",
+                onClick: () => void get().disconnectCluster(clusterId),
+              }
             : undefined,
       });
       return null;
@@ -944,59 +922,64 @@ export const useK8sStore = create<K8sState>((set, get) => ({
 
   importKubeconfigYaml: async (req) => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
     const importFn = api.k8s?.importKubeconfigYaml;
+    const toastId = "navis:k8s:kubeconfig:import";
     if (!importFn) {
       const msg = "当前版本暂不支持 YAML 直接导入";
-      toast.push({ tone: "error", title: "导入 Kubeconfig 失败", description: msg });
+      navisToast.error("导入 Kubeconfig 失败", { id: toastId, description: msg });
       return { ok: false, error: msg };
     }
-    const toastId = toast.push({
-      tone: "loading",
-      title: "正在导入 Kubeconfig…",
-      meta: req.name.trim() || undefined,
-    });
+    const nameLabel = req.name.trim() || undefined;
     try {
-      const res = await importFn({
-        name: req.name.trim(),
-        yaml: req.yaml,
-      });
-      if (Array.isArray(res?.clusters)) {
-        set({ clusters: res.clusters });
-      } else {
-        await get().refreshClusters();
-      }
-      await get().refreshKubeconfigSources();
-      const clusterCount = res?.source?.clusterCount ?? 0;
-      toast.update(toastId, {
-        tone: "success",
-        title: "已导入 Kubeconfig",
-        description: `发现 ${clusterCount} 个集群`,
-        meta: req.name.trim() || undefined,
-      });
+      const clusterCount = await navisToast.runAsync(
+        toastId,
+        "正在导入 Kubeconfig…",
+        async () => {
+          const res = await importFn({
+            name: req.name.trim(),
+            yaml: req.yaml,
+          });
+          if (Array.isArray(res?.clusters)) {
+            set({ clusters: res.clusters });
+          } else {
+            await get().refreshClusters();
+          }
+          await get().refreshKubeconfigSources();
+          return res?.source?.clusterCount ?? 0;
+        },
+        {
+          onSuccess: (count) => ({
+            title: "已导入 Kubeconfig",
+            opts: {
+              description: nameLabel
+                ? `${nameLabel} · 发现 ${count} 个集群`
+                : `发现 ${count} 个集群`,
+            },
+          }),
+          onError: (err) => {
+            const parsed = parseK8sError(err);
+            return {
+              title: parsed.title,
+              opts: { description: parsed.message },
+            };
+          },
+        },
+      );
       return { ok: true, clusterCount };
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-        meta: req.name.trim() || undefined,
-      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
 
   updateClusterPrefs: async (req) => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
     const meta = formatClusterLabel(get().clusters, req.clusterId);
+    const toastId = `navis:k8s:prefs:${req.clusterId}`;
     if (!api.k8s?.updateClusterPrefs) {
-      toast.push({
-        tone: "error",
-        title: "更新集群配置失败",
-        description: "K8s 配置通道尚未就绪",
-        meta,
+      navisToast.error("更新集群配置失败", {
+        id: toastId,
+        description: `K8s 配置通道尚未就绪 · ${meta}`,
       });
       return null;
     }
@@ -1005,19 +988,16 @@ export const useK8sStore = create<K8sState>((set, get) => ({
       set((s) => ({
         clusters: s.clusters.map((c) => (c.id === updated.id ? updated : c)),
       }));
-      toast.push({
-        tone: "success",
-        title: "已保存集群配置",
-        meta: updated.alias || updated.name || meta,
+      navisToast.success("已保存集群配置", {
+        id: toastId,
+        description: updated.alias || updated.name || meta,
       });
       return updated;
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.push({
-        tone: "error",
-        title: "更新集群配置失败",
-        description: parsed.message,
-        meta,
+      navisToast.error("更新集群配置失败", {
+        id: toastId,
+        description: `${parsed.message} · ${meta}`,
       });
       return null;
     }
@@ -1032,118 +1012,131 @@ export const useK8sStore = create<K8sState>((set, get) => ({
 
   addKubeconfigSource: async (req) => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
+    const toastId = `navis:k8s:kubeconfig:add:${req.path}`;
     if (!api.k8s?.addKubeconfigSource) {
-      toast.push({
-        tone: "error",
-        title: "添加 Kubeconfig 源失败",
+      navisToast.error("添加 Kubeconfig 源失败", {
+        id: toastId,
         description: "K8s Kubeconfig 管理通道尚未就绪",
       });
       return null;
     }
-    const toastId = toast.push({
-      tone: "loading",
-      title: "正在添加 Kubeconfig 源…",
-      meta: req.label || req.path,
-    });
     try {
-      const added = await api.k8s.addKubeconfigSource(req);
-      await Promise.all([
-        get().refreshKubeconfigSources(),
-        get().refreshClusters(),
-      ]);
-      toast.update(toastId, {
-        tone: "success",
-        title: "已添加 Kubeconfig 源",
-        meta: added.label || added.path,
-      });
-      return added;
-    } catch (err) {
-      const parsed = parseK8sError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: "添加 Kubeconfig 源失败",
-        description: parsed.message,
-        meta: req.label || req.path,
-      });
+      return await navisToast.runAsync(
+        toastId,
+        "正在添加 Kubeconfig 源…",
+        async () => {
+          const added = await api.k8s.addKubeconfigSource(req);
+          await Promise.all([
+            get().refreshKubeconfigSources(),
+            get().refreshClusters(),
+          ]);
+          return added;
+        },
+        {
+          onSuccess: (added) => ({
+            title: "已添加 Kubeconfig 源",
+            opts: { description: added.label || added.path },
+          }),
+          onError: (err) => {
+            const parsed = parseK8sError(err);
+            return {
+              title: "添加 Kubeconfig 源失败",
+              opts: { description: parsed.message },
+            };
+          },
+        },
+      );
+    } catch {
       return null;
     }
   },
 
   removeKubeconfigSource: async (sourceId) => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
     const src = get().kubeconfigSources.find((s) => s.id === sourceId);
     const meta = src?.label || src?.path || sourceId;
+    const toastId = `navis:k8s:kubeconfig:remove:${sourceId}`;
     if (!api.k8s?.removeKubeconfigSource) {
       const msg = "K8s Kubeconfig 管理通道尚未就绪";
-      toast.push({ tone: "error", title: "移除 Kubeconfig 源失败", description: msg, meta });
+      navisToast.error("移除 Kubeconfig 源失败", {
+        id: toastId,
+        description: `${msg} · ${meta}`,
+      });
       return { ok: false, message: msg };
     }
-    const toastId = toast.push({
-      tone: "loading",
-      title: "正在移除 Kubeconfig 源…",
-      meta,
-    });
     try {
-      await api.k8s.removeKubeconfigSource({ sourceId });
-      await Promise.all([
-        get().refreshKubeconfigSources(),
-        get().refreshClusters(),
-      ]);
-      toast.update(toastId, {
-        tone: "success",
-        title: "已移除 Kubeconfig 源",
-        meta,
-      });
+      await navisToast.runAsync(
+        toastId,
+        "正在移除 Kubeconfig 源…",
+        async () => {
+          await api.k8s.removeKubeconfigSource({ sourceId });
+          await Promise.all([
+            get().refreshKubeconfigSources(),
+            get().refreshClusters(),
+          ]);
+        },
+        {
+          onSuccess: () => ({
+            title: "已移除 Kubeconfig 源",
+            opts: { description: meta },
+          }),
+          onError: (err) => {
+            const parsed = parseK8sError(err);
+            return {
+              title: "移除 Kubeconfig 源失败",
+              opts: { description: `${parsed.message} · ${meta}` },
+            };
+          },
+        },
+      );
       return { ok: true };
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: "移除 Kubeconfig 源失败",
-        description: parsed.message,
-        meta,
-      });
       return { ok: false, message: parsed.message, parsedError: parsed };
     }
   },
 
   rescanKubeconfigSources: async () => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
+    const toastId = "navis:k8s:kubeconfig:rescan";
     if (!api.k8s?.rescanKubeconfigSources) {
       const msg = "K8s Kubeconfig 扫描通道尚未就绪";
-      toast.push({ tone: "error", title: "扫描 Kubeconfig 失败", description: msg });
+      navisToast.error("扫描 Kubeconfig 失败", { id: toastId, description: msg });
       return { ok: false, message: msg };
     }
-    const toastId = toast.push({
-      tone: "loading",
-      title: "正在重新扫描 Kubeconfig…",
-    });
     try {
-      const clusters = await api.k8s.rescanKubeconfigSources();
-      set({ clusters });
-      await get().refreshKubeconfigSources();
-      toast.update(toastId, {
-        tone: "success",
-        title: "Kubeconfig 扫描完成",
-        description: `共发现 ${clusters.length} 个集群`,
-      });
+      const clusters = await navisToast.runAsync(
+        toastId,
+        "正在重新扫描 Kubeconfig…",
+        async () => {
+          const list = await api.k8s.rescanKubeconfigSources();
+          set({ clusters: list });
+          await get().refreshKubeconfigSources();
+          return list;
+        },
+        {
+          onSuccess: (list) => ({
+            title: "Kubeconfig 扫描完成",
+            opts: { description: `共发现 ${list.length} 个集群` },
+          }),
+          onError: (err) => {
+            const parsed = parseK8sError(err);
+            return {
+              title: "扫描 Kubeconfig 失败",
+              opts: {
+                description: parsed.message,
+                action: {
+                  label: "重试",
+                  onClick: () => void get().rescanKubeconfigSources(),
+                },
+              },
+            };
+          },
+        },
+      );
       return { ok: true, clusterCount: clusters.length };
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: "扫描 Kubeconfig 失败",
-        description: parsed.message,
-        actions: [
-          {
-            label: "重试",
-            onClick: () => void get().rescanKubeconfigSources(),
-          },
-        ],
-      });
       return { ok: false, message: parsed.message, parsedError: parsed };
     }
   },
@@ -1967,86 +1960,105 @@ export const useK8sStore = create<K8sState>((set, get) => ({
 
   startPortForward: async (req) => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
     const meta = formatResourceMeta(
       get().clusters,
       req.clusterId,
       req.namespace,
       req.targetName,
     );
+    const toastId = `navis:k8s:pf:${req.clusterId}:${req.namespace ?? "_"}:${req.targetName}:${req.remotePort}`;
     if (!api.k8s?.startPortForward) {
-      toast.push({
-        tone: "error",
-        title: "端口转发启动失败",
-        description: "端口转发通道尚未就绪",
-        meta,
+      navisToast.error("端口转发启动失败", {
+        id: toastId,
+        description: `端口转发通道尚未就绪 · ${meta}`,
       });
       return null;
     }
-    const toastId = toast.push({
-      tone: "loading",
-      title: "正在建立端口转发…",
-      meta,
-    });
     try {
-      const pf = await api.k8s.startPortForward(req);
-      set((s) => ({
-        portForwards: [
-          pf,
-          ...s.portForwards.filter((item) => item.id !== pf.id),
-        ],
-      }));
-      toast.update(toastId, {
-        tone: "success",
-        title: "端口转发已启动",
-        description: `${pf.localHost}:${pf.localPort} → ${pf.remotePort}`,
-        meta,
-      });
-      return pf;
-    } catch (err) {
-      const parsed = parseK8sError(err);
-      const actions: ToastAction[] = [];
-      if (parsed.actionHint === "retry") {
-        actions.push({
-          label: "重试",
-          onClick: () => void get().startPortForward(req),
-        });
-      } else if (parsed.actionHint === "diagnose") {
-        actions.push({
-          label: "AI 诊断",
-          variant: "ai",
-          onClick: () =>
-            void get().sendToCoworkDiagnosis({
-              clusterId: req.clusterId,
-              clusterName: formatClusterLabel(get().clusters, req.clusterId),
-              gvr: req.targetType === "service" ? "v1/services" : "v1/pods",
-              kind: req.targetType === "service" ? "Service" : "Pod",
-              name: req.targetName,
-              namespace: req.namespace,
-              warningSummary: parsed.message,
-              triggerSource: "mutation_error",
-              failedOperation: {
-                action: "port_forward_start",
-                errorCode: parsed.code,
-                errorMessage: parsed.rawMessage || parsed.message,
+      return await navisToast.runAsync(
+        toastId,
+        "正在建立端口转发…",
+        async () => {
+          const pf = await api.k8s.startPortForward(req);
+          set((s) => ({
+            portForwards: [
+              pf,
+              ...s.portForwards.filter((item) => item.id !== pf.id),
+            ],
+          }));
+          return pf;
+        },
+        {
+          onSuccess: (pf) => ({
+            title: "端口转发已启动",
+            opts: {
+              description: `${pf.localHost}:${pf.localPort} → ${pf.remotePort} · ${meta}`,
+              duration: 4500,
+              action: {
+                label: "复制地址",
+                onClick: () => {
+                  const addr = `${pf.localHost}:${pf.localPort}`;
+                  void navigator.clipboard?.writeText(addr);
+                  navisToast.micro("已复制端口转发地址", {
+                    id: "navis:clipboard:copy",
+                    description: addr,
+                  });
+                },
               },
-            }),
-        });
-      }
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-        meta,
-        actions: actions.length > 0 ? actions : undefined,
-      });
+            },
+          }),
+          onError: (err) => {
+            const parsed = parseK8sError(err);
+            let action: NavisToastAction | undefined;
+            if (parsed.actionHint === "retry") {
+              action = {
+                label: "重试",
+                onClick: () => void get().startPortForward(req),
+              };
+            } else if (parsed.actionHint === "diagnose") {
+              action = {
+                label: "AI 诊断",
+                onClick: () =>
+                  void get().sendToCoworkDiagnosis({
+                    clusterId: req.clusterId,
+                    clusterName: formatClusterLabel(
+                      get().clusters,
+                      req.clusterId,
+                    ),
+                    gvr:
+                      req.targetType === "service"
+                        ? "v1/services"
+                        : "v1/pods",
+                    kind: req.targetType === "service" ? "Service" : "Pod",
+                    name: req.targetName,
+                    namespace: req.namespace,
+                    warningSummary: parsed.message,
+                    triggerSource: "mutation_error",
+                    failedOperation: {
+                      action: "port_forward_start",
+                      errorCode: parsed.code,
+                      errorMessage: parsed.rawMessage || parsed.message,
+                    },
+                  }),
+              };
+            }
+            return {
+              title: parsed.title,
+              opts: {
+                description: `${parsed.message} · ${meta}`,
+                action,
+              },
+            };
+          },
+        },
+      );
+    } catch {
       return null;
     }
   },
 
   stopPortForward: async (forwardId) => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
     const targetPf = get().portForwards.find((pf) => pf.id === forwardId);
     const meta = targetPf
       ? formatResourceMeta(
@@ -2056,9 +2068,13 @@ export const useK8sStore = create<K8sState>((set, get) => ({
           targetPf.targetName,
         )
       : undefined;
+    const toastId = `navis:k8s:pf:stop:${forwardId}`;
     if (!api.k8s?.stopPortForward) {
       const msg = "端口转发通道尚未就绪";
-      toast.push({ tone: "error", title: "停止端口转发失败", description: msg, meta });
+      navisToast.error("停止端口转发失败", {
+        id: toastId,
+        description: meta ? `${msg} · ${meta}` : msg,
+      });
       return { ok: false, message: msg };
     }
     try {
@@ -2066,22 +2082,18 @@ export const useK8sStore = create<K8sState>((set, get) => ({
       set((s) => ({
         portForwards: s.portForwards.filter((pf) => pf.id !== forwardId),
       }));
-      toast.push({
-        tone: "info",
-        title: "已停止端口转发",
+      navisToast.info("已停止端口转发", {
+        id: toastId,
         description: targetPf
           ? `${targetPf.localHost}:${targetPf.localPort} → ${targetPf.remotePort}`
-          : undefined,
-        meta,
+          : meta,
       });
       return { ok: true };
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.push({
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-        meta,
+      navisToast.error(parsed.title, {
+        id: toastId,
+        description: meta ? `${parsed.message} · ${meta}` : parsed.message,
       });
       return { ok: false, message: parsed.message, parsedError: parsed };
     }
@@ -2089,7 +2101,6 @@ export const useK8sStore = create<K8sState>((set, get) => ({
 
   executeResourceAction: async (req, opts) => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
     const silent = opts?.silentToast === true;
     const actionLabel = ACTION_LABELS[req.action] ?? req.action;
     const meta = formatResourceMeta(
@@ -2099,44 +2110,29 @@ export const useK8sStore = create<K8sState>((set, get) => ({
       req.name,
     );
     const kindLabel = opts?.kind || req.gvr.split("/").pop() || "Resource";
+    const entityKey =
+      opts?.uid ?? `${req.gvr}:${req.namespace ?? "_"}:${req.name}`;
+    const toastId =
+      req.action === "delete"
+        ? `navis:k8s:delete:${req.clusterId}:${entityKey}`
+        : `navis:k8s:op:${req.clusterId}:${entityKey}`;
 
     if (!api.k8s?.executeAction) {
       const msg = "K8s 操作通道尚未就绪";
       if (!silent) {
-        toast.push({
-          tone: "error",
-          title: `${actionLabel}失败`,
-          description: msg,
-          meta,
+        navisToast.error(`${actionLabel}失败`, {
+          id: toastId,
+          description: `${msg} · ${meta}`,
         });
       }
       return { ok: false, message: msg };
     }
 
-    const toastId = silent
-      ? null
-      : toast.push({
-          tone: "loading",
-          title: `正在${actionLabel} ${req.name}…`,
-          meta,
-        });
-
-    const buildActions = (parsed: ParsedK8sError): ToastAction[] => {
-      const actions: ToastAction[] = [];
-      if (parsed.actionHint === "retry") {
-        actions.push({
-          label: "重试",
-          onClick: () => void get().executeResourceAction(req, opts),
-        });
-      } else if (parsed.actionHint === "reconnect") {
-        actions.push({
-          label: "重连集群",
-          onClick: () => void get().connectCluster(req.clusterId),
-        });
-      }
-      actions.push({
+    const buildToastActions = (
+      parsed: ParsedK8sError,
+    ): { action: NavisToastAction; cancel?: NavisToastAction } => {
+      const diagnoseAction: NavisToastAction = {
         label: "AI 诊断",
-        variant: "ai",
         onClick: () =>
           void get().sendToCoworkDiagnosis({
             clusterId: req.clusterId,
@@ -2153,11 +2149,23 @@ export const useK8sStore = create<K8sState>((set, get) => ({
               errorMessage: parsed.message,
             },
           }),
-      });
-      return actions;
+      };
+      let secondaryAction: NavisToastAction | undefined;
+      if (parsed.actionHint === "retry") {
+        secondaryAction = {
+          label: "重试",
+          onClick: () => void get().executeResourceAction(req, opts),
+        };
+      } else if (parsed.actionHint === "reconnect") {
+        secondaryAction = {
+          label: "重连集群",
+          onClick: () => void get().connectCluster(req.clusterId),
+        };
+      }
+      return { action: diagnoseAction, cancel: secondaryAction };
     };
 
-    try {
+    const runAction = async (): Promise<K8sActionResult> => {
       const res = await api.k8s.executeAction(req);
       if (res.ok) {
         if (
@@ -2173,52 +2181,125 @@ export const useK8sStore = create<K8sState>((set, get) => ({
         ) {
           get().markResourceMutated(
             opts?.uid,
-            makeResourceMutationKey(req.clusterId, req.gvr, req.namespace, req.name),
+            makeResourceMutationKey(
+              req.clusterId,
+              req.gvr,
+              req.namespace,
+              req.name,
+            ),
           );
-        }
-        if (toastId) {
-          const hasWarnings =
-            Array.isArray(res.warnings) && res.warnings.length > 0;
-          toast.update(toastId, {
-            tone: hasWarnings ? "warning" : "success",
-            title: hasWarnings
-              ? `${actionLabel}已完成（含提示）`
-              : `${actionLabel}成功`,
-            description: hasWarnings
-              ? res.warnings!.join("\n")
-              : res.message || `${req.name} 已完成${actionLabel}`,
-            meta,
-          });
         }
         return res;
       }
+      throw { __k8sActionFailedResult: res };
+    };
 
-      const parsed = parseK8sError(res.message || `${actionLabel}失败`);
-      if (toastId) {
-        toast.update(toastId, {
-          tone: "error",
-          title: parsed.title,
-          description: res.message || parsed.message,
-          meta,
-          actions: buildActions(parsed),
-        });
+    if (silent) {
+      try {
+        return await runAction();
+      } catch (err) {
+        if (
+          typeof err === "object" &&
+          err !== null &&
+          "__k8sActionFailedResult" in err
+        ) {
+          const failedRes = (err as { __k8sActionFailedResult: K8sActionResult })
+            .__k8sActionFailedResult;
+          const parsed = parseK8sError(
+            failedRes.message || `${actionLabel}失败`,
+          );
+          return {
+            ...failedRes,
+            message: failedRes.message || parsed.message,
+            parsedError: parsed,
+          };
+        }
+        const parsed = parseK8sError(err);
+        return { ok: false, message: parsed.message, parsedError: parsed };
       }
-      return {
-        ...res,
-        message: res.message || parsed.message,
-        parsedError: parsed,
-      };
+    }
+
+    try {
+      const res = await navisToast.runAsync(
+        toastId,
+        `正在${actionLabel} ${req.name}…`,
+        runAction,
+        {
+          onSuccess: (okRes) => {
+            const hasWarnings =
+              Array.isArray(okRes.warnings) && okRes.warnings.length > 0;
+            if (hasWarnings) {
+              return {
+                title: `${actionLabel}已完成（含提示）`,
+                opts: {
+                  description: okRes.warnings!.join("\n"),
+                  duration: 6000,
+                },
+              };
+            }
+            return {
+              title: `${actionLabel}成功`,
+              opts: {
+                description:
+                  okRes.message || `${req.name} 已完成${actionLabel}`,
+                duration: req.action === "delete" ? 4000 : 3500,
+              },
+            };
+          },
+          onError: (err) => {
+            if (
+              typeof err === "object" &&
+              err !== null &&
+              "__k8sActionFailedResult" in err
+            ) {
+              const failedRes = (
+                err as { __k8sActionFailedResult: K8sActionResult }
+              ).__k8sActionFailedResult;
+              const parsed = parseK8sError(
+                failedRes.message || `${actionLabel}失败`,
+              );
+              const { action, cancel } = buildToastActions(parsed);
+              return {
+                title: parsed.title,
+                opts: {
+                  description: failedRes.message || parsed.message,
+                  action,
+                  cancel,
+                },
+              };
+            }
+            const parsed = parseK8sError(err);
+            const { action, cancel } = buildToastActions(parsed);
+            return {
+              title: parsed.title,
+              opts: {
+                description: parsed.message,
+                action,
+                cancel,
+              },
+            };
+          },
+        },
+      );
+      return res;
     } catch (err) {
-      const parsed = parseK8sError(err);
-      if (toastId) {
-        toast.update(toastId, {
-          tone: "error",
-          title: parsed.title,
-          description: parsed.message,
-          meta,
-          actions: buildActions(parsed),
-        });
+      if (
+        typeof err === "object" &&
+        err !== null &&
+        "__k8sActionFailedResult" in err
+      ) {
+        const failedRes = (err as { __k8sActionFailedResult: K8sActionResult })
+          .__k8sActionFailedResult;
+        const parsed = parseK8sError(
+          failedRes.message || `${actionLabel}失败`,
+        );
+        return {
+          ...failedRes,
+          message: failedRes.message || parsed.message,
+          parsedError: parsed,
+        };
       }
+      const parsed = parseK8sError(err);
       return { ok: false, message: parsed.message, parsedError: parsed };
     }
   },
@@ -2291,22 +2372,24 @@ export const useK8sStore = create<K8sState>((set, get) => ({
 
   sendToCoworkDiagnosis: async (req) => {
     const api = getNavisApi();
-    const toast = useToastStore.getState();
     const meta = formatResourceMeta(
       get().clusters,
       req.clusterId,
       req.namespace,
       req.name,
     );
+    const toastId = `navis:k8s:diagnose:${req.clusterId}:${req.namespace ?? "_"}:${req.name}`;
     if (!api.k8s?.sendToCoworkDiagnosis) {
       const msg = "K8s 诊断通道不可用";
-      toast.push({ tone: "error", title: "发起诊断失败", description: msg, meta });
+      navisToast.error("发起诊断失败", {
+        id: toastId,
+        description: `${msg} · ${meta}`,
+      });
       return { ok: false, sessionId: "", error: msg };
     }
-    const toastId = toast.push({
-      tone: "loading",
-      title: "正在发送至 Cowork AI 诊断…",
-      meta,
+    navisToast.loading("正在发送至 Cowork AI 诊断…", {
+      id: toastId,
+      description: meta,
     });
     const appStore = useAppStore.getState();
     const mode = req.mode ?? "new_session";
@@ -2341,29 +2424,23 @@ export const useK8sStore = create<K8sState>((set, get) => ({
 
         appStore.setActiveView("cowork");
         await appStore.selectSession(result.sessionId);
-        toast.update(toastId, {
-          tone: "success",
-          title: "已发送至 Cowork AI 诊断",
+        navisToast.success("已发送至 Cowork AI 诊断", {
+          id: toastId,
           description: `${req.kind}/${req.name}`,
-          meta,
         });
         return result;
       }
       const parsed = parseK8sError(result.error || "发起诊断失败");
-      toast.update(toastId, {
-        tone: "error",
-        title: "发起诊断失败",
+      navisToast.error("发起诊断失败", {
+        id: toastId,
         description: result.error || parsed.message,
-        meta,
       });
       return { ...result, parsedError: parsed };
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
+      navisToast.error(parsed.title, {
+        id: toastId,
         description: parsed.message,
-        meta,
       });
       return {
         ok: false,

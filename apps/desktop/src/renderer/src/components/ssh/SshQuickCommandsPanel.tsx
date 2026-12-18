@@ -1,6 +1,7 @@
 import type { SshQuickCommand, SshQuickCommandExecMode } from "@navis/ipc-contract";
 import { Edit3, Folder, Play, Plus, Search, ShieldAlert, Terminal, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { parseSshError } from "../../lib/sshError";
 import {
@@ -11,7 +12,6 @@ import {
   renderQuickCommand,
 } from "../../lib/sshQuickCommandEngine";
 import { useSshStore } from "../../store/useSshStore";
-import { useToastStore } from "../../store/useToastStore";
 import { Button, ConfirmDialog, EmptyState, FormDialog, IconButton, SegmentedControl } from "../ui";
 
 export interface SshQuickCommandsPanelProps {
@@ -43,7 +43,6 @@ interface EditCommandForm {
 
 export function SshQuickCommandsPanel({ isProdHost = false, onSendCommand }: SshQuickCommandsPanelProps) {
   const groups = useSshStore((s) => s.groups);
-  const pushToast = useToastStore((s) => s.push);
 
   const [commands, setCommands] = useState<SshQuickCommand[]>([]);
   const [loading, setLoading] = useState(false);
@@ -73,11 +72,14 @@ export function SshQuickCommandsPanel({ isProdHost = false, onSendCommand }: Ssh
       setCommands(Array.isArray(list) ? list : []);
     } catch (err) {
       const parsed = parseSshError(err);
-      pushToast({ tone: "error", title: parsed.title, description: parsed.message });
+      navisToast.error(parsed.title, {
+        id: "navis:ssh:quick-commands:load",
+        description: parsed.message,
+      });
     } finally {
       setLoading(false);
     }
-  }, [pushToast]);
+  }, []);
 
   useEffect(() => {
     void loadCommands();
@@ -171,7 +173,9 @@ export function SshQuickCommandsPanel({ isProdHost = false, onSendCommand }: Ssh
         note: editForm.note.trim(),
       });
       setCommands((prev) => (prev.some((c) => c.id === saved.id) ? prev.map((c) => (c.id === saved.id ? saved : c)) : [saved, ...prev]));
-      pushToast({ tone: "success", title: `已保存快捷命令「${saved.name}」` });
+      navisToast.success(`已保存快捷命令「${saved.name}」`, {
+        id: `navis:ssh:quick-command:${saved.id}`,
+      });
       return { ok: true };
     } catch (err) {
       return { ok: false, error: parseSshError(err).message };

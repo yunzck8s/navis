@@ -99,7 +99,7 @@ describe("ApprovalCard", () => {
     });
   });
 
-  it("hides allow_always and ignores hotkey '2' when riskLevel is destructive", () => {
+  it("hides allow_always for destructive risk, ignores standalone window hotkeys (R13), and triggers Allow/Deny on button clicks", () => {
     const approval: PendingApproval = {
       id: "apr-k8s-destructive",
       sessionId: "cw-1",
@@ -119,18 +119,27 @@ describe("ApprovalCard", () => {
 
     // allow_always ("本会话允许") must not be rendered for destructive approvals
     expect(screen.queryByText("本会话允许")).not.toBeInTheDocument();
-    expect(screen.getByText("允许本次")).toBeInTheDocument();
-    expect(screen.getByText("拒绝")).toBeInTheDocument();
+    const allowBtn = screen.getByTestId(
+      "approval-allow-btn-apr-k8s-destructive",
+    );
+    const denyBtn = screen.getByTestId("approval-deny-btn-apr-k8s-destructive");
+    expect(allowBtn).toBeInTheDocument();
+    expect(denyBtn).toBeInTheDocument();
 
-    // Hotkey "2" must be ignored
+    // R13: standalone ApprovalCard must NOT bind per-card window keydown hotkeys
+    // (centralized shell arbiter routing is verified in phase1ShellKeepAliveR13.test.tsx)
+    fireEvent.keyDown(window, { key: "1" });
     fireEvent.keyDown(window, { key: "2" });
+    fireEvent.keyDown(window, { key: "Enter" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.keyDown(window, { key: "Enter", ctrlKey: true });
     expect(onDecide).not.toHaveBeenCalled();
 
-    // Hotkey "1" and "Escape" still work
-    fireEvent.keyDown(window, { key: "1" });
+    // Direct button clicks invoke onDecide cleanly
+    fireEvent.click(allowBtn);
     expect(onDecide).toHaveBeenCalledWith("apr-k8s-destructive", "allow");
 
-    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(denyBtn);
     expect(onDecide).toHaveBeenCalledWith(
       "apr-k8s-destructive",
       "deny",

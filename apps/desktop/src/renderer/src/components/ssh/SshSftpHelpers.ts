@@ -1,6 +1,6 @@
 import type { SshTransferConflictPolicy } from "@navis/ipc-contract";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
-import { useToastStore } from "../../store/useToastStore";
 
 const CONFLICT_POLICY_KEY = "navis.ssh.sftpConflictPolicy";
 
@@ -45,9 +45,8 @@ export function extractDroppedLocalPaths(
   }
 
   if (resolved.length === 0 && unresolvedCount > 0) {
-    useToastStore.getState().push({
-      tone: "warning",
-      title: "无法解析拖入文件的本地路径",
+    navisToast.warning("无法解析拖入文件的本地路径", {
+      id: "navis:sftp:drop-unresolved",
       description: "请改用工具栏「上传」按钮选择本地文件或目录。",
     });
   }

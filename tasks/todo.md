@@ -9,6 +9,8 @@
 ## 已完成
 
 ### 2026-12
+- [x] Navis v3：Pi 1.10.0 AI 运行时全面替换与旗舰视觉 / 交互 / 动效 / Sonner 设计系统升级（Phase 0–4 落地、静态守卫收口、ADR-0004 终验归档与 Windows 6-Fuse 实机冒烟；macOS 硬件 Vibrancy/DMG 留待对应平台复核）
+  - 计划详情：[2026-12-17-pi-harness-and-design-system.md](plan/2026-12-17-pi-harness-and-design-system.md)
 - [x] 升级至 Vercel AI SDK v7.1.7 + Renderer `@ai-sdk/react` + `shadcn/ui` & `ai-elements` + Streamdown 2.x 全栈聊天架构与交互优化
   - 计划详情：[2026-12-16-ai-sdk-v7-and-chat-ui.md](plan/2026-12-16-ai-sdk-v7-and-chat-ui.md)
 - [x] 彻底去除外部黑盒 CLI，全面迁移至 Vercel AI SDK v6 自控多模型内核（Electron Utility Process + 四协议原生网关 + 零退化安全护栏）

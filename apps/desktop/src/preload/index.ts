@@ -63,6 +63,7 @@ const navisApi: NavisPreloadApi = {
     listSessions: () => invokeTyped(EIPC_CHANNELS.cowork.listSessions),
     createSession: (req) => invokeTyped(EIPC_CHANNELS.cowork.createSession, req),
     getSession: (req) => invokeTyped(EIPC_CHANNELS.cowork.getSession, req),
+    renameSession: (req) => invokeTyped(EIPC_CHANNELS.cowork.renameSession, req),
     deleteSession: (req) => invokeTyped(EIPC_CHANNELS.cowork.deleteSession, req),
     sendMessage: (req) => invokeTyped(EIPC_CHANNELS.cowork.sendMessage, req),
     interruptSession: (req) =>
@@ -86,7 +87,10 @@ const navisApi: NavisPreloadApi = {
     editAndResend: (req) =>
       invokeTyped(EIPC_CHANNELS.cowork.editAndResend, req),
     steerMessage: (req) => invokeTyped(EIPC_CHANNELS.cowork.steerMessage, req),
+    listBackgroundTasks: (req) => invokeTyped(EIPC_CHANNELS.cowork.listBackgroundTasks, req),
+    stopBackgroundTask: (req) => invokeTyped(EIPC_CHANNELS.cowork.stopBackgroundTask, req),
     stopSubagent: (req) => invokeTyped(EIPC_CHANNELS.cowork.stopSubagent, req),
+    workspaceDiff: (req) => invokeTyped(EIPC_CHANNELS.cowork.workspaceDiff, req),
     listOutputs: (req) => invokeTyped(EIPC_CHANNELS.cowork.listOutputs, req),
     readOutputPreview: (req) =>
       invokeTyped(EIPC_CHANNELS.cowork.readOutputPreview, req),
@@ -95,6 +99,23 @@ const navisApi: NavisPreloadApi = {
       invokeTyped(EIPC_CHANNELS.cowork.searchTranscripts, req),
     compactSession: (req) =>
       invokeTyped(EIPC_CHANNELS.cowork.compactSession, req),
+    enqueueFollowUp: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.enqueueFollowUp, req),
+    dispatchNextQueued: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.dispatchNextQueued, req),
+    reorderQueue: (req) => invokeTyped(EIPC_CHANNELS.cowork.reorderQueue, req),
+    updateQueued: (req) => invokeTyped(EIPC_CHANNELS.cowork.updateQueued, req),
+    promoteQueuedToSteer: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.promoteQueuedToSteer, req),
+    resumeQueue: (req) => invokeTyped(EIPC_CHANNELS.cowork.resumeQueue, req),
+    removeQueued: (req) => invokeTyped(EIPC_CHANNELS.cowork.removeQueued, req),
+    getContextSnapshot: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.getContextSnapshot, req),
+    getSessionTree: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.getSessionTree, req),
+    navigateBranch: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.navigateBranch, req),
+    forkSession: (req) => invokeTyped(EIPC_CHANNELS.cowork.forkSession, req),
     onEvent: (listener: (event: CoworkEvent) => void) => {
       const handler = (_evt: Electron.IpcRendererEvent, payload: CoworkEvent) => {
         listener(payload);

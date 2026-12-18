@@ -12,12 +12,12 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { isProdEnv } from "../../lib/opsTheme";
 import { parseSshError } from "../../lib/sshError";
 import { cn } from "../../lib/utils";
 import { useSshStore } from "../../store/useSshStore";
-import { useToastStore } from "../../store/useToastStore";
 import {
   Button,
   ConfirmDialog,
@@ -512,9 +512,8 @@ export function SshProcessManagerModal({
               signal: pendingSignal.signal,
               useSudo: signalUseSudo,
             });
-            useToastStore.getState().push({
-              tone: "success",
-              title: `已发送 ${pendingSignal.signal}`,
+            navisToast.success(`已发送 ${pendingSignal.signal}`, {
+              id: `navis:ssh:signal:${hostId}:${pendingSignal.proc.pid}`,
               description: `PID ${pendingSignal.proc.pid} (${pendingSignal.proc.command.slice(0, 48)})`,
             });
             void loadProcesses();

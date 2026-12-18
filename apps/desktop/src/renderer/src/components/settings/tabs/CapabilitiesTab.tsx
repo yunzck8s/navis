@@ -70,7 +70,7 @@ export function CapabilitiesTab({
       <SettingsSection title="文件与产物预览">
         <SettingsRow
           title="自动展开生成产物抽屉"
-          description="当工具通过 present_files 交付新文件时，自动打开右侧产物抽屉。"
+          description="有新文件时自动打开文件面板。"
           control={
             <ToggleSwitch
               checked={appSettings.autoOpenOutputs}

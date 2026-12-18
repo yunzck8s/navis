@@ -92,7 +92,7 @@ export function SchedulesView() {
             className="mt-1 text-[13px]"
             style={{ color: "var(--text-secondary)" }}
           >
-            按 Cron 周期自动执行巡检摘要、日志汇总或只读工作区审计。
+            按计划自动执行任务。
           </p>
         </div>
 
@@ -226,7 +226,7 @@ export function SchedulesView() {
                 className="text-[12.5px]"
                 style={{ color: "var(--text-secondary)" }}
               >
-                默认强制只读规划模式，保障后台执行安全
+                只读模式（默认）
               </span>
             </div>
 

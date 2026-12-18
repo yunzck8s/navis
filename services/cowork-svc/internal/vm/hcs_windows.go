@@ -3,233 +3,167 @@
 package vm
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"syscall"
 	"unsafe"
 
+	"github.com/Microsoft/go-winio/pkg/guid"
 	"github.com/yunzck8s/navis/services/pkg/vmproto"
 	"golang.org/x/sys/windows"
 )
 
 var (
-	modVMCompute                  = windows.NewLazySystemDLL("vmcompute.dll")
-	procHcsCreateComputeSystem    = modVMCompute.NewProc("HcsCreateComputeSystem")
-	procHcsOpenComputeSystem      = modVMCompute.NewProc("HcsOpenComputeSystem")
-	procHcsStartComputeSystem     = modVMCompute.NewProc("HcsStartComputeSystem")
-	procHcsShutdownComputeSystem  = modVMCompute.NewProc("HcsShutdownComputeSystem")
-	procHcsTerminateComputeSystem = modVMCompute.NewProc("HcsTerminateComputeSystem")
-	procHcsModifyComputeSystem    = modVMCompute.NewProc("HcsModifyComputeSystem")
-	procHcsCloseComputeSystem     = modVMCompute.NewProc("HcsCloseComputeSystem")
-
-	modOle32          = windows.NewLazySystemDLL("ole32.dll")
-	procCoTaskMemFree = modOle32.NewProc("CoTaskMemFree")
-
-	modKernel32              = windows.NewLazySystemDLL("kernel32.dll")
-	procGlobalMemoryStatusEx = modKernel32.NewProc("GlobalMemoryStatusEx")
+	core                     = windows.NewLazySystemDLL("computecore.dll")
+	createOperation          = core.NewProc("HcsCreateOperation")
+	closeOperation           = core.NewProc("HcsCloseOperation")
+	waitOperation            = core.NewProc("HcsWaitForOperationResult")
+	createSystem             = core.NewProc("HcsCreateComputeSystem")
+	openSystem               = core.NewProc("HcsOpenComputeSystem")
+	getProperties            = core.NewProc("HcsGetComputeSystemProperties")
+	startSystem              = core.NewProc("HcsStartComputeSystem")
+	shutdownSystem           = core.NewProc("HcsShutDownComputeSystem")
+	terminateSystem          = core.NewProc("HcsTerminateComputeSystem")
+	modifySystem             = core.NewProc("HcsModifyComputeSystem")
+	closeSystem              = core.NewProc("HcsCloseComputeSystem")
+	procGlobalMemoryStatusEx = windows.NewLazySystemDLL("kernel32.dll").NewProc("GlobalMemoryStatusEx")
 )
 
-const (
-	// hcsPendingHRESULT represents HCS_S_PENDING / ERROR_IO_PENDING returned for async calls.
-	hcsIOPendingHRESULT = 0x800703E5
-	hcsSPendingHRESULT  = 0x00370108
-)
-
-// WindowsHCSClient invokes the real Windows Host Compute Service API in vmcompute.dll.
+// WindowsHCSClient uses the asynchronous ComputeCore API.
 type WindowsHCSClient struct{}
 
-// NewWindowsHCSClient returns a production HCSClient backed by vmcompute.dll.
-func NewWindowsHCSClient() *WindowsHCSClient {
-	return &WindowsHCSClient{}
-}
+func NewWindowsHCSClient() *WindowsHCSClient { return &WindowsHCSClient{} }
 
-// VerifyHCSProcs verifies that vmcompute.dll and all required HCS v2 exports resolve on this host.
 func VerifyHCSProcs() error {
-	procs := []*windows.LazyProc{
-		procHcsCreateComputeSystem,
-		procHcsOpenComputeSystem,
-		procHcsStartComputeSystem,
-		procHcsShutdownComputeSystem,
-		procHcsTerminateComputeSystem,
-		procHcsModifyComputeSystem,
-		procHcsCloseComputeSystem,
-	}
-	for _, p := range procs {
+	for _, p := range []*windows.LazyProc{createOperation, closeOperation, waitOperation, createSystem, openSystem, getProperties, startSystem, shutdownSystem, terminateSystem, modifySystem, closeSystem} {
 		if err := p.Find(); err != nil {
-			return fmt.Errorf("hcs: missing vmcompute.dll export %s: %w", p.Name, err)
+			return fmt.Errorf("hcs: missing computecore.dll export %s: %w", p.Name, err)
 		}
 	}
 	return nil
 }
 
-func freeCoTaskMem(ptr *uint16) {
-	if ptr != nil {
-		_, _, _ = procCoTaskMemFree.Call(uintptr(unsafe.Pointer(ptr)))
+// A successful submission does not mean the VM operation has finished.
+// Wait for the completion HRESULT and free the result with LocalFree.
+func runOperation(proc *windows.LazyProc, submit func(uintptr) uintptr) (string, error) {
+	if err := VerifyHCSProcs(); err != nil {
+		return "", err
 	}
+	op, _, err := createOperation.Call(0, 0)
+	if op == 0 {
+		return "", fmt.Errorf("hcs: create operation: %w", err)
+	}
+	defer closeOperation.Call(op)
+	hr := submit(op)
+	var result string
+	if int32(hr) >= 0 {
+		var doc *uint16
+		hr, _, _ = waitOperation.Call(op, 30000, uintptr(unsafe.Pointer(&doc)))
+		if doc != nil {
+			result = windows.UTF16PtrToString(doc)
+			windows.LocalFree(windows.Handle(unsafe.Pointer(doc)))
+		}
+	}
+	if int32(hr) < 0 {
+		return "", fmt.Errorf("hcs: %s failed (HRESULT=0x%08x): %s", proc.Name, uint32(hr), result)
+	}
+	return result, nil
 }
 
-func consumeHCSResult(resultPtr *uint16) string {
-	if resultPtr == nil {
-		return ""
-	}
-	defer freeCoTaskMem(resultPtr)
-	return windows.UTF16PtrToString(resultPtr)
-}
-
-func checkHCSHRESULT(op string, hr uintptr, resultJSON string) error {
-	code := uint32(hr)
-	if code == 0 || code == hcsIOPendingHRESULT || code == hcsSPendingHRESULT {
-		return nil
-	}
-	if resultJSON != "" {
-		return fmt.Errorf("hcs: %s failed (HRESULT=0x%08x): %s", op, code, resultJSON)
-	}
-	return fmt.Errorf("hcs: %s failed (HRESULT=0x%08x)", op, code)
-}
-
-// CreateComputeSystem creates a new HCS compute system via vmcompute.dll!HcsCreateComputeSystem.
-func (c *WindowsHCSClient) CreateComputeSystem(id string, configJSON string) (ComputeSystemHandle, error) {
-	if err := procHcsCreateComputeSystem.Find(); err != nil {
-		return 0, fmt.Errorf("hcs: vmcompute.dll unavailable: %w", err)
-	}
-	idPtr, err := windows.UTF16PtrFromString(id)
+func (c *WindowsHCSClient) CreateComputeSystem(id, configJSON string) (ComputeSystemHandle, error) {
+	name, err := windows.UTF16PtrFromString(id)
 	if err != nil {
 		return 0, err
 	}
-	cfgPtr, err := windows.UTF16PtrFromString(configJSON)
+	cfg, err := windows.UTF16PtrFromString(configJSON)
 	if err != nil {
 		return 0, err
 	}
-	var handle uintptr
-	var resultPtr *uint16
-	hr, _, _ := procHcsCreateComputeSystem.Call(
-		uintptr(unsafe.Pointer(idPtr)),
-		uintptr(unsafe.Pointer(cfgPtr)),
-		0, // identity token (NULL = current security context)
-		uintptr(unsafe.Pointer(&handle)),
-		uintptr(unsafe.Pointer(&resultPtr)),
-	)
-	resStr := consumeHCSResult(resultPtr)
-	if err := checkHCSHRESULT("HcsCreateComputeSystem", hr, resStr); err != nil {
+	var handle ComputeSystemHandle
+	_, err = runOperation(createSystem, func(op uintptr) uintptr {
+		hr, _, _ := createSystem.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(cfg)), op, 0, uintptr(unsafe.Pointer(&handle)))
+		return hr
+	})
+	if err != nil {
+		_ = c.CloseComputeSystem(handle)
 		return 0, err
 	}
-	return ComputeSystemHandle(handle), nil
+	return handle, nil
 }
 
-// OpenComputeSystem opens an existing HCS compute system via vmcompute.dll!HcsOpenComputeSystem.
 func (c *WindowsHCSClient) OpenComputeSystem(id string) (ComputeSystemHandle, error) {
-	if err := procHcsOpenComputeSystem.Find(); err != nil {
-		return 0, fmt.Errorf("hcs: vmcompute.dll unavailable: %w", err)
+	if err := VerifyHCSProcs(); err != nil {
+		return 0, err
 	}
-	idPtr, err := windows.UTF16PtrFromString(id)
+	name, err := windows.UTF16PtrFromString(id)
 	if err != nil {
 		return 0, err
 	}
-	var handle uintptr
-	var resultPtr *uint16
-	hr, _, _ := procHcsOpenComputeSystem.Call(
-		uintptr(unsafe.Pointer(idPtr)),
-		uintptr(unsafe.Pointer(&handle)),
-		uintptr(unsafe.Pointer(&resultPtr)),
-	)
-	resStr := consumeHCSResult(resultPtr)
-	if err := checkHCSHRESULT("HcsOpenComputeSystem", hr, resStr); err != nil {
-		return 0, err
+	var handle ComputeSystemHandle
+	hr, _, _ := openSystem.Call(uintptr(unsafe.Pointer(name)), windows.GENERIC_ALL, uintptr(unsafe.Pointer(&handle)))
+	if int32(hr) < 0 {
+		return 0, fmt.Errorf("hcs: open failed (HRESULT=0x%08x)", uint32(hr))
 	}
-	return ComputeSystemHandle(handle), nil
+	return handle, nil
 }
 
-// StartComputeSystem starts an HCS compute system via vmcompute.dll!HcsStartComputeSystem.
-func (c *WindowsHCSClient) StartComputeSystem(handle ComputeSystemHandle) error {
-	if err := procHcsStartComputeSystem.Find(); err != nil {
-		return fmt.Errorf("hcs: vmcompute.dll unavailable: %w", err)
+func (c *WindowsHCSClient) RuntimeID(handle ComputeSystemHandle) (guid.GUID, error) {
+	doc, err := runOperation(getProperties, func(op uintptr) uintptr {
+		hr, _, _ := getProperties.Call(uintptr(handle), op, 0)
+		return hr
+	})
+	if err != nil {
+		return guid.GUID{}, err
 	}
-	var resultPtr *uint16
-	hr, _, _ := procHcsStartComputeSystem.Call(
-		uintptr(handle),
-		0, // options
-		uintptr(unsafe.Pointer(&resultPtr)),
-	)
-	resStr := consumeHCSResult(resultPtr)
-	return checkHCSHRESULT("HcsStartComputeSystem", hr, resStr)
+	var props struct{ RuntimeId string }
+	if err := json.Unmarshal([]byte(doc), &props); err != nil {
+		return guid.GUID{}, err
+	}
+	id, err := guid.FromString(props.RuntimeId)
+	if err != nil || id == (guid.GUID{}) {
+		return guid.GUID{}, fmt.Errorf("hcs: invalid RuntimeId %q", props.RuntimeId)
+	}
+	return id, nil
 }
 
-// ShutdownComputeSystem initiates a graceful shutdown via vmcompute.dll!HcsShutdownComputeSystem.
-func (c *WindowsHCSClient) ShutdownComputeSystem(handle ComputeSystemHandle, optionsJSON string) error {
-	if err := procHcsShutdownComputeSystem.Find(); err != nil {
-		return fmt.Errorf("hcs: vmcompute.dll unavailable: %w", err)
-	}
-	var optPtr *uint16
-	if optionsJSON != "" {
+func runSystemOperation(proc *windows.LazyProc, handle ComputeSystemHandle, options string) error {
+	var opt *uint16
+	if options != "" {
 		var err error
-		optPtr, err = windows.UTF16PtrFromString(optionsJSON)
+		opt, err = windows.UTF16PtrFromString(options)
 		if err != nil {
 			return err
 		}
 	}
-	var resultPtr *uint16
-	hr, _, _ := procHcsShutdownComputeSystem.Call(
-		uintptr(handle),
-		uintptr(unsafe.Pointer(optPtr)),
-		uintptr(unsafe.Pointer(&resultPtr)),
-	)
-	resStr := consumeHCSResult(resultPtr)
-	return checkHCSHRESULT("HcsShutdownComputeSystem", hr, resStr)
-}
-
-// TerminateComputeSystem forcefully terminates a compute system via vmcompute.dll!HcsTerminateComputeSystem.
-func (c *WindowsHCSClient) TerminateComputeSystem(handle ComputeSystemHandle, optionsJSON string) error {
-	if err := procHcsTerminateComputeSystem.Find(); err != nil {
-		return fmt.Errorf("hcs: vmcompute.dll unavailable: %w", err)
-	}
-	var optPtr *uint16
-	if optionsJSON != "" {
-		var err error
-		optPtr, err = windows.UTF16PtrFromString(optionsJSON)
-		if err != nil {
-			return err
+	_, err := runOperation(proc, func(op uintptr) uintptr {
+		if proc == modifySystem {
+			hr, _, _ := proc.Call(uintptr(handle), op, uintptr(unsafe.Pointer(opt)), 0)
+			return hr
 		}
-	}
-	var resultPtr *uint16
-	hr, _, _ := procHcsTerminateComputeSystem.Call(
-		uintptr(handle),
-		uintptr(unsafe.Pointer(optPtr)),
-		uintptr(unsafe.Pointer(&resultPtr)),
-	)
-	resStr := consumeHCSResult(resultPtr)
-	return checkHCSHRESULT("HcsTerminateComputeSystem", hr, resStr)
+		hr, _, _ := proc.Call(uintptr(handle), op, uintptr(unsafe.Pointer(opt)))
+		return hr
+	})
+	return err
 }
 
-// ModifyComputeSystem modifies a running HCS compute system (e.g. Plan9 shares) via
-// vmcompute.dll!HcsModifyComputeSystem.
-func (c *WindowsHCSClient) ModifyComputeSystem(handle ComputeSystemHandle, requestJSON string) error {
-	if err := procHcsModifyComputeSystem.Find(); err != nil {
-		return fmt.Errorf("hcs: vmcompute.dll unavailable: %w", err)
-	}
-	reqPtr, err := windows.UTF16PtrFromString(requestJSON)
-	if err != nil {
-		return err
-	}
-	var resultPtr *uint16
-	hr, _, _ := procHcsModifyComputeSystem.Call(
-		uintptr(handle),
-		uintptr(unsafe.Pointer(reqPtr)),
-		uintptr(unsafe.Pointer(&resultPtr)),
-	)
-	resStr := consumeHCSResult(resultPtr)
-	return checkHCSHRESULT("HcsModifyComputeSystem", hr, resStr)
+func (c *WindowsHCSClient) StartComputeSystem(h ComputeSystemHandle) error {
+	return runSystemOperation(startSystem, h, "")
 }
-
-// CloseComputeSystem closes an HCS handle via vmcompute.dll!HcsCloseComputeSystem.
-func (c *WindowsHCSClient) CloseComputeSystem(handle ComputeSystemHandle) error {
-	if handle == 0 {
-		return nil
+func (c *WindowsHCSClient) ShutdownComputeSystem(h ComputeSystemHandle, options string) error {
+	return runSystemOperation(shutdownSystem, h, options)
+}
+func (c *WindowsHCSClient) TerminateComputeSystem(h ComputeSystemHandle, options string) error {
+	return runSystemOperation(terminateSystem, h, options)
+}
+func (c *WindowsHCSClient) ModifyComputeSystem(h ComputeSystemHandle, request string) error {
+	return runSystemOperation(modifySystem, h, request)
+}
+func (c *WindowsHCSClient) CloseComputeSystem(h ComputeSystemHandle) error {
+	if h != 0 {
+		closeSystem.Call(uintptr(h))
 	}
-	if err := procHcsCloseComputeSystem.Find(); err != nil {
-		return fmt.Errorf("hcs: vmcompute.dll unavailable: %w", err)
-	}
-	hr, _, _ := procHcsCloseComputeSystem.Call(uintptr(handle))
-	return checkHCSHRESULT("HcsCloseComputeSystem", hr, "")
+	return nil
 }
 
 type memoryStatusEx struct {

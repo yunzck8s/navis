@@ -1,4 +1,11 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import {
+  type DiagnosticContextAttachment,
+  DiagnosticContextAttachmentSchema,
+  type DiagnosticContextBadge,
+  type DiagnosticContextSection,
   EIPC_CHANNELS,
   type SshActiveContext,
   type SshDiagnosisRequest,
@@ -129,6 +136,41 @@ export function formatSshActiveContextPrompt(
     "Note: Host SSH keys, passwords, and ~/.ssh files are never mounted in the workspace. Use read-only inspection first and route any remote mutations through approved SSH MCP tools.",
   );
   return lines.join("\n");
+}
+
+function mapSshTriggerSource(
+  req: SshDiagnosisRequest,
+): DiagnosticContextAttachment["triggerSource"] {
+  if (req.triggerSource === "monitor_alert" || req.monitorAlert?.trim()) {
+    return "ssh_monitor_alert";
+  }
+  if (req.triggerSource === "process_row" || req.processContext) {
+    return "ssh_process";
+  }
+  if (req.triggerSource === "sftp_error" || req.selectedFilePath) {
+    return "ssh_remote_editor";
+  }
+  return "ssh_failed_cmd";
+}
+
+function countNonEmptyLines(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\r?\n/).length;
+}
+
+function writeDiagnosticSnapshotFile(
+  workspaceDir: string | undefined,
+  snapshotRelativePath: string,
+  document: Record<string, unknown>,
+): void {
+  if (!workspaceDir || !workspaceDir.trim()) return;
+  const fullPath = path.join(workspaceDir, ...snapshotRelativePath.split("/"));
+  const dir = path.dirname(fullPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${fullPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(document, null, 2), "utf8");
+  fs.renameSync(tmpPath, fullPath);
 }
 
 /**
@@ -264,147 +306,204 @@ export class SshBridge {
       sessionId: session.id,
     });
 
-    const sections: string[] = [
-      "请对以下 Linux SSH 主机问题进行故障诊断与根因分析，遵循只读优先取证原则并给出分步修复建议：",
-      "",
-      "### 目标主机上下文",
-      `- Host: ${hostAlias} (hostId: ${req.hostId})`,
-    ];
-    if (hostAddr) {
-      sections.push(
-        `- Endpoint: ${matchedHost?.username ? `${matchedHost.username}@` : ""}${hostAddr}`,
-      );
-    }
+    const attachmentId = `diag-ssh-${randomUUID().slice(0, 8)}`;
+    const snapshotFilePath = `uploads/.context/${attachmentId}.json`;
+
+    const endpointLabel = hostAddr
+      ? `${matchedHost?.username ? `${matchedHost.username}@` : ""}${hostAddr}`
+      : req.hostId;
+    const osSummary = matchedHost?.osInfo
+      ? [
+          matchedHost.osInfo.name,
+          matchedHost.osInfo.version,
+          matchedHost.osInfo.kernel ? `kernel ${matchedHost.osInfo.kernel}` : "",
+          matchedHost.osInfo.arch,
+        ]
+          .filter(Boolean)
+          .join(" / ")
+      : undefined;
+    const connectionSummary = matchedHost?.status
+      ? typeof matchedHost.latencyMs === "number"
+        ? `${matchedHost.status} (${matchedHost.latencyMs} ms)`
+        : matchedHost.status
+      : undefined;
+
+    const redactedFailedOp = req.failedOperation
+      ? {
+          action: req.failedOperation.action,
+          ...(req.failedOperation.errorCode
+            ? { errorCode: req.failedOperation.errorCode }
+            : {}),
+          errorMessage: redactSshDiagnosisText(req.failedOperation.errorMessage),
+        }
+      : undefined;
+    const redactedMonitorAlert = req.monitorAlert?.trim()
+      ? redactSshDiagnosisText(req.monitorAlert.trim())
+      : undefined;
+    const redactedProcessContext = req.processContext
+      ? {
+          ...req.processContext,
+          command: redactSshDiagnosisText(req.processContext.command),
+        }
+      : undefined;
+    const redactedCommandBlock = req.commandBlock
+      ? {
+          command: redactSshDiagnosisText(req.commandBlock.command),
+          ...(req.commandBlock.exitCode !== undefined
+            ? { exitCode: req.commandBlock.exitCode }
+            : {}),
+          ...(req.commandBlock.durationMs !== undefined
+            ? { durationMs: req.commandBlock.durationMs }
+            : {}),
+          ...(req.commandBlock.cwd ? { cwd: req.commandBlock.cwd } : {}),
+          ...(req.commandBlock.output?.trim()
+            ? {
+                output: redactSshDiagnosisText(req.commandBlock.output.trim()),
+              }
+            : {}),
+        }
+      : undefined;
+    const redactedTerminalSnippet = req.terminalSnippet?.trim()
+      ? redactSshDiagnosisText(req.terminalSnippet.trim())
+      : undefined;
+    const redactedTopProcesses = topProcesses.map((p) => ({
+      ...p,
+      command: redactSshDiagnosisText(p.command),
+    }));
+
+    const badges: DiagnosticContextBadge[] = [];
     if (envTag) {
-      sections.push(`- Environment: ${envTag.toUpperCase()}`);
+      badges.push({
+        label: envTag.toUpperCase(),
+        tone: envTag.toLowerCase() === "prod" ? "danger" : "info",
+      });
     }
-    if (matchedHost?.status) {
-      const latencySuffix =
-        typeof matchedHost.latencyMs === "number"
-          ? ` (${matchedHost.latencyMs} ms)`
-          : "";
-      sections.push(`- Connection Status: ${matchedHost.status}${latencySuffix}`);
+    if (connectionSummary) {
+      badges.push({
+        label: connectionSummary,
+        tone: matchedHost?.status === "connected" ? "info" : "warning",
+      });
     }
-    if (matchedHost?.osInfo) {
-      const osBits = [
-        matchedHost.osInfo.name,
-        matchedHost.osInfo.version,
-        matchedHost.osInfo.kernel ? `kernel ${matchedHost.osInfo.kernel}` : "",
-        matchedHost.osInfo.arch,
-      ].filter(Boolean);
-      if (osBits.length > 0) {
-        sections.push(`- OS / Kernel: ${osBits.join(" / ")}`);
-      }
+    if (
+      req.commandBlock?.exitCode !== undefined &&
+      req.commandBlock.exitCode !== 0
+    ) {
+      badges.push({
+        label: `exit ${req.commandBlock.exitCode}`,
+        tone: "danger",
+      });
     }
-    if (req.currentCwd) {
-      sections.push(`- Current Working Directory: \`${req.currentCwd}\``);
-    }
-    if (req.selectedFilePath) {
-      sections.push(`- Selected Remote File: \`${req.selectedFilePath}\``);
-    }
-    if (req.triggerSource) {
-      sections.push(`- Trigger Source: ${req.triggerSource}`);
+    if (req.failedOperation?.errorCode) {
+      badges.push({ label: req.failedOperation.errorCode, tone: "danger" });
     }
 
-    if (req.failedOperation) {
-      sections.push(
-        "",
-        "### 失败操作详情",
-        `- Action: ${req.failedOperation.action}`,
-      );
-      if (req.failedOperation.errorCode) {
-        sections.push(`- Error Code: ${req.failedOperation.errorCode}`);
-      }
-      sections.push(
-        `- Error Message: ${redactSshDiagnosisText(req.failedOperation.errorMessage)}`,
-      );
+    const includedSections: DiagnosticContextSection[] = [];
+    if (redactedCommandBlock?.output) {
+      const lineCount = countNonEmptyLines(redactedCommandBlock.output);
+      includedSections.push({
+        kind: "command_output",
+        label: `命令输出 (${lineCount} 行)`,
+        lineCount,
+      });
+    }
+    if (redactedTerminalSnippet) {
+      const lineCount = countNonEmptyLines(redactedTerminalSnippet);
+      includedSections.push({
+        kind: "command_output",
+        label: `终端输出片段 (${lineCount} 行)`,
+        lineCount,
+      });
+    }
+    if (redactedMonitorAlert) {
+      const lineCount = countNonEmptyLines(redactedMonitorAlert);
+      includedSections.push({
+        kind: "metrics",
+        label: "监控告警摘要",
+        lineCount,
+      });
+    }
+    if (redactedTopProcesses.length > 0 || redactedProcessContext) {
+      const count = redactedTopProcesses.length || 1;
+      includedSections.push({
+        kind: "processes",
+        label: `Top 进程快照 (${count} 条)`,
+        lineCount: count,
+      });
     }
 
-    if (req.monitorAlert?.trim()) {
-      sections.push(
-        "",
-        "### 监控告警摘要",
-        redactSshDiagnosisText(req.monitorAlert.trim()),
-      );
-    }
+    const titleSuffix = req.selectedFilePath
+      ? ` · ${path.posix.basename(req.selectedFilePath)}`
+      : req.processContext
+        ? ` · PID ${req.processContext.pid}`
+        : "";
+    const subtitle = req.currentCwd
+      ? `${endpointLabel} · ${req.currentCwd}`
+      : endpointLabel;
 
-    if (req.processContext) {
-      const p = req.processContext;
-      sections.push(
-        "",
-        "### 异常进程上下文",
-        `- PID: ${p.pid} (PPID: ${p.ppid}), User: ${p.user}, Stat: ${p.stat}`,
-        `- CPU: ${p.cpuPercent}%, MEM: ${p.memPercent}%, RSS: ${p.rssBytes} bytes`,
-        `- Command: \`${redactSshDiagnosisText(p.command)}\``,
-      );
-    }
+    const attachment: DiagnosticContextAttachment =
+      DiagnosticContextAttachmentSchema.parse({
+        id: attachmentId,
+        domain: "ssh",
+        ...(envTag ? { envTag } : {}),
+        title: `${hostAlias}${titleSuffix}`,
+        subtitle,
+        triggerSource: mapSshTriggerSource(req),
+        badges,
+        snapshotFilePath,
+        includedSections,
+        returnAnchor: {
+          domain: "ssh",
+          hostId: req.hostId,
+          ...(req.currentCwd ? { cwd: req.currentCwd } : {}),
+          ...(req.selectedFilePath ? { filePath: req.selectedFilePath } : {}),
+        },
+      });
 
-    if (req.commandBlock) {
-      sections.push(
-        "",
-        "### 关联命令块",
-        `- Command: \`${redactSshDiagnosisText(req.commandBlock.command)}\``,
-      );
-      if (req.commandBlock.exitCode !== undefined) {
-        sections.push(`- Exit Code: ${req.commandBlock.exitCode}`);
-      }
-      if (req.commandBlock.durationMs !== undefined) {
-        sections.push(`- Duration: ${req.commandBlock.durationMs} ms`);
-      }
-      if (req.commandBlock.output?.trim()) {
-        sections.push(
-          "<details><summary>展开命令输出（已自动脱敏）</summary>",
-          "",
-          "```text",
-          redactSshDiagnosisText(req.commandBlock.output.trim()),
-          "```",
-          "",
-          "</details>",
-        );
-      }
-    }
+    writeDiagnosticSnapshotFile(session.workspaceDir, snapshotFilePath, {
+      ...attachment,
+      createdAt: new Date().toISOString(),
+      payload: {
+        hostId: req.hostId,
+        hostAlias,
+        hostAddr,
+        username: matchedHost?.username,
+        envTag: envTag || undefined,
+        connectionStatus: matchedHost?.status,
+        latencyMs: matchedHost?.latencyMs,
+        osInfo: matchedHost?.osInfo,
+        osSummary,
+        currentCwd: req.currentCwd,
+        selectedFilePath: req.selectedFilePath,
+        rawTriggerSource: req.triggerSource,
+        failedOperation: redactedFailedOp,
+        monitorAlert: redactedMonitorAlert,
+        processContext: redactedProcessContext,
+        commandBlock: redactedCommandBlock,
+        terminalSnippet: redactedTerminalSnippet,
+        topProcesses: redactedTopProcesses,
+      },
+    });
 
-    if (req.terminalSnippet?.trim()) {
-      sections.push(
-        "",
-        "### 终端输出片段（已自动脱敏）",
-        "<details><summary>展开终端片段</summary>",
-        "",
-        "```text",
-        redactSshDiagnosisText(req.terminalSnippet.trim()),
-        "```",
-        "",
-        "</details>",
-      );
-    }
-
-    if (topProcesses.length > 0) {
-      sections.push(
-        "",
-        "### 当前主机 Top 进程快照（实时拉取，已脱敏）",
-        "| PID | User | CPU% | MEM% | Command |",
-        "| --- | --- | --- | --- | --- |",
-        ...topProcesses.map((p) => {
-          const safeCmd = redactSshDiagnosisText(p.command)
-            .replace(/\|/g, "\\|")
-            .replace(/\r?\n/g, " ")
-            .slice(0, 140);
-          return `| ${p.pid} | ${p.user} | ${p.cpuPercent.toFixed(1)}% | ${p.memPercent.toFixed(1)}% | \`${safeCmd}\` |`;
-        }),
-      );
-    }
-
-    sections.push(
-      "",
-      "### 诊断指引",
-      "1. 请优先调用宿主机只读 SSH MCP 工具（`ssh_get_host_metrics`、`ssh_systemd_status`、`ssh_journal_query`、`ssh_exec_readonly`、`ssh_sftp_read_text`）验证根因，严禁在取证阶段修改远端状态。",
-      "2. 给出清晰的根因结论、影响面评估与可回滚修复方案；任何变更须经 `ssh_sftp_write_diff`、`ssh_systemd_reload_or_restart` 或 `ssh_exec_command` 走 HITL 审批；如为 `PROD` 生产主机，请特别标注变更风险与回滚预案。",
-    );
+    const sectionSummary =
+      includedSections.length > 0
+        ? includedSections.map((s) => s.label).join("、")
+        : "主机基础上下文";
+    const metaBits = [
+      envTag ? envTag.toUpperCase() : undefined,
+      connectionSummary,
+      osSummary,
+    ].filter(Boolean);
+    const metaSuffix = metaBits.length > 0 ? `（${metaBits.join(" | ")}）` : "";
+    const concisePrompt = [
+      `请诊断 Linux SSH 主机 ${attachment.title}${metaSuffix} 的故障根因，遵循只读优先取证原则并给出可回滚的分步修复方案。`,
+      `脱敏后的结构化诊断快照已写入 \`${snapshotFilePath}\`（包含：${sectionSummary}），请先用 \`read\` 按需读取该快照，再优先调用只读 SSH MCP 工具（\`ssh_get_host_metrics\`、\`ssh_systemd_status\`、\`ssh_journal_query\`、\`ssh_exec_readonly\`、\`ssh_sftp_read_text\`）验证根因；任何远端变更须通过 \`ssh_sftp_write_diff\`、\`ssh_systemd_reload_or_restart\` 或 \`ssh_exec_command\` 走人工审批。`,
+    ].join("\n\n");
 
     try {
       const sendRes = await this.deps.cowork.sendMessage({
         sessionId: session.id,
-        text: sections.join("\n"),
+        text: concisePrompt,
+        attachments: [snapshotFilePath],
       });
       if (!sendRes.ok) {
         return {

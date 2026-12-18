@@ -29,14 +29,14 @@ import (
 )
 
 type fakeHCSClient struct {
-	mu           sync.Mutex
-	nextHandle   vm.ComputeSystemHandle
-	createdID    string
-	createdJSON  string
-	started      bool
-	shutdown     bool
-	terminated   bool
-	closed       bool
+	mu            sync.Mutex
+	nextHandle    vm.ComputeSystemHandle
+	createdID     string
+	createdJSON   string
+	started       bool
+	shutdown      bool
+	terminated    bool
+	closed        bool
 	modifications []string
 }
 
@@ -53,6 +53,12 @@ func (f *fakeHCSClient) OpenComputeSystem(_ string) (vm.ComputeSystemHandle, err
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.nextHandle, nil
+}
+
+var testRuntimeID = guid.GUID{Data1: 42}
+
+func (f *fakeHCSClient) RuntimeID(vm.ComputeSystemHandle) (guid.GUID, error) {
+	return testRuntimeID, nil
 }
 
 func (f *fakeHCSClient) StartComputeSystem(_ vm.ComputeSystemHandle) error {
@@ -108,6 +114,7 @@ func (p staticHostProbe) CheckHyperV() vm.HyperVStatus {
 type mockHVSockTransport struct {
 	mu           sync.Mutex
 	dialedPorts  []uint32
+	dialedID     guid.GUID
 	guestHandler func(peer *vmproto.Peer) vmproto.Handler
 	dialOnce     sync.Once
 	guestPeer    *vmproto.Peer
@@ -125,8 +132,9 @@ func (t *mockHVSockTransport) Listen(_ guid.GUID, _ uint32) (net.Listener, error
 	return net.Listen("tcp", "127.0.0.1:0")
 }
 
-func (t *mockHVSockTransport) Dial(ctx context.Context, _ guid.GUID, port uint32) (net.Conn, error) {
+func (t *mockHVSockTransport) Dial(ctx context.Context, id guid.GUID, port uint32) (net.Conn, error) {
 	t.mu.Lock()
+	t.dialedID = id
 	t.dialedPorts = append(t.dialedPorts, port)
 	t.mu.Unlock()
 
@@ -503,6 +511,12 @@ func TestEndToEndNamedPipeManagerMockHvSocketAndEventForwarding(t *testing.T) {
 	}
 
 	// Verify HCS v2.1 JSON was created and started.
+	mockTransport.mu.Lock()
+	dialedID := mockTransport.dialedID
+	mockTransport.mu.Unlock()
+	if dialedID != testRuntimeID {
+		t.Fatalf("HvSocket dialed %v instead of HCS RuntimeId %v", dialedID, testRuntimeID)
+	}
 	hcs.mu.Lock()
 	if !hcs.started || hcs.createdJSON == "" {
 		hcs.mu.Unlock()

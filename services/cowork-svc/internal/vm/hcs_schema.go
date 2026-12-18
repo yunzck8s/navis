@@ -15,7 +15,7 @@ const (
 	DefaultHCSOwner = "NavisCowork"
 
 	// DefaultKernelCmdLine is passed to the Linux Utility VM via LinuxKernelDirect.
-	DefaultKernelCmdLine = "console=hvc0 root=/dev/sda ro quiet init=/sbin/navis-init"
+	DefaultKernelCmdLine = "root=/dev/sda ro quiet init=/sbin/navis-init"
 
 	// Plan9ShareFlagReadOnly marks a Plan9 share read-only at the hypervisor boundary.
 	Plan9ShareFlagReadOnly uint32 = 0x00000001
@@ -56,6 +56,9 @@ func (c VMConfig) ResolveArtifactPaths() VMConfig {
 	}
 	if out.KernelCmdLine == "" {
 		out.KernelCmdLine = DefaultKernelCmdLine
+		if out.ConsolePipePath != "" {
+			out.KernelCmdLine = "console=hvc0 " + out.KernelCmdLine
+		}
 	}
 	if out.GuestRPCPort == 0 {
 		out.GuestRPCPort = DefaultGuestRPCPort

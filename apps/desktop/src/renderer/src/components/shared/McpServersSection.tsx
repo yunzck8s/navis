@@ -126,7 +126,7 @@ export function McpServersSection({
           </div>
         ) : (
           <p className="text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
-            接入 GitHub、Notion、数据库或本地 stdio/HTTP MCP 服务。
+            支持 stdio 和 HTTP。
           </p>
         )}
 
@@ -169,7 +169,7 @@ export function McpServersSection({
             className="mx-auto mt-1.5 max-w-[520px] text-[12px] leading-relaxed"
             style={{ color: "var(--text-muted)" }}
           >
-            可接入 GitHub、Notion、数据库或自建 HTTP/stdio MCP 服务。所有外部服务均在宿主机隔离代理中运行，凭据不会写入沙箱或临时配置文件。
+            服务在宿主机隔离运行，凭据不会写入沙箱或临时配置文件。
           </p>
         </div>
       ) : (

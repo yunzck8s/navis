@@ -18,8 +18,9 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { navisToast } from "../../../lib/feedback/toast";
 import { useK8sStore } from "../../../store/useK8sStore";
-import { useToastStore } from "../../../store/useToastStore";
+import { NavisToaster } from "../../ui/NavisToaster";
 import { HelmView } from "../HelmView";
 
 const CLUSTER: K8sClusterSummary = {
@@ -90,10 +91,13 @@ describe("HelmView Phase 3 Repositories, Upgrade Diff Preview & Revision Diff", 
       selectedNamespacesByCluster: {},
       helmRefreshSeq: 0,
     });
-    useToastStore.setState({ toasts: [] });
+    navisToast.dismiss();
   });
 
   afterEach(() => {
+    act(() => {
+      navisToast.dismiss();
+    });
     cleanup();
     (window as unknown as { navis?: unknown }).navis = origNavis;
     vi.restoreAllMocks();
@@ -373,7 +377,12 @@ describe("HelmView Phase 3 Repositories, Upgrade Diff Preview & Revision Diff", 
       },
     };
 
-    render(<HelmView clusterId={CLUSTER.id} />);
+    render(
+      <>
+        <HelmView clusterId={CLUSTER.id} />
+        <NavisToaster />
+      </>,
+    );
 
     await waitFor(() => {
       expect(screen.getByText("nginx-ingress")).toBeInTheDocument();
@@ -387,17 +396,19 @@ describe("HelmView Phase 3 Repositories, Upgrade Diff Preview & Revision Diff", 
       fireEvent.click(within(inlinePanel).getByRole("button", { name: "Upgrade" }));
     });
 
-    const upgradeToast = useToastStore
-      .getState()
-      .toasts.find((t) => t.tone === "error");
-    expect(upgradeToast).toBeDefined();
-    expect(upgradeToast?.actions?.[0]).toMatchObject({
-      label: "AI 诊断",
-      variant: "ai",
+    const toastList = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>("[data-sonner-toaster]");
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
+    });
+    const upgradeDesc = await within(toastList).findByText(/UPGRADE FAILED/);
+    const upgradeCard = upgradeDesc.closest<HTMLElement>("[data-sonner-toast]")!;
+    const upgradeDiagBtn = await within(upgradeCard).findByRole("button", {
+      name: "AI 诊断",
     });
 
     await act(async () => {
-      upgradeToast?.actions?.[0]?.onClick();
+      fireEvent.click(upgradeDiagBtn);
     });
 
     expect(sendToCoworkDiagnosis).toHaveBeenCalledWith(
@@ -425,19 +436,20 @@ describe("HelmView Phase 3 Repositories, Upgrade Diff Preview & Revision Diff", 
       expect(screen.getByRole("tab", { name: "History" })).toBeInTheDocument();
     });
 
-    // 2) Rollback failure Toast
+    // 2) Rollback failure Toast (same release id updates toast in-place)
     fireEvent.click(screen.getByRole("tab", { name: "History" }));
     fireEvent.click(screen.getByRole("button", { name: "Rollback" }));
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "确认回滚" }));
     });
 
-    const rollbackToast = useToastStore
-      .getState()
-      .toasts.find((t) => t.description?.includes("ROLLBACK FAILED"));
-    expect(rollbackToast?.actions?.[0]?.variant).toBe("ai");
+    const rollbackDesc = await within(toastList).findByText(/ROLLBACK FAILED/);
+    const rollbackCard = rollbackDesc.closest<HTMLElement>("[data-sonner-toast]")!;
+    const rollbackDiagBtn = await within(rollbackCard).findByRole("button", {
+      name: "AI 诊断",
+    });
     await act(async () => {
-      rollbackToast?.actions?.[0]?.onClick();
+      fireEvent.click(rollbackDiagBtn);
     });
     expect(sendToCoworkDiagnosis).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -461,12 +473,15 @@ describe("HelmView Phase 3 Repositories, Upgrade Diff Preview & Revision Diff", 
       fireEvent.click(screen.getByRole("button", { name: "确认卸载" }));
     });
 
-    const uninstallToast = useToastStore
-      .getState()
-      .toasts.find((t) => t.description?.includes("UNINSTALL FAILED"));
-    expect(uninstallToast?.actions?.[0]?.variant).toBe("ai");
+    const uninstallDesc = await within(toastList).findByText(/UNINSTALL FAILED/);
+    const uninstallCard = uninstallDesc.closest<HTMLElement>(
+      "[data-sonner-toast]",
+    )!;
+    const uninstallDiagBtn = await within(uninstallCard).findByRole("button", {
+      name: "AI 诊断",
+    });
     await act(async () => {
-      uninstallToast?.actions?.[0]?.onClick();
+      fireEvent.click(uninstallDiagBtn);
     });
     expect(sendToCoworkDiagnosis).toHaveBeenLastCalledWith(
       expect.objectContaining({

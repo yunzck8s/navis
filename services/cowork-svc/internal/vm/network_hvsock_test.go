@@ -47,6 +47,28 @@ func (l *loopbackHVSockTransport) Dial(ctx context.Context, _ guid.GUID, _ uint3
 	return d.DialContext(ctx, "tcp", addr)
 }
 
+func TestGuestDialDeadlineDiscardsLateConnection(t *testing.T) {
+	slots := make(chan struct{}, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	release := make(chan struct{})
+	a, b := net.Pipe()
+	defer b.Close()
+	_, err := dialGuest(ctx, slots, func() (net.Conn, error) {
+		cancel()
+		<-release
+		return a, nil
+	})
+	close(release)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("dial error = %v", err)
+	}
+	_ = b.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := b.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("late socket was not closed: %v", err)
+	}
+}
+
 func TestHVSocketListenerAcceptLoop(t *testing.T) {
 	tr := &loopbackHVSockTransport{}
 	vmID, err := guid.NewV4()

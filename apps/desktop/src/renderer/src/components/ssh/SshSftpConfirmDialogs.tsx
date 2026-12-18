@@ -1,7 +1,7 @@
 import type { SshSftpEntry } from "@navis/ipc-contract";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { parseSshError } from "../../lib/sshError";
-import { useToastStore } from "../../store/useToastStore";
 import { ConfirmDialog } from "../ui";
 
 export interface SshSftpConfirmDialogsProps {
@@ -45,9 +45,8 @@ export function SshSftpConfirmDialogs({
               archivePath: pendingExtract.path,
               targetDir: currentPath,
             });
-            useToastStore.getState().push({
-              tone: "success",
-              title: "归档已解压",
+            navisToast.success("归档已解压", {
+              id: `navis:sftp:extract:${hostId}:${pendingExtract.path}`,
               description: res.targetDir,
             });
             onRefreshDir();
@@ -74,9 +73,8 @@ export function SshSftpConfirmDialogs({
               paths: pendingDeleteEntries.map((e) => e.path),
               recursive: hasDir,
             });
-            useToastStore.getState().push({
-              tone: "success",
-              title: `已删除 ${pendingDeleteEntries.length} 个远端项目`,
+            navisToast.success(`已删除 ${pendingDeleteEntries.length} 个远端项目`, {
+              id: `navis:sftp:delete:${hostId}:${currentPath}`,
             });
             onRefreshDir();
             return { ok: true };

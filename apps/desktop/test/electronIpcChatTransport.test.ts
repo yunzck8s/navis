@@ -8,15 +8,12 @@ import { ElectronIpcChatTransport } from "../src/renderer/src/lib/chat/electronI
 import type {
   NavisDataParts,
   NavisMessageMetadata,
-  NavisUIMessage,
 } from "../src/renderer/src/lib/chat/navisUIMessage";
 import {
   disposeSessionChat,
-  getAssistantBranches,
   getOrCreateSessionChat,
-  recordAssistantBranchBeforeRegenerate,
   resetAllSessionChats,
-  setAssistantBranchIndex,
+  resolveTreeSiblingBranches,
 } from "../src/renderer/src/lib/chat/sessionChatRegistry";
 import {
   timelineToUIMessages,
@@ -45,6 +42,28 @@ function createTestSession(overrides: Partial<CoworkSession> = {}): CoworkSessio
     ...overrides,
   };
 }
+
+it("restores deliveries by turn without unrelated files or legacy guesses", () => {
+  const timestamp = "2026-12-16T00:00:00.000Z";
+  const session = createTestSession({
+    outputs: ["one", "two", "unused"].map((name) => ({
+      name, relativePath: name, mimeType: "text/plain", sizeBytes: 1, modifiedAt: timestamp,
+      previewUrl: "", isPreviewableImage: false, isPreviewableText: true,
+    })),
+    timeline: ["first", "second", "third"].flatMap((id) => [
+      { kind: "user" as const, id, text: "hello", timestamp },
+      { kind: "turn_done" as const, id: "done-" + id, timestamp },
+    ]),
+    presentedByTurn: { first: ["one"], second: ["two", "missing"] },
+  });
+  const cards = (s: CoworkSession) => timelineToUIMessages(s)
+    .filter((message) => message.role === "assistant")
+    .map((m) => m.parts.flatMap((part) =>
+      part.type === "data-artifact" ? part.data.outputs.map((file) => file.name) : []));
+  expect(cards(session)).toEqual([["one"], ["two"], []]);
+  expect(cards({ ...session, timeline: session.timeline.slice(0, 3) })).toEqual([["one"], ["two"]]);
+  expect(cards({ ...session, presentedByTurn: undefined })).toEqual([[], [], []]);
+});
 
 async function readAllChunks(
   stream: ReadableStream<UIMessageChunk<NavisMessageMetadata, NavisDataParts>>,
@@ -276,12 +295,14 @@ describe("ElectronIpcChatTransport & chat runtime", () => {
     coworkEventBus.publish({
       type: "text.delta",
       sessionId: "s-batch",
+      turnId: "turn-batch",
       timestamp: "2026-12-16T10:00:00.000Z",
       delta: "Hello ",
     });
     coworkEventBus.publish({
       type: "text.delta",
       sessionId: "s-batch",
+      turnId: "turn-batch",
       timestamp: "2026-12-16T10:00:00.010Z",
       delta: "World!",
     });
@@ -301,7 +322,7 @@ describe("ElectronIpcChatTransport & chat runtime", () => {
     });
 
     expect(seen).toHaveLength(2);
-    expect(seen[0]).toMatchObject({ type: "text.delta", delta: "Hello World!" });
+    expect(seen[0]).toMatchObject({ type: "text.delta", turnId: "turn-batch", delta: "Hello World!" });
     expect(seen[1]).toMatchObject({ type: "tool.call", toolId: "tl-b1" });
 
     // Triggering rAF afterward must not double-deliver
@@ -405,34 +426,130 @@ describe("ElectronIpcChatTransport & chat runtime", () => {
     expect(onReplayRejected).toHaveBeenCalledOnce();
   });
 
-  it("preserves singleton Chat instance across switches, disposes cleanly, and tracks regenerate branches", () => {
+  it("preserves singleton Chat instance across switches, disposes cleanly, and resolves Pi JSONL tree sibling branches", () => {
     const s1 = createTestSession({ id: "s-bg-1" });
     const chatA = getOrCreateSessionChat(s1);
     const chatB = getOrCreateSessionChat(s1);
     expect(chatA).toBe(chatB);
     expect(chatA).toBeInstanceOf(Chat);
 
-    const firstAsst: NavisUIMessage = {
-      id: "asst-1",
-      role: "assistant",
-      parts: [{ type: "text", text: "Answer v1" }],
-    };
-    const secondAsst: NavisUIMessage = {
-      id: "asst-2",
-      role: "assistant",
-      parts: [{ type: "text", text: "Answer v2" }],
+    const tree = {
+      sessionId: "s-bg-1",
+      activeLeafId: "asst-2",
+      branchCount: 2,
+      nodes: [
+        {
+          id: "u-1",
+          parentId: null,
+          type: "message",
+          role: "user" as const,
+          preview: "Question 1",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          children: ["asst-1", "asst-2"],
+          isActiveBranch: true,
+        },
+        {
+          id: "asst-1",
+          parentId: "u-1",
+          type: "message",
+          role: "assistant" as const,
+          preview: "Answer v1",
+          timestamp: "2026-12-17T10:00:01.000Z",
+          children: [],
+          isActiveBranch: false,
+        },
+        {
+          id: "asst-2",
+          parentId: "u-1",
+          type: "message",
+          role: "assistant" as const,
+          preview: "Answer v2",
+          timestamp: "2026-12-17T10:00:02.000Z",
+          children: [],
+          isActiveBranch: true,
+        },
+      ],
     };
 
-    recordAssistantBranchBeforeRegenerate("s-bg-1", "u-1", firstAsst);
-    const branchState = getAssistantBranches("s-bg-1", "u-1", secondAsst);
-    expect(branchState.branches).toHaveLength(2);
-    expect(branchState.activeIndex).toBe(1);
-
-    setAssistantBranchIndex("s-bg-1", "u-1", 0);
-    expect(getAssistantBranches("s-bg-1", "u-1", secondAsst).activeIndex).toBe(0);
+    const branchInfo = resolveTreeSiblingBranches(tree, "asst-2", "assistant");
+    expect(branchInfo).not.toBeNull();
+    expect(branchInfo?.total).toBe(2);
+    expect(branchInfo?.activeIndex).toBe(1);
+    expect(branchInfo?.prevTargetId).toBe("asst-1");
+    expect(branchInfo?.nextTargetId).toBeNull();
 
     disposeSessionChat("s-bg-1");
     const chatRecreated = getOrCreateSessionChat(s1);
     expect(chatRecreated).not.toBe(chatA);
+  });
+
+  it("forwards temporary model/effort overrides on regenerate and supports dispatchNextQueued handshake", async () => {
+    const regenerateTurn = vi.fn(async () => {
+      queueMicrotask(() => {
+        coworkEventBus.publish({
+          type: "turn.done",
+          sessionId: "sess-ovr",
+          timestamp: "2026-12-17T10:05:00.000Z",
+          status: "completed",
+        });
+      });
+      return { ok: true };
+    });
+    const dispatchNextQueued = vi.fn(async () => {
+      queueMicrotask(() => {
+        coworkEventBus.publish({
+          type: "turn.done",
+          sessionId: "sess-ovr",
+          timestamp: "2026-12-17T10:06:00.000Z",
+          status: "completed",
+        });
+      });
+      return { ok: true };
+    });
+    (window as unknown as { navis: unknown }).navis = {
+      cowork: { regenerateTurn, dispatchNextQueued },
+    };
+
+    const transport = new ElectronIpcChatTransport("sess-ovr");
+    const regenStream = await transport.sendMessages({
+      trigger: "regenerate-message",
+      chatId: "sess-ovr",
+      messageId: "u-1",
+      messages: [{ role: "user", id: "u-1", parts: [{ type: "text", text: "Hi" }] }],
+      body: {
+        timelineEntryId: "u-1",
+        profileId: "openai-api",
+        model: "gpt-5.4",
+        effort: "max",
+      },
+      abortSignal: undefined,
+    });
+    await readAllChunks(regenStream);
+    expect(regenerateTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "sess-ovr",
+        fromTimelineEntryId: "u-1",
+        profileId: "openai-api",
+        model: "gpt-5.4",
+        effort: "max",
+      }),
+    );
+
+    const queueStream = await transport.sendMessages({
+      trigger: "submit-message",
+      chatId: "sess-ovr",
+      messageId: undefined,
+      messages: [{ role: "user", id: "q-1", parts: [{ type: "text", text: "Next" }] }],
+      body: {
+        dispatchQueued: { expectedItemId: "q-1", turnId: "turn-99" },
+      },
+      abortSignal: undefined,
+    });
+    await readAllChunks(queueStream);
+    expect(dispatchNextQueued).toHaveBeenCalledWith({
+      sessionId: "sess-ovr",
+      expectedItemId: "q-1",
+      turnId: "turn-99",
+    });
   });
 });

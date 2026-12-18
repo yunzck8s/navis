@@ -1,10 +1,17 @@
 appId: dev.navis.cowork
 productName: Navis Cowork
 copyright: Copyright © 2026 Navis Contributors
-asar: true
+electronVersion: "45.7.0"
+asar:
+  smartUnpack: false
 asarUnpack:
   - "**/*.node"
   - "**/node_modules/@navis/native/**"
+  - "**/node_modules/@silvia-odwyer/photon-node/**"
+  - "**/node_modules/@earendil-works/pi-coding-agent/dist/utils/image-resize-worker.js"
+  # R08 (Decision 3A): Disable smartUnpack (which auto-unpacks quickjs-wasi due to its WASI
+  # extensions/*.so files) and avoid any broad "**/*.wasm" glob so transitive
+  # quickjs-wasi/quickjs.wasm is never unpacked during Phase 0-3 while Codemode is disabled.
 afterPack: scripts/flip-fuses.mjs
 directories:
   output: release/${version}
@@ -13,6 +20,7 @@ files:
   - out/**/*
   - package.json
   - "!**/node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
+  - "!**/node_modules/@navis/native/target/**"
 extraResources:
   - from: ../../skills
     to: skills
@@ -49,6 +57,7 @@ appx:
   publisher: CN=NavisContributors
   customManifestPath: build/AppxManifest.template.xml
 mac:
+  icon: build/appicon.png
   category: public.app-category.developer-tools
   hardenedRuntime: true
   gatekeeperAssess: false

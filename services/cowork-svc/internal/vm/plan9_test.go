@@ -3,14 +3,68 @@
 package vm
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/yunzck8s/navis/services/pkg/vmproto"
 	"golang.org/x/sys/windows"
 )
+
+func TestPlan9PortsOnReplayAndLiveMount(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mgr := NewManager(ManagerOptions{})
+	p := vmproto.MountPathParams{
+		HostPath: t.TempDir(), Mode: vmproto.MountModeRO, ShareName: "staged", Plan9Port: 1,
+	}
+	if _, err := mgr.MountPath(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	host, guest := net.Pipe()
+	defer host.Close()
+	defer guest.Close()
+	seen := make(chan vmproto.MountPathParams, 2)
+	peer := vmproto.NewPeer(guest, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		if method == vmproto.MethodMountPath {
+			var params vmproto.MountPathParams
+			if err := json.Unmarshal(raw, &params); err != nil {
+				return nil, err
+			}
+			seen <- params
+		}
+		return vmproto.MountPathResult{Mounted: true}, nil
+	}, nil)
+	go peer.Serve(ctx)
+	go mgr.AttachGuestConn(ctx, host)
+	checkPort := func() {
+		t.Helper()
+		select {
+		case got := <-seen:
+			share, ok := mgr.Plan9().Get(p.ShareName)
+			if !ok || got.ShareName != p.ShareName || got.Plan9Port != uint32(share.Port) || got.Plan9Port == 1 {
+				t.Fatalf("guest mount %+v, want service-assigned port %d", got, share.Port)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	checkPort()
+	p.ShareName = "live"
+	if _, err := mgr.MountPath(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	checkPort()
+	p.ShareName = "foo,cache=loose"
+	if _, err := mgr.MountPath(ctx, p); err == nil {
+		t.Fatal("unsafe 9p mount option accepted")
+	}
+}
 
 func TestSystemDriveGateBlocksForbiddenPaths(t *testing.T) {
 	blockedPaths := []string{

@@ -9,86 +9,14 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getClusterEnvTag,
   isProdCluster,
 } from "../../../lib/k8sTheme";
-import { useToastStore } from "../../../store/useToastStore";
 import { Accordion } from "../Accordion";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { DropdownMenu, Popover } from "../Popover";
-import { ToastViewport } from "../ToastViewport";
-
-describe("useToastStore & ToastViewport", () => {
-  beforeEach(() => {
-    useToastStore.getState().clear();
-  });
-
-  afterEach(() => {
-    cleanup();
-    useToastStore.getState().clear();
-  });
-
-  it("caps visible queue at 4 and drops oldest non-loading toast first", () => {
-    const store = useToastStore.getState();
-    const loadingId = store.push({ tone: "loading", title: "Loading task" });
-    const id1 = store.push({ tone: "info", title: "Info 1" });
-    store.push({ tone: "success", title: "Success 2" });
-    store.push({ tone: "warning", title: "Warning 3" });
-    store.push({ tone: "info", title: "Info 4" });
-
-    const toasts = useToastStore.getState().toasts;
-    expect(toasts).toHaveLength(4);
-    expect(toasts.some((t) => t.id === loadingId)).toBe(true);
-    expect(toasts.some((t) => t.id === id1)).toBe(false);
-    expect(toasts[toasts.length - 1]?.title).toBe("Info 4");
-  });
-
-  it("updates loading toast to success or error with refreshed durations", () => {
-    const store = useToastStore.getState();
-    const id = store.push({ tone: "loading", title: "Scaling deployment..." });
-    expect(useToastStore.getState().toasts[0]?.durationMs).toBe(
-      Number.POSITIVE_INFINITY,
-    );
-
-    store.update(id, { tone: "success", title: "Scaled to 3 replicas" });
-    expect(useToastStore.getState().toasts[0]).toMatchObject({
-      tone: "success",
-      title: "Scaled to 3 replicas",
-      durationMs: 3500,
-    });
-
-    store.update(id, { tone: "error", title: "Scale failed" });
-    expect(useToastStore.getState().toasts[0]).toMatchObject({
-      tone: "error",
-      title: "Scale failed",
-      durationMs: Number.POSITIVE_INFINITY,
-    });
-  });
-
-  it("renders actions in ToastViewport, fires callbacks, and dismisses", () => {
-    const onDiagnose = vi.fn();
-    useToastStore.getState().push({
-      tone: "error",
-      title: "Pod CrashLoopBackOff",
-      description: "Exit code 137",
-      actions: [{ label: "AI 诊断", onClick: onDiagnose, variant: "ai" }],
-    });
-
-    render(<ToastViewport />);
-    const alert = screen.getByRole("alert");
-    expect(alert).toHaveTextContent("Pod CrashLoopBackOff");
-    expect(alert).toHaveTextContent("Exit code 137");
-
-    fireEvent.click(screen.getByRole("button", { name: "AI 诊断" }));
-    expect(onDiagnose).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
-    expect(useToastStore.getState().toasts).toHaveLength(0);
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  });
-});
 
 describe("ConfirmDialog", () => {
   afterEach(() => {

@@ -1,11 +1,11 @@
 import type { SshTunnel, SshTunnelDirection, SshTunnelSaveInput } from "@navis/ipc-contract";
 import { ArrowRightLeft, Check, Copy, Edit3, Play, Plus, RefreshCw, Square, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { parseSshError } from "../../lib/sshError";
 import { cn } from "../../lib/utils";
 import { useSshStore } from "../../store/useSshStore";
-import { useToastStore } from "../../store/useToastStore";
 import { ToggleSwitch } from "../ToggleSwitch";
 import { Button, ConfirmDialog, EmptyState, ErrorState, FormDialog, IconButton, SegmentedControl } from "../ui";
 
@@ -71,7 +71,6 @@ function statusDotColor(status: SshTunnel["status"]): string {
 
 export function SshTunnelsView({ hostId, compact = false, className }: SshTunnelsViewProps) {
   const hosts = useSshStore((s) => s.hosts);
-  const pushToast = useToastStore((s) => s.push);
 
   const [tunnels, setTunnels] = useState<SshTunnel[]>([]);
   const [loading, setLoading] = useState(false);
@@ -186,7 +185,9 @@ export function SshTunnelsView({ hostId, compact = false, className }: SshTunnel
     try {
       const saved = await getNavisApi().ssh.saveTunnel(input);
       setTunnels((prev) => (prev.some((x) => x.id === saved.id) ? prev.map((x) => (x.id === saved.id ? saved : x)) : [saved, ...prev]));
-      pushToast({ tone: "success", title: `已保存隧道「${saved.name}」` });
+      navisToast.success(`已保存隧道「${saved.name}」`, {
+        id: `navis:ssh:tunnel:${saved.id}`,
+      });
       return { ok: true };
     } catch (err) {
       return { ok: false, error: parseSshError(err).message };
@@ -195,13 +196,36 @@ export function SshTunnelsView({ hostId, compact = false, className }: SshTunnel
 
   const handleToggleRun = async (t: SshTunnel, action: "start" | "stop") => {
     markBusy(t.id, true);
+    const toastId = `navis:ssh:tunnel:${t.id}`;
     try {
       const api = getNavisApi().ssh;
       const updated = action === "start" ? await api.startTunnel({ tunnelId: t.id }) : await api.stopTunnel({ tunnelId: t.id });
       setTunnels((prev) => prev.map((x) => (x.id === t.id ? updated : x)));
+      if (action === "start") {
+        const endpoint = formatEndpointForCopy(updated);
+        navisToast.success(`隧道已就绪 ${endpoint}`, {
+          id: toastId,
+          description: updated.name,
+          duration: 4500,
+          action: {
+            label: "复制地址",
+            onClick: () => void handleCopyEndpoint(updated),
+          },
+        });
+      }
     } catch (err) {
       const parsed = parseSshError(err);
-      pushToast({ tone: "error", title: parsed.title, description: parsed.message });
+      navisToast.error(parsed.title, {
+        id: toastId,
+        description: parsed.message,
+        action:
+          action === "start"
+            ? {
+                label: "重建隧道",
+                onClick: () => void handleToggleRun(t, "start"),
+              }
+            : undefined,
+      });
     } finally {
       markBusy(t.id, false);
     }
@@ -224,7 +248,10 @@ export function SshTunnelsView({ hostId, compact = false, className }: SshTunnel
       setTunnels((prev) => prev.map((x) => (x.id === saved.id ? saved : x)));
     } catch (err) {
       const parsed = parseSshError(err);
-      pushToast({ tone: "error", title: parsed.title, description: parsed.message });
+      navisToast.error(parsed.title, {
+        id: `navis:ssh:tunnel:${t.id}`,
+        description: parsed.message,
+      });
     }
   };
 
@@ -414,7 +441,9 @@ export function SshTunnelsView({ hostId, compact = false, className }: SshTunnel
           try {
             await getNavisApi().ssh.deleteTunnel({ tunnelId: confirmTarget.tunnel.id });
             setTunnels((prev) => prev.filter((x) => x.id !== confirmTarget.tunnel.id));
-            pushToast({ tone: "success", title: `已删除隧道「${confirmTarget.tunnel.name}」` });
+            navisToast.success(`已删除隧道「${confirmTarget.tunnel.name}」`, {
+              id: `navis:ssh:tunnel:${confirmTarget.tunnel.id}`,
+            });
             return { ok: true };
           } catch (err) {
             return { ok: false, error: parseSshError(err).message };

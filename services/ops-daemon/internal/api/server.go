@@ -3,12 +3,14 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,6 +27,11 @@ import (
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/store"
 )
 
+type mcpLeaseEntry struct {
+	claims    mcp.LeaseClaims
+	expiresAt time.Time // zero means no wall-clock expiration
+}
+
 // Server exposes both the full host control-plane handler and a restricted
 // VM virtual-gateway handler (exposing ONLY /proxy/* and /mcp).
 type Server struct {
@@ -39,8 +46,10 @@ type Server struct {
 	k8s         *K8sDeps
 	ssh         *SSHDeps
 
+	now func() time.Time
+
 	leaseMu   sync.RWMutex
-	mcpLeases map[string]string
+	mcpLeases map[string]mcpLeaseEntry
 
 	controlMux *http.ServeMux
 	gatewayMux *http.ServeMux
@@ -89,7 +98,8 @@ func New(
 		gate:       gate,
 		mcpSrv:     mcpSrv,
 		scheduler:  sched,
-		mcpLeases:  make(map[string]string),
+		now:        time.Now,
+		mcpLeases:  make(map[string]mcpLeaseEntry),
 		controlMux: http.NewServeMux(),
 		gatewayMux: http.NewServeMux(),
 	}
@@ -111,14 +121,33 @@ func (s *Server) SetControlAddr(addr string) {
 	s.controlAddr = strings.TrimSpace(addr)
 }
 
-func (s *Server) validMCPLeaseToken(tok string) (string, bool) {
+func (s *Server) nowTime() time.Time {
+	if s.now != nil {
+		return s.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Server) validMCPLeaseToken(tok string) (mcp.LeaseClaims, bool) {
 	if tok == "" {
-		return "", false
+		return mcp.LeaseClaims{}, false
 	}
 	s.leaseMu.RLock()
-	sessID, ok := s.mcpLeases[tok]
+	entry, ok := s.mcpLeases[tok]
 	s.leaseMu.RUnlock()
-	return sessID, ok
+	if !ok {
+		return mcp.LeaseClaims{}, false
+	}
+	if !entry.expiresAt.IsZero() && s.nowTime().After(entry.expiresAt) {
+		s.leaseMu.Lock()
+		delete(s.mcpLeases, tok)
+		s.leaseMu.Unlock()
+		if s.gateway != nil {
+			s.gateway.RevokeLease(tok)
+		}
+		return mcp.LeaseClaims{}, false
+	}
+	return entry.claims, true
 }
 
 // ControlHandler serves the full host-only loopback API (/healthz, /ws, /api/*, /mcp, /proxy/*).
@@ -162,6 +191,7 @@ func (s *Server) registerRoutes() {
 
 	s.controlMux.Handle("GET /api/sessions", s.requireAuth(s.handleListSessions))
 	s.controlMux.Handle("POST /api/sessions", s.requireAuth(s.handleUpsertSession))
+	s.controlMux.Handle("POST /api/sessions/identity", s.requireAuth(s.handleRegisterSessionIdentity))
 	s.controlMux.Handle("GET /api/sessions/{id}", s.requireAuth(s.handleGetSession))
 	s.controlMux.Handle("PUT /api/sessions/{id}", s.requireAuth(s.handleUpsertSession))
 	s.controlMux.Handle("DELETE /api/sessions/{id}", s.requireAuth(s.handleDeleteSession))
@@ -169,7 +199,9 @@ func (s *Server) registerRoutes() {
 	s.controlMux.Handle("POST /api/sessions/{id}/messages", s.requireAuth(s.handleAppendMessage))
 
 	s.controlMux.Handle("GET /api/approvals", s.requireAuth(s.handleListApprovals))
+	s.controlMux.Handle("POST /api/approvals/cancel-by-invocation", http.HandlerFunc(s.handleCancelApprovalByInvocation))
 	s.controlMux.Handle("POST /api/approvals/{id}/decide", s.requireAuth(s.handleDecideApproval))
+	s.controlMux.Handle("POST /api/approvals/{id}/cancel", s.requireAuth(s.handleCancelApproval))
 
 	s.controlMux.Handle("GET /api/audit", s.requireAuth(s.handleListAudit))
 
@@ -391,16 +423,68 @@ func (s *Server) handleFetchDraftModels(w http.ResponseWriter, r *http.Request) 
 
 // --- Leases & Usage ---
 
+// validateRootSessionForLease enforces R03 fail-closed verification that the
+// root Cowork session exists in SQLite with a non-empty workspaceDir before any
+// /api/leases or /api/mcp-leases token is minted.
+func (s *Server) validateRootSessionForLease(ctx context.Context, sessionID string) (store.Session, int, error) {
+	if s.store == nil {
+		return store.Session{}, http.StatusServiceUnavailable, mcp.ErrSessionStoreUnavailable
+	}
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.Session{}, http.StatusNotFound, mcp.ErrWorkspaceNotFound
+		}
+		return store.Session{}, http.StatusServiceUnavailable, fmt.Errorf("%w: %v", mcp.ErrSessionStoreUnavailable, err)
+	}
+	if strings.TrimSpace(sess.WorkspaceDir) == "" {
+		return store.Session{}, http.StatusBadRequest, mcp.ErrWorkspaceNotFound
+	}
+	return sess, http.StatusOK, nil
+}
+
 func (s *Server) handleIssueLease(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ProfileID string `json:"profileId"`
-		SessionID string `json:"sessionId"`
+		ProfileID          string  `json:"profileId"`
+		SessionID          string  `json:"sessionId"`
+		WorkspaceSessionID string  `json:"workspaceSessionId"`
+		TaskScope          string  `json:"taskScope"`
+		ReadOnly           bool    `json:"readOnly"`
+		TTLSeconds         float64 `json:"ttlSeconds"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	lease, err := s.gateway.IssueLease(r.Context(), req.ProfileID, req.SessionID)
+	sessID := strings.TrimSpace(req.SessionID)
+	if sessID == "" {
+		sessID = strings.TrimSpace(req.WorkspaceSessionID)
+	}
+	var rootReadOnly bool
+	if sessID != "" {
+		sess, status, err := s.validateRootSessionForLease(r.Context(), sessID)
+		if err != nil {
+			writeErr(w, status, err)
+			return
+		}
+		rootReadOnly = sess.ReadOnly
+	}
+
+	taskScope := strings.TrimSpace(req.TaskScope)
+	if taskScope == "" {
+		taskScope = sessID
+	}
+	effectiveReadOnly := rootReadOnly || req.ReadOnly
+	var ttl time.Duration
+	if req.TTLSeconds > 0 {
+		ttl = time.Duration(req.TTLSeconds * float64(time.Second))
+	}
+
+	lease, err := s.gateway.IssueLeaseWithOptions(r.Context(), req.ProfileID, sessID, gateway.LeaseOptions{
+		TaskScope: taskScope,
+		ReadOnly:  effectiveReadOnly,
+		TTL:       ttl,
+	})
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, gateway.ErrProfileNotFound) {
@@ -409,34 +493,90 @@ func (s *Server) handleIssueLease(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, err)
 		return
 	}
-	s.leaseMu.Lock()
-	s.mcpLeases[lease.Token] = lease.SessionID
-	s.leaseMu.Unlock()
+	if sessID != "" {
+		var exp time.Time
+		if ttl > 0 {
+			exp = s.nowTime().Add(ttl)
+		}
+		s.leaseMu.Lock()
+		s.mcpLeases[lease.Token] = mcpLeaseEntry{
+			claims: mcp.LeaseClaims{
+				WorkspaceSessionID: sessID,
+				TaskScope:          taskScope,
+				ReadOnly:           effectiveReadOnly,
+			},
+			expiresAt: exp,
+		}
+		s.leaseMu.Unlock()
+	}
 	writeJSON(w, http.StatusOK, lease)
 }
 
 func (s *Server) handleIssueMCPLease(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		SessionID string `json:"sessionId"`
+		SessionID          string  `json:"sessionId"`
+		WorkspaceSessionID string  `json:"workspaceSessionId"`
+		TaskScope          string  `json:"taskScope"`
+		ReadOnly           bool    `json:"readOnly"`
+		TTLSeconds         float64 `json:"ttlSeconds"`
 	}
 	if err := decodeOptionalJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	sessID := strings.TrimSpace(req.SessionID)
+	if sessID == "" {
+		sessID = strings.TrimSpace(req.WorkspaceSessionID)
+	}
+	if sessID == "" {
+		writeErr(w, http.StatusBadRequest, store.ErrInvalidSessionIdentity)
+		return
+	}
+	sess, status, err := s.validateRootSessionForLease(r.Context(), sessID)
+	if err != nil {
+		writeErr(w, status, err)
+		return
+	}
+
+	taskScope := strings.TrimSpace(req.TaskScope)
+	if taskScope == "" {
+		taskScope = sessID
+	}
+	effectiveReadOnly := sess.ReadOnly || req.ReadOnly
+	var exp time.Time
+	if req.TTLSeconds > 0 {
+		exp = s.nowTime().Add(time.Duration(req.TTLSeconds * float64(time.Second)))
+	}
+
 	var buf [32]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	tok := hex.EncodeToString(buf[:])
-	sessID := strings.TrimSpace(req.SessionID)
+	claims := mcp.LeaseClaims{
+		WorkspaceSessionID: sessID,
+		TaskScope:          taskScope,
+		ReadOnly:           effectiveReadOnly,
+	}
 	s.leaseMu.Lock()
-	s.mcpLeases[tok] = sessID
+	s.mcpLeases[tok] = mcpLeaseEntry{
+		claims:    claims,
+		expiresAt: exp,
+	}
 	s.leaseMu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]string{
-		"token":     tok,
-		"sessionId": sessID,
-	})
+
+	resp := map[string]any{
+		"token":              tok,
+		"sessionId":          sessID,
+		"workspaceSessionId": sessID,
+		"taskScope":          taskScope,
+		"readOnly":           effectiveReadOnly,
+	}
+	if !exp.IsZero() {
+		resp["expiresAt"] = exp.Format(time.RFC3339Nano)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRevokeLease(w http.ResponseWriter, r *http.Request) {
@@ -514,6 +654,45 @@ func (s *Server) handleUpsertSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, saved)
 }
 
+// handleRegisterSessionIdentity handles POST /api/sessions/identity (R03),
+// non-destructively registering or updating id, workspaceDir, and readOnly while
+// preserving existing title, harness, profileId, model, sandboxMode, permissionMode,
+// status, mounts, and createdAt metadata.
+func (s *Server) handleRegisterSessionIdentity(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID           string `json:"id"`
+		WorkspaceDir string `json:"workspaceDir"`
+		ReadOnly     bool   `json:"readOnly"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	id := strings.TrimSpace(req.ID)
+	wsDir := strings.TrimSpace(req.WorkspaceDir)
+	if id == "" || wsDir == "" {
+		writeErr(w, http.StatusBadRequest, store.ErrInvalidSessionIdentity)
+		return
+	}
+	if s.store == nil {
+		writeErr(w, http.StatusServiceUnavailable, mcp.ErrSessionStoreUnavailable)
+		return
+	}
+	if err := s.store.RegisterSessionIdentity(r.Context(), id, wsDir, req.ReadOnly); err != nil {
+		if errors.Is(err, store.ErrInvalidSessionIdentity) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":           id,
+		"workspaceDir": wsDir,
+		"readOnly":     req.ReadOnly,
+	})
+}
+
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteSession(r.Context(), r.PathValue("id")); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -566,12 +745,18 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Decision string `json:"decision"`
-		Note     string `json:"note"`
-		Reason   string `json:"reason"`
+		Decision     string          `json:"decision"`
+		Note         string          `json:"note"`
+		Reason       string          `json:"reason"`
+		UpdatedInput json.RawMessage `json:"updatedInput,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	// R06: Channel A (Go MCP approvals) is strictly read-only — reject any non-empty updatedInput.
+	if trimmed := bytes.TrimSpace(req.UpdatedInput); len(trimmed) > 0 && string(trimmed) != "null" {
+		writeErr(w, http.StatusBadRequest, errors.New("policy: updatedInput is not permitted on Channel A MCP approvals"))
 		return
 	}
 	note := req.Note
@@ -588,6 +773,87 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleCancelApproval(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Reason string `json:"reason"`
+		Note   string `json:"note"`
+	}
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = strings.TrimSpace(req.Note)
+	}
+	cancelled, err := s.gate.CancelApproval(r.Context(), r.PathValue("id"), reason)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cancelled":  cancelled,
+		"approvalId": r.PathValue("id"),
+	})
+}
+
+// handleCancelApprovalByInvocation handles POST /api/approvals/cancel-by-invocation (R07).
+// Accepts either the master daemon Bearer token or an active lease Bearer token;
+// strictly verifies claims.TaskScope matches the target taskScope before cancelling.
+func (s *Server) handleCancelApprovalByInvocation(w http.ResponseWriter, r *http.Request) {
+	got, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	isMaster := s.validToken(got)
+	var authClaims mcp.LeaseClaims
+	if !isMaster {
+		var ok bool
+		authClaims, ok = s.validMCPLeaseToken(got)
+		if !ok {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+	}
+
+	var req struct {
+		TaskScope    string `json:"taskScope"`
+		InvocationID string `json:"invocationId"`
+		Reason       string `json:"reason"`
+		Token        string `json:"token,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	taskScope := strings.TrimSpace(req.TaskScope)
+	invocationID := strings.TrimSpace(req.InvocationID)
+	if taskScope == "" || invocationID == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("taskScope and invocationId are required"))
+		return
+	}
+
+	if !isMaster && authClaims.TaskScope != taskScope {
+		writeErr(w, http.StatusForbidden, mcp.ErrLeaseSessionMismatch)
+		return
+	}
+	if isMaster && strings.TrimSpace(req.Token) != "" {
+		if claims, ok := s.validMCPLeaseToken(strings.TrimSpace(req.Token)); ok && claims.TaskScope != taskScope {
+			writeErr(w, http.StatusForbidden, mcp.ErrLeaseSessionMismatch)
+			return
+		}
+	}
+
+	cancelled, approvalID, err := s.gate.CancelByInvocation(r.Context(), taskScope, invocationID, req.Reason)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cancelled":    cancelled,
+		"approvalId":   approvalID,
+		"taskScope":    taskScope,
+		"invocationId": invocationID,
+	})
 }
 
 func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {

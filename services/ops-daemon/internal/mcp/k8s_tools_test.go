@@ -375,6 +375,13 @@ current-context: mock-ctx
 	mux := watch.NewMultiplexer(clMgr, crdReg, watch.Options{})
 	t.Cleanup(func() { _ = mux.Close() })
 
+	// Register test root sessions used by K8s MCP tests (R03 fail-closed root identity).
+	for _, sid := range []string{"sess-1", "sess-secret-deny", "sess-k8s-hitl", "sess-sec-audit", "sess-ssrf"} {
+		if err := st.RegisterSessionIdentity(ctx, sid, tmp, false); err != nil {
+			t.Fatalf("RegisterSessionIdentity(%s): %v", sid, err)
+		}
+	}
+
 	gate := policy.NewApprovalGate(st, bus, 5*time.Second)
 	mcpSrv := mcp.New("0.2.0-test", "mcp-secret", tmp, st, gate, mcp.WithK8s(mcp.K8sServices{
 		Clusters: clMgr,

@@ -923,7 +923,7 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
 
       // K8sBridge.sendToCoworkDiagnosis auto-fetches Pod logs (with previous fallback) + matches Event
       podLogRequests.length = 0;
-      const sentPrompts: string[] = [];
+      const sentMessages: Array<{ text: string; attachments?: string[] }> = [];
       const bridge = new K8sBridge({
         opsDaemon: client,
         cowork: {
@@ -947,8 +947,12 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
             outputs: [],
             timeline: [],
           }),
-          sendMessage: async (req: { sessionId: string; text: string }) => {
-            sentPrompts.push(req.text);
+          sendMessage: async (req: {
+            sessionId: string;
+            text: string;
+            attachments?: string[];
+          }) => {
+            sentMessages.push({ text: req.text, attachments: req.attachments });
             return { ok: true };
           },
         } as unknown as ConstructorParameters<typeof K8sBridge>[0]["cowork"],
@@ -972,10 +976,21 @@ describe("Cross-layer wire alignment (Electron <-> Go ops-daemon & cowork-svc)",
         { container: "app", tailLines: 200, previous: false },
         { container: "app", tailLines: 200, previous: true },
       ]);
-      expect(sentPrompts).toHaveLength(1);
-      expect(sentPrompts[0]).toContain("panic: OOMKilled in worker");
-      expect(sentPrompts[0]).toContain("[Warning / BackOff] Back-off restarting failed container");
-      expect(sentPrompts[0]).toContain("x4 @ 2026-12-15T12:00:00Z");
+      expect(sentMessages).toHaveLength(1);
+      const diagAttachmentPath = sentMessages[0].attachments?.[0] ?? "";
+      expect(diagAttachmentPath).toMatch(
+        /^uploads\/\.context\/diag-k8s-[0-9a-f-]+\.json$/,
+      );
+      expect(sentMessages[0].text).toContain(diagAttachmentPath);
+      const diagSnapshotRaw = fs.readFileSync(
+        path.join(dataDir, ...diagAttachmentPath.split("/")),
+        "utf8",
+      );
+      expect(diagSnapshotRaw).toContain("panic: OOMKilled in worker");
+      expect(diagSnapshotRaw).toContain(
+        "[Warning / BackOff] Back-off restarting failed container",
+      );
+      expect(diagSnapshotRaw).toContain("x4 @ 2026-12-15T12:00:00Z");
 
       // Trusted root CA PEM export (best-effort, non-fatal when empty or throwing)
       const caClient = new OpsDaemonClient(dataDir);

@@ -122,7 +122,7 @@ jobs:
             gzip \
             binutils
 
-      - name: Extract upstream Debian cloud kernel (vmlinux) and build initrd-micro
+      - name: Extract upstream Debian kernel (vmlinux) and build initrd-micro
         env:
           ARCH: ${{ matrix.arch }}
           DEB_ARCH: ${{ matrix.deb_arch }}
@@ -135,14 +135,18 @@ jobs:
             -v "${PWD}/build/vm-image/dist/${ARCH}:/out" \
             debian:bookworm-slim bash -euo pipefail -c '
               export DEBIAN_FRONTEND=noninteractive
+              # Debian cloud-amd64 omits the 9p FD transport used by HCS shares.
+              kernel_pkg="linux-image-cloud-${DEB_ARCH}"
+              if [ "${ARCH}" = x64 ]; then kernel_pkg="linux-image-${DEB_ARCH}"; fi
               apt-get update
               apt-get install -y --no-install-recommends \
-                "linux-image-cloud-${DEB_ARCH}" \
+                "${kernel_pkg}" \
                 busybox-static \
                 cpio \
                 file \
                 gzip \
                 kmod \
+                util-linux \
                 xz-utils \
                 zstd
               KIMG="$(ls -1 /boot/vmlinuz-* | sort -V | tail -n 1)"
@@ -155,27 +159,67 @@ jobs:
 
               INITRD_DIR="$(mktemp -d)"
               mkdir -p "${INITRD_DIR}"/{bin,dev,etc,mnt/root,proc,sbin,sys,lib/modules}
-              cp -a "/lib/modules/${KVER}" "${INITRD_DIR}/lib/modules/"
-              depmod -b "${INITRD_DIR}" "${KVER}" 2>/dev/null || true
+              # Select dependencies in load order instead of shipping the whole
+              # generic kernel module tree. Built-ins do not need an insmod.
+              modules=(sd_mod ext4 overlay fuse vsock)
+              if [ "${ARCH}" = x64 ]; then
+                modules+=(hv_vmbus hv_storvsc hv_netvsc hv_sock 9pnet_fd 9p)
+              else
+                modules+=(virtio_pci virtio_blk virtio_scsi virtio_net virtiofs vmw_vsock_virtio_transport)
+              fi
+              : > "${INITRD_DIR}/etc/modules.load"
+              for mod in "${modules[@]}"; do
+                modprobe -S "${KVER}" --show-depends "${mod}" |
+                  while read -r op src opts; do
+                    [ "${op}" = insmod ] || continue
+                    dest="/lib/modules/$(basename "${src%%.ko*}").ko"
+                    [ ! -e "${INITRD_DIR}${dest}" ] || continue
+                    case "${src}" in
+                      *.xz) xz -dc "${src}" ;;
+                      *.zst) zstd -dc "${src}" ;;
+                      *.gz) gzip -dc "${src}" ;;
+                      *) cat "${src}" ;;
+                    esac > "${INITRD_DIR}${dest}"
+                    echo "${dest}" >> "${INITRD_DIR}/etc/modules.load"
+                  done
+              done
               cp /bin/busybox "${INITRD_DIR}/bin/busybox"
-              for cmd in sh mount umount switch_root mkdir sleep blkid insmod modprobe grep cut head; do
+              for cmd in sh mount switch_root sleep insmod; do
                 ln -s busybox "${INITRD_DIR}/bin/${cmd}"
+              done
+              # Debian busybox-static does not ship a blkid applet.
+              cp /sbin/blkid "${INITRD_DIR}/bin/"
+              ldd /sbin/blkid | grep -oE "/[^ ]+" | while read -r lib; do
+                cp -L --parents "${lib}" "${INITRD_DIR}/"
               done
               cat > "${INITRD_DIR}/init" << "INITEOF"
           #!/bin/busybox sh
+          set -e
+          export PATH=/bin
           mount -t proc proc /proc
           mount -t sysfs sysfs /sys
           mount -t devtmpfs devtmpfs /dev
-          for mod in hv_vmbus hv_storvsc hv_netvsc hv_sock virtio_pci virtio_blk virtio_scsi scsi_mod sd_mod ext4 overlay 9pnet_virtio 9p virtiofs vsock vmw_vsock_virtio_transport; do
-            /bin/busybox modprobe "${mod}" 2>/dev/null || true
+          while read -r mod; do
+            insmod "${mod}"
+          done < /etc/modules.load
+          # SCSI LUNs can appear asynchronously and in a different order.
+          tries=0
+          while :; do
+            ROOTDEV="$(blkid -c /dev/null -L navis-rootfs || true)"
+            if [ -b "${ROOTDEV}" ] && blkid -c /dev/null -L navis-bin >/dev/null; then
+              break
+            fi
+            if [ "${tries}" -ge 10 ]; then
+              echo "navis-initrd: missing navis-rootfs or navis-bin" >&2
+              exit 1
+            fi
+            tries=$((tries + 1))
+            sleep 1
           done
-          ROOTDEV="$(/bin/busybox blkid | /bin/busybox grep "navis-rootfs" | /bin/busybox cut -d: -f1 | /bin/busybox head -n 1)"
-          if [ -z "${ROOTDEV}" ]; then
-            for d in /dev/vda /dev/sda; do
-              [ -b "${d}" ] && ROOTDEV="${d}" && break
-            done
-          fi
           mount -t ext4 -o ro "${ROOTDEV}" /mnt/root
+          for dir in dev proc sys; do
+            mount -o move "/${dir}" "/mnt/root/${dir}"
+          done
           exec switch_root /mnt/root /sbin/navis-init
           INITEOF
               chmod 0755 "${INITRD_DIR}/init"

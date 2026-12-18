@@ -150,8 +150,8 @@ export function SshLastCommandPill({
           data-testid="ssh-last-cmd-diagnose-btn"
           className="ml-0.5 inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 py-0.2 font-sans text-[10px] font-medium"
           style={{
-            backgroundColor: "var(--claude-soft)",
-            color: "var(--claude)",
+            backgroundColor: "var(--ws-cowork-soft)",
+            color: "var(--ws-cowork)",
           }}
         >
           <Sparkles className="size-2.5" />

@@ -271,6 +271,7 @@ type GetHostMemoryResult struct {
 type MountPathParams struct {
 	SessionID string    `json:"sessionId,omitempty"`
 	ShareName string    `json:"shareName"`
+	Plan9Port uint32    `json:"plan9Port,omitempty"` // HCS vsock port, assigned by the Windows service.
 	HostPath  string    `json:"hostPath,omitempty"`
 	GuestPath string    `json:"guestPath,omitempty"`
 	Mode      MountMode `json:"mode"`

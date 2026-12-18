@@ -151,7 +151,7 @@ export function CoworkTab({
       >
         <SettingsRow
           title="受信任文件夹"
-          description="常驻白名单目录：方便在任务中快速挂载这些常用项目路径。"
+          description="将常用目录加入白名单，方便添加到任务。"
           control={
             <button
               type="button"
@@ -210,7 +210,7 @@ export function CoworkTab({
 
         <SettingsRow
           title="敏感文件隐藏规则 (hideGlobs)"
-          description="挂载宿主机目录到 Micro-VM 沙箱时自动屏蔽匹配路径（由 fsguard 强制执行）。"
+          description="沙箱无法访问匹配这些规则的路径。"
           control={
             <button
               type="button"

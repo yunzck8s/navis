@@ -28,22 +28,36 @@ var (
 	ErrSubscriptionNativeOnly = errors.New("gateway: subscription profile uses native CLI login directly (no proxy lease or OAuth scraping)")
 )
 
-// Lease is an ephemeral 256-bit credential scoped to one session and profile.
+// LeaseOptions configures optional task-scoped claims and TTL on an issued gateway lease.
+type LeaseOptions struct {
+	TaskScope string
+	ReadOnly  bool
+	TTL       time.Duration
+}
+
+// Lease is an ephemeral 256-bit credential scoped to one session/task and profile.
 type Lease struct {
-	Token     string    `json:"token"`
-	ProfileID string    `json:"profileId"`
-	SessionID string    `json:"sessionId,omitempty"`
-	Model     string    `json:"model,omitempty"`
-	ProxyPath string    `json:"proxyPath"`
-	IssuedAt  time.Time `json:"issuedAt"`
-	Revoke    func()    `json:"-"`
+	Token              string     `json:"token"`
+	ProfileID          string     `json:"profileId"`
+	SessionID          string     `json:"sessionId,omitempty"`
+	WorkspaceSessionID string     `json:"workspaceSessionId,omitempty"`
+	TaskScope          string     `json:"taskScope,omitempty"`
+	ReadOnly           bool       `json:"readOnly,omitempty"`
+	Model              string     `json:"model,omitempty"`
+	ProxyPath          string     `json:"proxyPath"`
+	IssuedAt           time.Time  `json:"issuedAt"`
+	ExpiresAt          *time.Time `json:"expiresAt,omitempty"`
+	Revoke             func()     `json:"-"`
 }
 
 type leaseEntry struct {
-	token     string
-	profileID string
-	sessionID string
-	issuedAt  time.Time
+	token              string
+	profileID          string
+	workspaceSessionID string
+	taskScope          string
+	readOnly           bool
+	issuedAt           time.Time
+	expiresAt          time.Time // zero means no wall-clock expiration
 }
 
 // TestResult describes the outcome of probing a model profile.
@@ -101,6 +115,12 @@ func New(ctx context.Context, st *store.Store, bus *eventbus.Bus) (*Gateway, err
 // Track 1 subscription profiles are rejected with ErrSubscriptionNativeOnly because
 // official CLIs (`claude`, `codex`) authenticate natively without token scraping.
 func (g *Gateway) IssueLease(ctx context.Context, profileID, sessionID string) (Lease, error) {
+	return g.IssueLeaseWithOptions(ctx, profileID, sessionID, LeaseOptions{})
+}
+
+// IssueLeaseWithOptions mints a cryptographically random 256-bit Lease Token bound to
+// profileID and explicit trusted LeaseClaims (WorkspaceSessionID, TaskScope, ReadOnly) + optional TTL.
+func (g *Gateway) IssueLeaseWithOptions(ctx context.Context, profileID, sessionID string, opts LeaseOptions) (Lease, error) {
 	p, err := g.store.GetProfile(ctx, profileID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -127,13 +147,28 @@ func (g *Gateway) IssueLease(ctx context.Context, profileID, sessionID string) (
 	}
 	tok := hex.EncodeToString(buf[:])
 	now := time.Now().UTC()
+	wsID := strings.TrimSpace(sessionID)
+	taskScope := strings.TrimSpace(opts.TaskScope)
+	if taskScope == "" {
+		taskScope = wsID
+	}
+	var expiresAt time.Time
+	var expiresPtr *time.Time
+	if opts.TTL > 0 {
+		expiresAt = now.Add(opts.TTL)
+		expCopy := expiresAt
+		expiresPtr = &expCopy
+	}
 
 	g.mu.Lock()
 	g.leases[tok] = leaseEntry{
-		token:     tok,
-		profileID: profileID,
-		sessionID: sessionID,
-		issuedAt:  now,
+		token:              tok,
+		profileID:          profileID,
+		workspaceSessionID: wsID,
+		taskScope:          taskScope,
+		readOnly:           opts.ReadOnly,
+		issuedAt:           now,
+		expiresAt:          expiresAt,
 	}
 	g.mu.Unlock()
 
@@ -145,14 +180,51 @@ func (g *Gateway) IssueLease(ctx context.Context, profileID, sessionID string) (
 	}
 
 	return Lease{
-		Token:     tok,
-		ProfileID: profileID,
-		SessionID: sessionID,
-		Model:     p.Model,
-		ProxyPath: "/proxy/" + profileID,
-		IssuedAt:  now,
-		Revoke:    revoke,
+		Token:              tok,
+		ProfileID:          profileID,
+		SessionID:          wsID,
+		WorkspaceSessionID: wsID,
+		TaskScope:          taskScope,
+		ReadOnly:           opts.ReadOnly,
+		Model:              p.Model,
+		ProxyPath:          "/proxy/" + profileID,
+		IssuedAt:           now,
+		ExpiresAt:          expiresPtr,
+		Revoke:             revoke,
 	}, nil
+}
+
+// LookupLease returns the active (non-expired, non-revoked) lease metadata for token.
+func (g *Gateway) LookupLease(token string) (Lease, bool) {
+	if token == "" {
+		return Lease{}, false
+	}
+	g.mu.RLock()
+	entry, ok := g.leases[token]
+	g.mu.RUnlock()
+	if !ok || subtle.ConstantTimeCompare([]byte(entry.token), []byte(token)) != 1 {
+		return Lease{}, false
+	}
+	if !entry.expiresAt.IsZero() && time.Now().UTC().After(entry.expiresAt) {
+		g.RevokeLease(token)
+		return Lease{}, false
+	}
+	var expPtr *time.Time
+	if !entry.expiresAt.IsZero() {
+		t := entry.expiresAt
+		expPtr = &t
+	}
+	return Lease{
+		Token:              entry.token,
+		ProfileID:          entry.profileID,
+		SessionID:          entry.workspaceSessionID,
+		WorkspaceSessionID: entry.workspaceSessionID,
+		TaskScope:          entry.taskScope,
+		ReadOnly:           entry.readOnly,
+		ProxyPath:          "/proxy/" + entry.profileID,
+		IssuedAt:           entry.issuedAt,
+		ExpiresAt:          expPtr,
+	}, true
 }
 
 // RevokeLease immediately invalidates an active lease token.
@@ -485,6 +557,10 @@ func (g *Gateway) authorize(ctx context.Context, profileID, tok string) (store.M
 	if !ok || entry.profileID != profileID || subtle.ConstantTimeCompare([]byte(entry.token), []byte(tok)) != 1 {
 		return store.ModelProfile{}, "", false
 	}
+	if !entry.expiresAt.IsZero() && time.Now().UTC().After(entry.expiresAt) {
+		g.RevokeLease(tok)
+		return store.ModelProfile{}, "", false
+	}
 	prof, err := g.store.GetProfile(ctx, profileID)
 	if err != nil || !prof.Enabled {
 		return store.ModelProfile{}, "", false
@@ -492,7 +568,11 @@ func (g *Gateway) authorize(ctx context.Context, profileID, tok string) (store.M
 	if prof.AuthHeader != store.AuthNone && prof.APIKey == "" {
 		return store.ModelProfile{}, "", false
 	}
-	return prof, entry.sessionID, true
+	usageSession := entry.taskScope
+	if usageSession == "" {
+		usageSession = entry.workspaceSessionID
+	}
+	return prof, usageSession, true
 }
 
 func splitProxyPath(path string) (profileID, rest string, ok bool) {

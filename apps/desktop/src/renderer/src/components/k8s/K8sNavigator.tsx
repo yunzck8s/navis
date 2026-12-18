@@ -38,10 +38,16 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { getClusterEnvTag, resolveClusterAccent } from "../../lib/k8sTheme";
+import {
+  getCategoryAccentVar,
+  getClusterEnvTag,
+  isProdCluster,
+  resolveClusterAccent,
+} from "../../lib/k8sTheme";
 import { cn } from "../../lib/utils";
 import { type K8sHelmSubTab, useK8sStore } from "../../store/useK8sStore";
 import { Accordion, Button, ConfirmDialog, IconButton, Tooltip } from "../ui";
+import { NavisIcon } from "../ui/NavisIcon";
 import { isRbacVerbAllowed } from "./ResourceActionMenu";
 import { ClusterStatusLed } from "./ResourceStatusBadge";
 
@@ -613,10 +619,15 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
   const showCustomResourcesSection =
     !normalizedNavQuery || showCrdDefinitions || crdGroups.length > 0;
   const activeEnvTag = activeCluster ? getClusterEnvTag(activeCluster) : null;
+  const activeClusterIsProd = isProdCluster(activeCluster);
 
   return (
     <div
       data-testid="k8s-navigator"
+      data-density="compact"
+      data-prod-cluster={
+        activeRailView === "cluster" && activeClusterIsProd ? "true" : undefined
+      }
       className={cn("flex min-h-0 flex-1 overflow-hidden", className)}
     >
       {/* Left Cluster Rail (w-[52px], zero scrollbars) */}
@@ -677,7 +688,10 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
           {railClusters.map((c) => {
             const isActive =
               activeRailView === "cluster" && c.id === activeClusterId;
-            const accent = resolveClusterAccent(c);
+            const clusterIsProd = isProdCluster(c);
+            const accent = clusterIsProd
+              ? "var(--sem-danger)"
+              : resolveClusterAccent(c);
             const label = c.alias || c.name;
             const statusText = CLUSTER_STATUS_LABELS[c.status] ?? c.status;
             const tooltipContent = (
@@ -746,12 +760,12 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                             c.status === "access_granted"
                               ? accent
                               : c.status === "connecting"
-                                ? "var(--warning)"
+                                ? "var(--sem-warning)"
                                 : c.status === "error" ||
                                     c.status === "offline" ||
                                     c.status === "access_denied"
-                                  ? "var(--danger)"
-                                  : "var(--text-muted)",
+                                  ? "var(--sem-danger)"
+                                  : "var(--ink-muted)",
                         }}
                       />
                     </span>
@@ -845,11 +859,11 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                   style={{
                     backgroundColor:
                       connectedCount > 0
-                        ? "var(--success-soft)"
+                        ? "var(--sem-success-soft)"
                         : "var(--bg-hover)",
                     color:
                       connectedCount > 0
-                        ? "var(--success)"
+                        ? "var(--sem-success)"
                         : "var(--text-secondary)",
                   }}
                 >
@@ -908,7 +922,7 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                       color: "var(--text-muted)",
                     }}
                   >
-                    点击右侧集群列表中的任意集群，即可将其固定至左侧栏并进入工作台。
+                    选择集群即可打开并固定到侧栏。
                   </div>
                 ) : (
                   <div className="space-y-1">
@@ -968,6 +982,15 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
           </div>
         ) : activeCluster ? (
           <>
+            {/* PROD cluster 2px safety danger top hairline indicator */}
+            {activeClusterIsProd && (
+              <div
+                data-testid="k8s-nav-prod-hairline"
+                aria-hidden="true"
+                className="h-[2px] w-full shrink-0"
+                style={{ backgroundColor: "var(--sem-danger)" }}
+              />
+            )}
             {/* Flat integrated active cluster header matching Cowork Sidebar */}
             <div
               className="flex items-center justify-between gap-1.5 border-b px-2.5 py-2"
@@ -992,7 +1015,7 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-1 pl-3.5">
                   <span
-                    className="truncate rounded px-1.5 py-0.5 font-mono text-[10px]"
+                    className="truncate rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums"
                     style={{
                       backgroundColor: "var(--bg-hover)",
                       color: "var(--text-secondary)",
@@ -1007,15 +1030,15 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                       style={{
                         backgroundColor:
                           activeEnvTag.tone === "danger"
-                            ? "var(--danger-soft)"
+                            ? "var(--sem-danger-soft)"
                             : activeEnvTag.tone === "warning"
-                              ? "var(--warning-soft)"
+                              ? "var(--sem-warning-soft)"
                               : "var(--bg-hover)",
                         color:
                           activeEnvTag.tone === "danger"
-                            ? "var(--danger)"
+                            ? "var(--sem-danger)"
                             : activeEnvTag.tone === "warning"
-                              ? "var(--warning)"
+                              ? "var(--sem-warning)"
                               : "var(--text-secondary)",
                       }}
                     >
@@ -1100,12 +1123,13 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
               </div>
             </div>
 
-            {/* Flat Monochrome Resource Tree matching Cowork Sidebar */}
+            {/* 4-Family Mineral Resource Tree */}
             <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-1.5 py-2">
               {showOverview && (
                 <NavLeafRow
                   icon={LayoutDashboard}
                   label="Overview"
+                  categoryColor={getCategoryAccentVar("overview")}
                   active={
                     activeTab?.type === "overview" &&
                     activeTab.clusterId === activeCluster.id
@@ -1118,6 +1142,7 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                 <NavLeafRow
                   icon={Server}
                   label="Nodes"
+                  categoryColor={getCategoryAccentVar("nodes")}
                   dimmed={nodesDimmed}
                   tooltip={nodesDimmed ? "缺少 list RBAC 权限" : undefined}
                   active={
@@ -1136,15 +1161,17 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                   ? true
                   : (expandedGroups[group.id] ?? false);
                 const GroupIcon = group.icon;
+                const groupColor = getCategoryAccentVar(group.id);
                 return (
                   <Accordion
                     key={group.id}
                     variant="nav"
                     title={group.label}
                     icon={
-                      <GroupIcon
-                        className="size-3.5"
-                        style={{ color: "var(--text-muted)" }}
+                      <NavisIcon
+                        icon={GroupIcon}
+                        scale="sm"
+                        style={{ color: groupColor }}
                       />
                     }
                     open={expanded}
@@ -1168,6 +1195,7 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                           key={leaf.id}
                           icon={leaf.icon}
                           label={leaf.label}
+                          categoryColor={groupColor}
                           dimmed={dimmed}
                           tooltip={dimmed ? "缺少 list RBAC 权限" : undefined}
                           active={isActive}
@@ -1183,6 +1211,7 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                 <NavLeafRow
                   icon={Layers}
                   label="Namespaces"
+                  categoryColor={getCategoryAccentVar("namespaces")}
                   dimmed={namespacesDimmed}
                   tooltip={namespacesDimmed ? "缺少 list RBAC 权限" : undefined}
                   active={
@@ -1204,6 +1233,7 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                 <NavLeafRow
                   icon={Activity}
                   label="Events"
+                  categoryColor={getCategoryAccentVar("events")}
                   dimmed={eventsDimmed}
                   tooltip={eventsDimmed ? "缺少 list RBAC 权限" : undefined}
                   active={
@@ -1223,9 +1253,10 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                   variant="nav"
                   title="Custom Resources"
                   icon={
-                    <Hexagon
-                      className="size-3.5"
-                      style={{ color: "var(--text-muted)" }}
+                    <NavisIcon
+                      icon={Hexagon}
+                      scale="sm"
+                      style={{ color: getCategoryAccentVar("crds") }}
                     />
                   }
                   badge={
@@ -1245,6 +1276,7 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                     <NavLeafRow
                       icon={Hexagon}
                       label="CRD Definitions"
+                      categoryColor={getCategoryAccentVar("crds")}
                       active={
                         activeTab?.type === "custom-resources" &&
                         activeTab.clusterId === activeCluster.id
@@ -1290,6 +1322,7 @@ export function K8sNavigator({ className }: K8sNavigatorProps) {
                                     key={crd.name}
                                     icon={Hexagon}
                                     label={crd.kind}
+                                    categoryColor={getCategoryAccentVar("crds")}
                                     dimmed={dimmed}
                                     tooltip={
                                       dimmed
@@ -1399,6 +1432,7 @@ interface NavLeafRowProps {
   icon: typeof Box;
   label: string;
   active: boolean;
+  categoryColor?: string;
   dimmed?: boolean;
   tooltip?: string;
   onClick: () => void;
@@ -1408,6 +1442,7 @@ function NavLeafRow({
   icon: Icon,
   label,
   active,
+  categoryColor,
   dimmed = false,
   tooltip,
   onClick,
@@ -1432,10 +1467,11 @@ function NavLeafRow({
       }
       title={tooltip || label}
     >
-      <Icon
-        className="size-3.5 shrink-0"
+      <NavisIcon
+        icon={Icon}
+        scale="sm"
         style={{
-          color: active ? "var(--text-primary)" : "var(--text-muted)",
+          color: active ? (categoryColor ?? "var(--text-primary)") : "var(--text-muted)",
         }}
       />
       <span className="truncate">{label}</span>

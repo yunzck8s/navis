@@ -13,19 +13,58 @@ import {
   type TurnStatusState,
 } from "./hooks";
 
-export function ClaudeStarburst({ spinning = false }: { spinning?: boolean }) {
+/**
+ * Geometric Navis bearing/compass status mark replacing legacy starburst.
+ * Uses only Navis semantic tokens (`--accent`, `--sem-warning`, `--ink-tertiary`).
+ */
+export function NavisBearingMark({
+  spinning = false,
+  blocked = false,
+  className,
+}: {
+  spinning?: boolean;
+  blocked?: boolean;
+  className?: string;
+}) {
+  const strokeColor = blocked ? "var(--sem-warning)" : "var(--accent)";
   return (
     <svg
       aria-hidden="true"
+      data-testid="navis-bearing-mark"
+      data-spinning={spinning ? "true" : "false"}
       viewBox="0 0 24 24"
       fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
-      strokeLinecap="round"
-      className={cn("size-3.5 shrink-0", spinning && "cds-starburst-active")}
-      style={{ color: "var(--claude)" }}
+      className={cn(
+        "size-3.5 shrink-0",
+        spinning && "cds-starburst-active",
+        className,
+      )}
+      style={{ color: strokeColor }}
     >
-      <path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5L4.2 16.5" />
+      {/* Outer compass bearing bezel */}
+      <circle
+        cx="12"
+        cy="12"
+        r="9"
+        stroke="var(--ink-tertiary)"
+        strokeOpacity="0.45"
+        strokeWidth="1.5"
+      />
+      {/* Cardinal bearing ticks */}
+      <path
+        d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+      />
+      {/* Precision compass diamond needle */}
+      <path
+        d="M12 6.2L14.1 12L12 17.8L9.9 12L12 6.2Z"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+      />
+      <circle cx="12" cy="12" r="1.4" fill="currentColor" />
     </svg>
   );
 }
@@ -33,6 +72,7 @@ export function ClaudeStarburst({ spinning = false }: { spinning?: boolean }) {
 export function StatusMark({ state }: { state: TurnStatusState }) {
   const marked = state === "pending" || state === "busy" || state === "blocked";
   const spinning = state === "pending" || state === "busy";
+  const blocked = state === "blocked";
   const [leaving, setLeaving] = useState(false);
   const prevMarkedRef = useRef(marked);
   const prevSpinningRef = useRef(spinning);
@@ -109,7 +149,10 @@ export function StatusMark({ state }: { state: TurnStatusState }) {
       className="relative order-first inline-flex h-[1lh] w-5 shrink-0 items-center justify-center overflow-hidden"
       style={{ marginInlineEnd: "6px" }}
     >
-      <ClaudeStarburst spinning={leaving ? prevSpinningRef.current : spinning} />
+      <NavisBearingMark
+        spinning={leaving ? prevSpinningRef.current : spinning}
+        blocked={blocked}
+      />
     </span>
   );
 }
@@ -133,7 +176,7 @@ export function DisclosureCaret({
         className,
       )}
       style={{
-        color: "var(--text-muted)",
+        color: "var(--ink-tertiary)",
         translate: besideText ? "0 0.5px" : undefined,
         pointerEvents: "none",
       }}
@@ -248,7 +291,7 @@ export function ElapsedCounter({ seconds }: { seconds?: number }) {
       aria-hidden="true"
       data-testid="turn-status-elapsed"
       className="shrink-0 text-[11.5px] tabular-nums"
-      style={{ color: "var(--text-muted)" }}
+      style={{ color: "var(--ink-tertiary)" }}
     >
       {formatElapsedCompact(seconds)}
     </span>

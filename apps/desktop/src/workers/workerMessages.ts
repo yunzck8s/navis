@@ -1,6 +1,8 @@
 import type {
   AgentModelConfig,
   ApprovalDecision,
+  ChannelBDecisionAction,
+  ContextSnapshot,
   CoworkEvent,
   ExecutionMode,
   FolderMount,
@@ -8,6 +10,8 @@ import type {
   ModelCapabilitySpec,
   ModelProtocol,
   PermissionMode,
+  QueuedMessageItem,
+  SessionTreeSnapshot,
   ThinkingEffortLevel,
   TranscriptSearchHit,
 } from "@navis/ipc-contract";
@@ -55,6 +59,9 @@ export type AgentWorkerInboundMessage =
       permissionMode: PermissionMode;
       thinkingEnabled: boolean;
       thinkingEffort: ThinkingEffortLevel;
+      readOnlySession?: boolean;
+      activeLeafId?: string | null;
+      skillPaths?: string[];
       systemPrompt: string;
       skillsPrompt: string;
       endpoint: LeasedModelEndpoint;
@@ -65,6 +72,7 @@ export type AgentWorkerInboundMessage =
     }
   | {
       type: "send_message";
+      summarizeTitle?: string;
       entryId?: string;
       sessionId: string;
       text: string;
@@ -82,13 +90,16 @@ export type AgentWorkerInboundMessage =
       attachments?: string[];
       interrupt?: boolean;
     }
-  | {
+    | {
       type: "regenerate_turn";
       entryId: string;
       history: TurnHistoryEntry[];
       sessionId: string;
       thinkingEnabled?: boolean;
       thinkingEffort?: ThinkingEffortLevel;
+      profileId?: string;
+      model?: string;
+      effort?: ThinkingEffortLevel;
       systemPrompt?: string;
     }
   | {
@@ -103,7 +114,7 @@ export type AgentWorkerInboundMessage =
       systemPrompt?: string;
     }
   | {
-      type: "stop_subagent";
+      type: "stop_subagent" | "stop_background_task";
       sessionId: string;
       taskId: string;
     }
@@ -145,7 +156,10 @@ export type AgentWorkerInboundMessage =
       type: "approval_decision";
       sessionId: string;
       approvalId: string;
+      action?: ChannelBDecisionAction;
       decision: ApprovalDecision;
+      revision?: number;
+      confirmToken?: string;
       reason?: string;
       updatedInput?: Record<string, unknown>;
     }
@@ -161,6 +175,83 @@ export type AgentWorkerInboundMessage =
       type: "compact_session";
       requestId: string;
       sessionId: string;
+      customInstructions?: string;
+    }
+  | {
+      type: "queue_followup";
+      itemId?: string;
+      requestId?: string;
+      sessionId: string;
+      text: string;
+      attachments?: string[];
+    }
+  | {
+      type: "dispatch_next_queued";
+      requestId: string;
+      sessionId: string;
+      expectedItemId: string;
+      turnId: string;
+    }
+  | {
+      type: "reorder_queue";
+      requestId: string;
+      sessionId: string;
+      orderedIds: string[];
+    }
+  | {
+      type: "update_queued";
+      requestId: string;
+      sessionId: string;
+      itemId: string;
+      text: string;
+      attachments?: string[];
+    }
+  | {
+      type: "promote_queued_to_steer";
+      requestId: string;
+      sessionId: string;
+      itemId: string;
+    }
+  | {
+      type: "resume_queue";
+      requestId: string;
+      sessionId: string;
+    }
+  | {
+      type: "remove_queued";
+      requestId: string;
+      sessionId: string;
+      itemId: string;
+    }
+  | {
+      type: "clear_queue";
+      requestId?: string;
+      sessionId: string;
+    }
+  | {
+      type: "get_context_snapshot";
+      requestId: string;
+      sessionId: string;
+    }
+  | {
+      type: "get_session_tree";
+      requestId: string;
+      sessionId: string;
+    }
+  | {
+      type: "navigate_branch";
+      requestId: string;
+      sessionId: string;
+      targetEntryId: string;
+    }
+  | {
+      type: "fork_session";
+      requestId: string;
+      sessionId: string;
+      fromEntryId: string;
+      targetSessionId: string;
+      targetWorkspaceDir: string;
+      title?: string;
     }
   | {
       type: "host_rpc_response";
@@ -177,6 +268,7 @@ export type AgentWorkerInboundMessage =
     };
 
 export type AgentWorkerOutboundMessage =
+  | { type: "background_task"; task: import("@navis/ipc-contract").BackgroundTask }
   | {
       type: "steer_result";
       requestId: string;
@@ -197,8 +289,58 @@ export type AgentWorkerOutboundMessage =
       message?: string;
     }
   | {
+      type: "dispatch_next_queued_result";
+      requestId: string;
+      sessionId: string;
+      ok: boolean;
+      reason?: string;
+      error?: string;
+    }
+  | {
+      type: "queue_mutation_result";
+      requestId: string;
+      sessionId: string;
+      ok: boolean;
+      code?: string;
+      error?: string;
+      items?: QueuedMessageItem[];
+    }
+  | {
+      type: "context_snapshot_result";
+      requestId: string;
+      sessionId: string;
+      snapshot: ContextSnapshot;
+    }
+  | {
+      type: "session_tree_result";
+      requestId: string;
+      sessionId: string;
+      tree: SessionTreeSnapshot;
+    }
+  | {
+      type: "navigate_branch_result";
+      requestId: string;
+      sessionId: string;
+      ok: boolean;
+      activeLeafId?: string | null;
+      cancelled?: boolean;
+      code?: string;
+      error?: string;
+    }
+  | {
+      type: "fork_session_result";
+      requestId: string;
+      sessionId: string;
+      ok: boolean;
+      targetSessionId?: string;
+      activeLeafId?: string | null;
+      code?: string;
+      error?: string;
+    }
+  | {
       /** Worker -> Main 单向请求（由 host_rpc_response 回复）：
-       *  - acquire_model_lease: 为跨供应商子 Agent 申请独立 256-bit Lease Token
+       *  - acquire_model_lease / acquire_mcp_lease / revoke_task_scope_leases: 租约生命周期管理
+       *  - cancel_mcp_approval_by_invocation: R07 显式按 (taskScope, invocationId) 取消 Go 审批等待器
        *  - mcp_rpc: 转发给内部 CoworkHostTools 或 mcpRuntimeWorker 外部 MCP
        *  - vm_exec / vm_fs_read / vm_fs_write / vm_spawn / vm_kill: 经 Main VmClient 路由至 guestd -> fsguard
        */
@@ -207,6 +349,9 @@ export type AgentWorkerOutboundMessage =
       sessionId: string;
       method:
         | "acquire_model_lease"
+        | "acquire_mcp_lease"
+        | "revoke_task_scope_leases"
+        | "cancel_mcp_approval_by_invocation"
         | "mcp_rpc"
         | "vm_exec"
         | "vm_fs_read"

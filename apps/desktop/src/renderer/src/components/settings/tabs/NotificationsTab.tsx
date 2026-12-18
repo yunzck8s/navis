@@ -49,7 +49,6 @@ export function NotificationsTab({
       >
         <SettingsRow
           title="启用桌面通知"
-          description="总开关：关闭后不会弹出任何系统横幅通知。"
           control={
             <ToggleSwitch
               checked={appSettings.notificationsEnabled}
@@ -63,7 +62,7 @@ export function NotificationsTab({
 
         <SettingsRow
           title="回复完成时"
-          description="后台运行的 Cowork 会话完成本轮回复或报错中止时提醒。"
+          description="后台任务完成或出错时提醒。"
           control={
             <ToggleSwitch
               checked={
@@ -99,7 +98,7 @@ export function NotificationsTab({
 
         <SettingsRow
           title="定时任务执行时"
-          description="当本地定时计划自动触发并创建任务会话时发送通知。"
+          description="定时任务启动时提醒。"
           control={
             <ToggleSwitch
               checked={
@@ -119,7 +118,6 @@ export function NotificationsTab({
       <SettingsSection title="提醒方式">
         <SettingsRow
           title="通知提示音"
-          description="弹出桌面通知时是否播放系统默认提示音。"
           control={
             <SettingsSegmentedControl<NotificationSound>
               value={appSettings.notificationSound}

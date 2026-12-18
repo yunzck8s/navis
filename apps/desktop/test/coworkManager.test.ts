@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { CoworkEvent } from "@navis/ipc-contract";
+import {
+  DecideApprovalRequestSchema,
+  type CoworkEvent,
+  type DecideApprovalRequest,
+  type DecideApprovalResult,
+} from "@navis/ipc-contract";
 import { afterEach, describe, expect, it } from "vitest";
 import { CoworkManager } from "../src/main/coworkManager.js";
 import { isModelProfileConfigured } from "../src/main/modelPresets.js";
@@ -433,7 +438,7 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
         requestId: "rpc-spawn-1",
         sessionId: session.id,
         method: "vm_spawn",
-        params: { command: "bash", args: ["-lc", "echo hi"], cwd: `/sessions/${session.id}` },
+        params: { processId: "vm-proc-42", command: "bash", args: ["-lc", "echo hi"], cwd: `/sessions/${session.id}` },
       });
       await new Promise((r) => setTimeout(r, 25));
 
@@ -466,7 +471,6 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
       // 4. VmClient stdout/stderr/exit stream events forwarded to agentWorker as vm_proc_event
       mgr.handleVmEvent("stdout", { processId: "vm-proc-42", data: "hi\n" });
       mgr.handleVmEvent("stderr", { processId: "vm-proc-42", data: "warn\n" });
-      mgr.handleVmEvent("exit", { processId: "vm-proc-42", exitCode: 0 });
       expect(workerSent).toContainEqual({
         type: "vm_proc_event",
         processId: "vm-proc-42",
@@ -479,13 +483,6 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
         kind: "stderr",
         data: "warn\n",
       });
-      expect(workerSent).toContainEqual({
-        type: "vm_proc_event",
-        processId: "vm-proc-42",
-        kind: "exit",
-        exitCode: 0,
-      });
-
       workerListener?.({
         type: "host_rpc_request",
         requestId: "rpc-kill-1",
@@ -495,6 +492,26 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
       });
       await new Promise((r) => setTimeout(r, 15));
       expect(callOrder).toContain("vm.kill:vm-proc-42");
+      mgr.handleVmEvent("exit", { processId: "vm-proc-42", exitCode: 0 });
+      expect(workerSent).toContainEqual({
+        type: "vm_proc_event",
+        processId: "vm-proc-42",
+        kind: "exit",
+        exitCode: 0,
+      });
+
+      const task = {
+        sessionId: session.id, taskId: "bg", command: "echo hi", startedAt: new Date().toISOString(),
+        status: "running" as const, output: "hi",
+      };
+      workerListener?.({ type: "background_task", task });
+      expect(mgr.listBackgroundTasks()).toEqual([task]);
+      expect(mgr.listBackgroundTasks("other")).toEqual([]);
+      expect(mgr.stopBackgroundTask({ sessionId: "other", taskId: "bg" })).toEqual({ ok: false });
+      expect(mgr.stopBackgroundTask({ sessionId: session.id, taskId: "bg" })).toEqual({ ok: true });
+      expect(workerSent).toContainEqual({ type: "stop_background_task", sessionId: session.id, taskId: "bg" });
+      workerListener?.({ type: "background_task", task: { ...task, status: "stopped" } });
+      expect(mgr.stopBackgroundTask({ sessionId: session.id, taskId: "bg" })).toEqual({ ok: false });
 
       // 5. upgrade_rwd approval order: vmClient.mountPath(rwd) -> worker.update_mounts(rwd) -> worker.approval_decision
       callOrder.length = 0;
@@ -545,6 +562,16 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
             e.approval.kind === "upgrade_rwd",
         ),
       ).toBe(true);
+
+      const fsCard = mgr.listPendingApprovals().approvals.find(
+        (a) => a.toolName === "fsguard",
+      );
+      expect(fsCard).toBeDefined();
+      await mgr.decideApproval({ approvalId: fsCard!.id, decision: "deny" });
+      expect(events.filter(
+        (e) => e.type === "approval.resolved" && e.approvalId === fsCard!.id,
+      )).toMatchObject([{ outcome: "rejected", sessionId: session.id }]);
+      expect(mgr.getSession(session.id)?.pendingApprovals).toBe(0);
 
       // 7. deleteSession revokes ALL issued leases (main + cross-provider subagent)
       await mgr.deleteSession(session.id);
@@ -765,6 +792,7 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
       expect(startMsg).toBeDefined();
       if (startMsg?.type === "start_or_update_session") {
         expect(startMsg.executionMode).toBe("local");
+        expect(mgr.getSession("cw-legacy-1")?.executionMode).toBe("local");
         expect(startMsg.endpoint.leaseToken).toBe("navis-local-no-key");
         expect(startMsg.legacyTimelineSeed).toEqual([
           { role: "user", text: "Earlier question" },
@@ -798,6 +826,22 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
             m.endpoint.leaseToken === "navis-local-no-key",
         ),
       ).toBe(true);
+
+      // A title can arrive after navigation or manual editing.
+      const task = await mgr.createSession();
+      await mgr.sendMessage({ sessionId: task.id, text: "请帮我检查 Pod 经常重启的问题" });
+      const firstTurn = workerSent.at(-1);
+      expect(firstTurn).toMatchObject({ type: "send_message", summarizeTitle: "检查 Pod 经常重启的问题" });
+      const titleEvent = {
+        type: "session.title" as const, sessionId: task.id, timestamp: new Date().toISOString(),
+        previousTitle: "检查 Pod 经常重启的问题", title: "排查 Pod 重启",
+      };
+      workerListener?.({ type: "event", event: titleEvent });
+      expect(mgr.getSession(task.id)?.title).toBe("排查 Pod 重启");
+      mgr.renameSession(task.id, "集群巡检");
+      workerListener?.({ type: "event", event: { ...titleEvent, previousTitle: "排查 Pod 重启" } });
+      expect(mgr.getSession(task.id)?.title).toBe("集群巡检");
+      expect(JSON.parse(fs.readFileSync(path.join(task.workspaceDir, "session.json"), "utf8")).title).toBe("集群巡检");
 
       // Approval & dialog localization
       workerListener?.({
@@ -867,6 +911,8 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
     });
 
     let startVmCalled = 0;
+    const vmSetup: unknown[] = [];
+    let workerExit: (() => void) | undefined;
     const workerSent2: AgentWorkerInboundMessage[] = [];
     const startableVmClient = {
       isConnected: () => true,
@@ -892,6 +938,10 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
         startVmCalled += 1;
         return startableVmClient.getStatus();
       },
+      execInVm: async (params: unknown) => {
+        vmSetup.push(params);
+        return { exitCode: 0, timedOut: false };
+      },
       mountPath: async () => ({ ok: true }),
       killInVm: async () => undefined,
       dispose: () => undefined,
@@ -905,6 +955,7 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
       agentWorker: {
         postMessage: (m) => workerSent2.push(m),
         onMessage: () => undefined,
+        onExit: (exit) => { workerExit = exit; },
       },
       broadcastEvent: () => undefined,
     });
@@ -913,10 +964,23 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
       const res2 = await mgr2.sendMessage({ sessionId: s2.id, text: "Run in VM" });
       expect(res2.ok).toBe(true);
       expect(startVmCalled).toBe(1);
+      expect(vmSetup).toEqual([expect.objectContaining({
+        command: "mkdir",
+        cwd: "/sessions",
+        args: ["-p", "--", `/sessions/${s2.id}/uploads`, `/sessions/${s2.id}/outputs`],
+      })]);
       const start2 = workerSent2.find((m) => m.type === "start_or_update_session");
       expect(
         start2?.type === "start_or_update_session" ? start2.executionMode : null,
       ).toBe("vm");
+      workerExit!();
+      expect(mgr2.getSession(s2.id)?.timeline.at(-1)).toMatchObject({
+        kind: "turn_done", status: "failed", isError: true,
+      });
+      expect(mgr2.getSession(s2.id)?.status).toBe("error");
+      const afterExit = await mgr2.sendMessage({ sessionId: s2.id, text: "Retry" });
+      expect(afterExit.ok).toBe(false);
+      expect(workerSent2.filter((m) => m.type === "send_message")).toHaveLength(1);
     } finally {
       mgr2.dispose();
       opsDaemon2.stop();
@@ -967,12 +1031,14 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
       try {
         const emptySess = await mgr.createSession();
         expect(emptySess.profileId).toBe("");
+        expect(mgr.listSessions()).toHaveLength(0);
 
         const res = await mgr.sendMessage({
           sessionId: emptySess.id,
           text: "你好",
         });
         expect(res.ok).toBe(false);
+        expect(mgr.listSessions()[0].title).toBe("你好");
         const errEvt = events.find(
           (e) => e.type === "error" && e.code === "NO_CONFIGURED_MODEL",
         );
@@ -1378,6 +1444,807 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
       expect(delStored?.kind).toBe("upgrade_rwd");
     } finally {
       mgr.dispose();
+      opsDaemon.stop();
+      vmClient.dispose();
+    }
+  });
+
+  it("R03: registers root session identity before any model/MCP lease, preserves parent readOnly on child leases, and fails closed on registration error", async () => {
+    const base = mkTemp();
+    const dataDir = path.join(base, "data");
+    const opsDaemon = new OpsDaemonClient(dataDir);
+    await opsDaemon.saveProfile({
+      id: "deepseek",
+      name: "DeepSeek",
+      track: "api-key",
+      provider: "deepseek",
+      protocol: "anthropic",
+      baseUrl: "https://api.deepseek.com/anthropic",
+      model: "deepseek-chat",
+      authHeader: "bearer",
+      apiKey: "sk-unit-r03-secret",
+    });
+
+    const callTrace: string[] = [];
+    let failRegistrationError: Error | null = null;
+    Object.defineProperty(opsDaemon, "isConnected", {
+      configurable: true,
+      get: () => true,
+    });
+    opsDaemon.registerSessionIdentity = async (req) => {
+      callTrace.push(
+        `register:${req.id}:ro=${String(Boolean(req.readOnly))}:${req.workspaceDir}`,
+      );
+      if (failRegistrationError) {
+        throw failRegistrationError;
+      }
+      return {
+        id: req.id,
+        workspaceDir: req.workspaceDir,
+        readOnly: Boolean(req.readOnly),
+      };
+    };
+    opsDaemon.createProxyLease = async (sid, profileId, _mode, opts) => {
+      callTrace.push(
+        `lease:${sid}:${profileId}:scope=${opts?.taskScope ?? sid}:ro=${String(Boolean(opts?.readOnly))}`,
+      );
+      const tok = `tok-${profileId}-${callTrace.length}`;
+      return {
+        leaseToken: tok,
+        proxyBaseUrl: `http://127.0.0.1:18080/proxy/${profileId}`,
+        mcpUrl: "http://127.0.0.1:18080/mcp",
+        mcpToken: tok,
+      };
+    };
+    opsDaemon.createMcpLease = async (sid, _mode, opts) => {
+      callTrace.push(
+        `mcpLease:${sid}:scope=${opts?.taskScope ?? sid}:ro=${String(Boolean(opts?.readOnly))}`,
+      );
+      return {
+        url: "http://127.0.0.1:18080/mcp",
+        token: `mcp-tok-${callTrace.length}`,
+      };
+    };
+
+    const vmClient = new VmClient({
+      pipePath: "\\\\.\\pipe\\navis-nonexistent-r03-unit-pipe",
+      bundleDir: path.join(base, "missing"),
+      stateFilePath: path.join(dataDir, "vm-state.json"),
+    });
+    const skillLoader = new SkillLoader({
+      skillsDirs: [path.join(base, "no-skills")],
+    });
+
+    const events: CoworkEvent[] = [];
+    const workerSent: AgentWorkerInboundMessage[] = [];
+    let workerListener: ((msg: AgentWorkerOutboundMessage) => void) | undefined;
+
+    const mgr = new CoworkManager({
+      dataDir,
+      opsDaemon,
+      vmClient,
+      skillLoader,
+      agentWorker: {
+        postMessage: (m) => workerSent.push(m),
+        onMessage: (h) => {
+          workerListener = h;
+        },
+      },
+      broadcastEvent: (ev) => events.push(ev),
+    });
+
+    try {
+      const parent = await mgr.createSession({
+        title: "Normal Parent",
+        profileId: "deepseek",
+      });
+      callTrace.length = 0;
+
+      const sendOk = await mgr.sendMessage({
+        sessionId: parent.id,
+        text: "Start turn",
+      });
+      expect(sendOk.ok).toBe(true);
+      expect(callTrace[0]).toMatch(new RegExp(`^register:${parent.id}:ro=false:`));
+      expect(callTrace[1]).toBe(`lease:${parent.id}:deepseek:scope=${parent.id}:ro=false`);
+      expect(
+        workerSent.filter((m) => m.type === "start_or_update_session"),
+      ).toHaveLength(1);
+
+      // Child read-only lease registers parent with ro=false, mints child lease with ro=true
+      callTrace.length = 0;
+      workerListener?.({
+        type: "host_rpc_request",
+        requestId: "rpc-ro-child-1",
+        sessionId: parent.id,
+        method: "acquire_model_lease",
+        params: {
+          profileId: "deepseek",
+          taskScope: `${parent.id}:explore-1`,
+          readOnly: true,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(callTrace[0]).toMatch(new RegExp(`^register:${parent.id}:ro=false:`));
+      expect(callTrace[1]).toBe(
+        `lease:${parent.id}:deepseek:scope=${parent.id}:explore-1:ro=true`,
+      );
+      expect(mgr.isSessionReadOnly(parent.id)).toBe(false);
+
+      // Registration failure -> fail-closed with explicit error & 0 worker start messages
+      const failingSess = await mgr.createSession({
+        title: "Will Fail Registration",
+        profileId: "deepseek",
+      });
+      workerSent.length = 0;
+      failRegistrationError = new Error(
+        `根会话身份登记失败（${failingSess.id}）：daemon HTTP 500`,
+      );
+      const failRes = await mgr.sendMessage({
+        sessionId: failingSess.id,
+        text: "Should fail closed",
+      });
+      expect(failRes.ok).toBe(false);
+      expect(failRes.error).toContain("daemon HTTP 500");
+      expect(
+        workerSent.filter((m) => m.type === "start_or_update_session"),
+      ).toHaveLength(0);
+      expect(
+        events.some(
+          (e) =>
+            e.type === "error" &&
+            e.sessionId === failingSess.id &&
+            e.code === "SESSION_IDENTITY_REGISTRATION_FAILED" &&
+            e.message.includes("daemon HTTP 500"),
+        ),
+      ).toBe(true);
+    } finally {
+      mgr.dispose();
+      opsDaemon.stop();
+      vmClient.dispose();
+    }
+  });
+
+  it("enforces R06 Main IPC boundary validation, non-optimistic Channel B retention, in-place approval.updated, and authoritative approval.resolved", async () => {
+    const base = mkTemp();
+    const dataDir = path.join(base, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const opsDaemon = new OpsDaemonClient(dataDir);
+    const mcpDecideCalls: Array<{ id: string; decision: string }> = [];
+    opsDaemon.decideMcpApproval = async (id, decision) => {
+      mcpDecideCalls.push({ id, decision });
+      return true;
+    };
+    const vmClient = new VmClient({
+      pipePath: "\\\\.\\pipe\\navis-nonexistent-r06-pipe",
+      bundleDir: path.join(base, "bundle"),
+      stateFilePath: path.join(dataDir, "vm-state.json"),
+    });
+    const skillLoader = new SkillLoader({
+      skillsDirs: [path.join(base, "no-skills")],
+    });
+
+    const workerSent: AgentWorkerInboundMessage[] = [];
+    const events: CoworkEvent[] = [];
+    let workerListener: ((msg: AgentWorkerOutboundMessage) => void) | undefined;
+
+    const mgr = new CoworkManager({
+      dataDir,
+      opsDaemon,
+      vmClient,
+      skillLoader,
+      agentWorker: {
+        postMessage: (m) => workerSent.push(m),
+        onMessage: (h) => {
+          workerListener = h;
+        },
+      },
+      broadcastEvent: (ev) => events.push(ev),
+    });
+
+    // Exact replica of `ipcHandlers.ts` `EIPC_CHANNELS.approval.decide` boundary
+    const invokeApprovalDecideIpc = async (
+      raw: unknown,
+    ): Promise<DecideApprovalResult> => {
+      const parsed = DecideApprovalRequestSchema.safeParse(raw);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          error: parsed.error.issues[0]?.message ?? "validation_error",
+          code: "validation_error",
+          retained: true,
+        };
+      }
+      return mgr.decideApproval(parsed.data);
+    };
+
+    try {
+      const session = await mgr.createSession({ title: "R06 IPC Boundary" });
+      const now = new Date().toISOString();
+
+      // Seed a tool call + versioned Channel B pending approval (revision=1, confirmToken="tok-v1")
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "tool.call",
+          sessionId: session.id,
+          timestamp: now,
+          toolId: "tc-r06-1",
+          toolName: "Bash",
+          input: { command: "echo safe" },
+        },
+      });
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "approval.requested",
+          sessionId: session.id,
+          timestamp: now,
+          approval: {
+            id: "apr-chb-r06-1",
+            sessionId: session.id,
+            requestId: "req-r06-1",
+            toolCallId: "tc-r06-1",
+            kind: "can_use_tool",
+            toolName: "Bash",
+            title: "Run Bash",
+            summary: "echo safe",
+            input: { command: "echo safe" },
+            originalInput: { command: "echo safe" },
+            riskLevel: "medium",
+            revision: 1,
+            confirmToken: "tok-v1",
+            editableInput: true,
+            requiresReconfirmation: false,
+            createdAt: now,
+          },
+        },
+      });
+
+      // Seed a Channel A (`mcp_mutating`) approval to verify `updatedInput` hard rejection
+      mgr.registerExternalMcpApproval({
+        id: "apr-cha-r06-1",
+        sessionId: session.id,
+        requestId: "req-cha-1",
+        kind: "mcp_mutating",
+        toolName: "k8s_scale_deployment",
+        title: "Scale deployment",
+        summary: "Scale api to 3",
+        input: { replicas: 3 },
+        riskLevel: "high",
+        editableInput: false,
+        createdAt: now,
+      });
+
+      // Seed a Channel C (`upgrade_rwd`) approval to verify `updatedInput` hard rejection
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "approval.requested",
+          sessionId: session.id,
+          timestamp: now,
+          approval: {
+            id: "apr-chc-r06-1",
+            sessionId: session.id,
+            requestId: "req-chc-1",
+            kind: "upgrade_rwd",
+            toolName: "fsguard",
+            title: "Upgrade RWD",
+            summary: "Allow delete",
+            input: { path: "/sessions/x/mnt/a.txt" },
+            riskLevel: "high",
+            editableInput: false,
+            createdAt: now,
+          },
+        },
+      });
+
+      expect(mgr.listPendingApprovals().approvals).toHaveLength(3);
+
+      // --- Part A: Invalid inputs MUST fail, NOT forward to Worker/opsDaemon, and RETAIN pendingApprovals ---
+      const invalidPayloads: Array<{ label: string; payload: unknown }> = [
+        {
+          label: "missing decision",
+          payload: {
+            approvalId: "apr-chb-r06-1",
+            action: "approve",
+            revision: 1,
+            confirmToken: "tok-v1",
+          },
+        },
+        {
+          label: "bogus decision",
+          payload: {
+            approvalId: "apr-chb-r06-1",
+            action: "approve",
+            decision: "bogus",
+            revision: 1,
+            confirmToken: "tok-v1",
+          },
+        },
+        {
+          label: "contradictory decision=allow + allowAlways=true",
+          payload: {
+            approvalId: "apr-chb-r06-1",
+            action: "approve",
+            decision: "allow",
+            allowAlways: true,
+            revision: 1,
+            confirmToken: "tok-v1",
+          },
+        },
+        {
+          label: "stale revision",
+          payload: {
+            approvalId: "apr-chb-r06-1",
+            action: "approve",
+            decision: "allow",
+            revision: 99,
+            confirmToken: "tok-v1",
+          },
+        },
+        {
+          label: "wrong confirmToken",
+          payload: {
+            approvalId: "apr-chb-r06-1",
+            action: "approve",
+            decision: "allow",
+            revision: 1,
+            confirmToken: "tok-wrong",
+          },
+        },
+        {
+          label: "approve with updatedInput",
+          payload: {
+            approvalId: "apr-chb-r06-1",
+            action: "approve",
+            decision: "allow",
+            revision: 1,
+            confirmToken: "tok-v1",
+            updatedInput: { command: "rm -rf /" },
+          },
+        },
+        {
+          label: "edit_and_approve with allow_always",
+          payload: {
+            approvalId: "apr-chb-r06-1",
+            action: "edit_and_approve",
+            decision: "allow_always",
+            revision: 1,
+            confirmToken: "tok-v1",
+            updatedInput: { command: "echo edited" },
+          },
+        },
+        {
+          label: "Channel A updatedInput disallowed",
+          payload: {
+            approvalId: "apr-cha-r06-1",
+            decision: "allow",
+            updatedInput: { replicas: 99 },
+          },
+        },
+        {
+          label: "Channel C updatedInput disallowed",
+          payload: {
+            approvalId: "apr-chc-r06-1",
+            decision: "upgrade_rwd",
+            updatedInput: { path: "/etc/passwd" },
+          },
+        },
+      ];
+
+      for (const { label, payload } of invalidPayloads) {
+        // Test via IPC schema boundary
+        const ipcRes = await invokeApprovalDecideIpc(payload);
+        expect(ipcRes.ok, `IPC should reject: ${label}`).toBe(false);
+        expect(ipcRes.retained, `IPC should retain card: ${label}`).toBe(true);
+
+        // Also test direct coworkManager.decideApproval defense-in-depth (bypassing Zod)
+        const directRes = await mgr.decideApproval(
+          payload as DecideApprovalRequest,
+        );
+        expect(directRes.ok, `Manager should reject: ${label}`).toBe(false);
+        expect(directRes.retained, `Manager should retain card: ${label}`).toBe(
+          true,
+        );
+      }
+
+      expect(workerSent.filter((m) => m.type === "approval_decision")).toHaveLength(0);
+      expect(mcpDecideCalls).toHaveLength(0);
+      expect(mgr.listPendingApprovals().approvals).toHaveLength(3);
+
+      // --- Part B: Valid `edit_and_approve` forwards intact ONCE & retains card until authoritative event ---
+      const editRes = await invokeApprovalDecideIpc({
+        approvalId: "apr-chb-r06-1",
+        action: "edit_and_approve",
+        decision: "allow",
+        revision: 1,
+        confirmToken: "tok-v1",
+        updatedInput: { command: "echo upgraded && ls" },
+      });
+      expect(editRes).toEqual({ ok: true, retained: true });
+      // Card is STILL retained in Main pendingApprovals (no optimistic deletion!)
+      expect(
+        mgr.listPendingApprovals().approvals.some((a) => a.id === "apr-chb-r06-1"),
+      ).toBe(true);
+
+      // Duplicate concurrent submission on same (approvalId, revision=1) MUST be rejected & NOT forwarded again!
+      const dupRes = await invokeApprovalDecideIpc({
+        approvalId: "apr-chb-r06-1",
+        action: "edit_and_approve",
+        decision: "allow",
+        revision: 1,
+        confirmToken: "tok-v1",
+        updatedInput: { command: "echo upgraded && ls" },
+      });
+      expect(dupRes.ok).toBe(false);
+      expect(dupRes.code).toBe("DUPLICATE_INFLIGHT_DECISION");
+      expect(dupRes.retained).toBe(true);
+
+      const forwardedAfterEdit = workerSent.filter(
+        (m) => m.type === "approval_decision",
+      );
+      expect(forwardedAfterEdit).toHaveLength(1);
+      expect(forwardedAfterEdit[0]).toEqual({
+        type: "approval_decision",
+        sessionId: session.id,
+        approvalId: "apr-chb-r06-1",
+        action: "edit_and_approve",
+        decision: "allow",
+        revision: 1,
+        confirmToken: "tok-v1",
+        updatedInput: { command: "echo upgraded && ls" },
+      });
+      expect("allowAlways" in forwardedAfterEdit[0]).toBe(false);
+
+      // --- Part B2: Worker emits `approval.updated(validation_error)` (rev 1 unchanged, unlocks retry, retains card) ---
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "approval.updated",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          approvalId: "apr-chb-r06-1",
+          toolCallId: "tc-r06-1",
+          revision: 1,
+          confirmToken: "tok-v1",
+          status: "validation_error",
+          validationError: "命令参数包含非法片段，请修改后重试",
+        },
+      });
+      const errCard = mgr
+        .listPendingApprovals()
+        .approvals.find((a) => a.id === "apr-chb-r06-1");
+      expect(errCard).toMatchObject({
+        revision: 1,
+        confirmToken: "tok-v1",
+        validationError: "命令参数包含非法片段，请修改后重试",
+      });
+
+      // Retry at same rev 1 after `validation_error` is now accepted and forwarded once
+      const retryEditRes = await invokeApprovalDecideIpc({
+        approvalId: "apr-chb-r06-1",
+        action: "edit_and_approve",
+        decision: "allow",
+        revision: 1,
+        confirmToken: "tok-v1",
+        updatedInput: { command: "echo upgraded && ls" },
+      });
+      expect(retryEditRes).toEqual({ ok: true, retained: true });
+      expect(
+        workerSent.filter((m) => m.type === "approval_decision"),
+      ).toHaveLength(2);
+
+      // --- Part C: Worker emits `approval.updated(reconfirm_required)` (rev 2 + rotated token) ---
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "approval.updated",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          approvalId: "apr-chb-r06-1",
+          toolCallId: "tc-r06-1",
+          revision: 2,
+          confirmToken: "tok-v2",
+          status: "reconfirm_required",
+          riskLevel: "high",
+          input: { command: "echo upgraded && ls" },
+          originalInput: { command: "echo safe" },
+          editableInput: true,
+          requiresReconfirmation: true,
+        },
+      });
+
+      const updatedCard = mgr
+        .listPendingApprovals()
+        .approvals.find((a) => a.id === "apr-chb-r06-1");
+      expect(updatedCard).toMatchObject({
+        revision: 2,
+        confirmToken: "tok-v2",
+        riskLevel: "high",
+        requiresReconfirmation: true,
+      });
+
+      // Stale rev 1 OR plain `approve` during reconfirmation MUST be rejected & retained
+      const staleAfterUpdate = await invokeApprovalDecideIpc({
+        approvalId: "apr-chb-r06-1",
+        action: "approve",
+        decision: "allow",
+        revision: 1,
+        confirmToken: "tok-v1",
+      });
+      expect(staleAfterUpdate.ok).toBe(false);
+      expect(staleAfterUpdate.code).toBe("stale_revision");
+
+      const plainApproveDuringReconfirm = await invokeApprovalDecideIpc({
+        approvalId: "apr-chb-r06-1",
+        action: "approve",
+        decision: "allow",
+        revision: 2,
+        confirmToken: "tok-v2",
+      });
+      expect(plainApproveDuringReconfirm.ok).toBe(false);
+      expect(plainApproveDuringReconfirm.code).toBe("reconfirm_required");
+      expect(
+        workerSent.filter((m) => m.type === "approval_decision"),
+      ).toHaveLength(2);
+
+      // Valid `reconfirm` at rev 2 + tok-v2 arrives intact at Worker strictly once!
+      const reconfirmRes = await invokeApprovalDecideIpc({
+        approvalId: "apr-chb-r06-1",
+        action: "reconfirm",
+        decision: "allow",
+        revision: 2,
+        confirmToken: "tok-v2",
+      });
+      expect(reconfirmRes).toEqual({ ok: true, retained: true });
+      const forwardedAfterReconfirm = workerSent.filter(
+        (m) => m.type === "approval_decision",
+      );
+      expect(forwardedAfterReconfirm).toHaveLength(3);
+      expect(forwardedAfterReconfirm[2]).toEqual({
+        type: "approval_decision",
+        sessionId: session.id,
+        approvalId: "apr-chb-r06-1",
+        action: "reconfirm",
+        decision: "allow",
+        revision: 2,
+        confirmToken: "tok-v2",
+      });
+      // Still retained until authoritative `approval.resolved`
+      expect(
+        mgr.listPendingApprovals().approvals.some((a) => a.id === "apr-chb-r06-1"),
+      ).toBe(true);
+
+      // --- Part D: Authoritative `approval.resolved` removes retained Channel B card ---
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "approval.resolved",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          approvalId: "apr-chb-r06-1",
+          toolCallId: "tc-r06-1",
+          outcome: "approved",
+          edited: true,
+        },
+      });
+      expect(
+        mgr.listPendingApprovals().approvals.some((a) => a.id === "apr-chb-r06-1"),
+      ).toBe(false);
+
+      // Also verify direct Channel B `approve` (non-reconfirm) + authoritative `approval.resolved(rejected)`
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "approval.requested",
+          sessionId: session.id,
+          timestamp: now,
+          approval: {
+            id: "apr-chb-r06-2",
+            sessionId: session.id,
+            requestId: "req-r06-2",
+            toolCallId: "tc-r06-1",
+            kind: "can_use_tool",
+            toolName: "Bash",
+            title: "Run Bash 2",
+            summary: "git status",
+            input: { command: "git status" },
+            riskLevel: "medium",
+            revision: 1,
+            confirmToken: "tok-2-v1",
+            editableInput: true,
+            requiresReconfirmation: false,
+            createdAt: now,
+          },
+        },
+      });
+      const approveRes = await invokeApprovalDecideIpc({
+        approvalId: "apr-chb-r06-2",
+        action: "approve",
+        decision: "allow_always",
+        revision: 1,
+        confirmToken: "tok-2-v1",
+      });
+      expect(approveRes).toEqual({ ok: true, retained: true });
+      expect(workerSent.at(-1)).toEqual({
+        type: "approval_decision",
+        sessionId: session.id,
+        approvalId: "apr-chb-r06-2",
+        action: "approve",
+        decision: "allow_always",
+        revision: 1,
+        confirmToken: "tok-2-v1",
+      });
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "approval.resolved",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          approvalId: "apr-chb-r06-2",
+          toolCallId: "tc-r06-1",
+          outcome: "rejected",
+          reason: "cancelled by policy",
+        },
+      });
+      expect(
+        mgr.listPendingApprovals().approvals.some((a) => a.id === "apr-chb-r06-2"),
+      ).toBe(false);
+      const toolEntry = mgr
+        .getSession(session.id)
+        ?.timeline.find((e) => e.kind === "tool" && e.toolId === "tc-r06-1");
+      expect(toolEntry?.kind === "tool" ? toolEntry.status : null).toBe(
+        "denied",
+      );
+    } finally {
+      mgr.dispose();
+      opsDaemon.stop();
+      vmClient.dispose();
+    }
+  });
+
+  it("persists activeLeafId & readOnlySession across restarts, forwards cancel_mcp_approval_by_invocation host RPC, and cleans up failed fork workspaces", async () => {
+    const base = mkTemp();
+    const dataDir = path.join(base, "data");
+    const opsDaemon = new OpsDaemonClient(dataDir);
+    const cancelCalls: Array<{
+      taskScope: string;
+      invocationId: string;
+      reason?: string;
+    }> = [];
+    opsDaemon.cancelApprovalByInvocation = async (req) => {
+      cancelCalls.push({
+        taskScope: req.taskScope,
+        invocationId: req.invocationId,
+        reason: req.reason,
+      });
+      return { cancelled: true, approvalId: "apr-cancelled-1", status: "cancelled" };
+    };
+
+    const vmClient = new VmClient({
+      pipePath: "\\\\.\\pipe\\navis-nonexistent-restart-pipe",
+      bundleDir: path.join(base, "bundle"),
+      stateFilePath: path.join(dataDir, "vm-state.json"),
+    });
+    const skillLoader = new SkillLoader({
+      skillsDirs: [path.join(base, "no-skills")],
+    });
+    const workerSent: AgentWorkerInboundMessage[] = [];
+    let workerListener: ((msg: AgentWorkerOutboundMessage) => void) | undefined;
+    let lastFailedForkDir = "";
+
+    const mgr1 = new CoworkManager({
+      dataDir,
+      opsDaemon,
+      vmClient,
+      skillLoader,
+      agentWorker: {
+        postMessage: (m) => {
+          workerSent.push(m);
+          if (m.type === "fork_session") {
+            lastFailedForkDir = m.targetWorkspaceDir;
+            queueMicrotask(() => {
+              workerListener?.({
+                type: "fork_session_result",
+                requestId: m.requestId,
+                sessionId: m.sessionId,
+                ok: false,
+                code: "ENTRY_NOT_FOUND",
+                error: "Entry does not exist",
+              });
+            });
+          }
+        },
+        onMessage: (h) => {
+          workerListener = h;
+        },
+      },
+      broadcastEvent: () => undefined,
+    });
+
+    let sessionId = "";
+    try {
+      const session = await mgr1.createSession({
+        title: "Persist Leaf & Cancel RPC",
+        readOnlySession: true,
+      });
+      sessionId = session.id;
+
+      // session.tree.updated persists activeLeafId into session.json
+      workerListener?.({
+        type: "event",
+        event: {
+          type: "session.tree.updated",
+          sessionId: session.id,
+          timestamp: new Date().toISOString(),
+          activeLeafId: "leaf-persist-restart-7",
+          branchCount: 1,
+        },
+      });
+
+      // host_rpc_request cancel_mcp_approval_by_invocation routes to opsDaemon
+      workerListener?.({
+        type: "host_rpc_request",
+        requestId: "rpc-cancel-inv-1",
+        sessionId: session.id,
+        method: "cancel_mcp_approval_by_invocation",
+        params: {
+          taskScope: `${session.id}:sub-1`,
+          invocationId: "inv-uuid-42",
+          reason: "stop_task",
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(cancelCalls).toEqual([
+        {
+          taskScope: `${session.id}:sub-1`,
+          invocationId: "inv-uuid-42",
+          reason: "stop_task",
+        },
+      ]);
+      const cancelReply = workerSent.find(
+        (m) =>
+          m.type === "host_rpc_response" && m.requestId === "rpc-cancel-inv-1",
+      );
+      expect(cancelReply?.type === "host_rpc_response" && cancelReply.result).toEqual({
+        cancelled: true,
+        approvalId: "apr-cancelled-1",
+        status: "cancelled",
+      });
+
+      // Failed fork cleans up its allocated targetWorkspaceDir cleanly
+      const failFork = await mgr1.forkSession({
+        sessionId: session.id,
+        fromEntryId: "missing-entry",
+      });
+      expect(failFork).toEqual({
+        ok: false,
+        code: "ENTRY_NOT_FOUND",
+        error: "Entry does not exist",
+      });
+      expect(lastFailedForkDir).toBeTruthy();
+      expect(fs.existsSync(lastFailedForkDir)).toBe(false);
+    } finally {
+      mgr1.dispose();
+    }
+
+    // Reopen CoworkManager from disk -> restores activeLeafId & immutable readOnlySession!
+    const mgr2 = new CoworkManager({
+      dataDir,
+      opsDaemon,
+      vmClient,
+      skillLoader,
+      broadcastEvent: () => undefined,
+    });
+    try {
+      const reopened = mgr2.getSession(sessionId);
+      expect(reopened?.activeLeafId).toBe("leaf-persist-restart-7");
+      expect(reopened?.readOnlySession).toBe(true);
+      expect(mgr2.isSessionReadOnly(sessionId)).toBe(true);
+    } finally {
+      mgr2.dispose();
       opsDaemon.stop();
       vmClient.dispose();
     }

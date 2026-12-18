@@ -173,7 +173,7 @@ function getUtilizationBarColor(
 ): string {
   if (pct >= 90) return "var(--danger)";
   if (pct >= 75) return "var(--warning)";
-  return metric === "memory" ? "var(--claude)" : "var(--accent)";
+  return metric === "memory" ? "var(--ws-cowork)" : "var(--accent)";
 }
 
 type TopMetricMode = "cpu" | "memory";
@@ -872,7 +872,7 @@ export function ClusterOverview({
               }}
             >
               <div
-                className="h-full rounded-full transition-all duration-300"
+                className="h-full rounded-full transition-[width] duration-300"
                 style={{
                   width: `${cpuPct}%`,
                   backgroundColor: getUtilizationBarColor(cpuPct, "cpu"),
@@ -926,11 +926,11 @@ export function ClusterOverview({
               className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full"
               style={{
                 backgroundColor:
-                  "color-mix(in srgb, var(--claude) 12%, var(--bg-code))",
+                  "color-mix(in srgb, var(--ws-cowork) 12%, var(--bg-code))",
               }}
             >
               <div
-                className="h-full rounded-full transition-all duration-300"
+                className="h-full rounded-full transition-[width] duration-300"
                 style={{
                   width: `${memPct}%`,
                   backgroundColor: getUtilizationBarColor(memPct, "memory"),
@@ -1193,7 +1193,7 @@ export function ClusterOverview({
                       style={{ backgroundColor: "var(--bg-code)" }}
                     >
                       <div
-                        className="h-full rounded-full transition-all duration-300"
+                        className="h-full rounded-full transition-[width] duration-300"
                         style={{
                           width: `${healthPct}%`,
                           backgroundColor: healthBarColor,
@@ -1224,7 +1224,7 @@ export function ClusterOverview({
               ) : (
                 <HardDrive
                   className="size-4"
-                  style={{ color: "var(--claude)" }}
+                  style={{ color: "var(--ws-cowork)" }}
                 />
               )}
               <span
@@ -1343,17 +1343,17 @@ export function ClusterOverview({
                                 backgroundColor:
                                   topMetric === "cpu"
                                     ? "color-mix(in srgb, var(--accent) 12%, var(--bg-code))"
-                                    : "color-mix(in srgb, var(--claude) 12%, var(--bg-code))",
+                                    : "color-mix(in srgb, var(--ws-cowork) 12%, var(--bg-code))",
                               }}
                             >
                               <div
-                                className="h-full rounded-full transition-all duration-300"
+                                className="h-full rounded-full transition-[width] duration-300"
                                 style={{
                                   width: `${pct}%`,
                                   background:
                                     topMetric === "cpu"
                                       ? "linear-gradient(90deg, color-mix(in srgb, var(--accent) 72%, transparent), var(--accent))"
-                                      : "linear-gradient(90deg, color-mix(in srgb, var(--claude) 72%, transparent), var(--claude))",
+                                      : "linear-gradient(90deg, color-mix(in srgb, var(--ws-cowork) 72%, transparent), var(--ws-cowork))",
                                 }}
                               />
                             </div>
@@ -1454,17 +1454,17 @@ export function ClusterOverview({
                                 backgroundColor:
                                   topMetric === "cpu"
                                     ? "color-mix(in srgb, var(--accent) 12%, var(--bg-code))"
-                                    : "color-mix(in srgb, var(--claude) 12%, var(--bg-code))",
+                                    : "color-mix(in srgb, var(--ws-cowork) 12%, var(--bg-code))",
                               }}
                             >
                               <div
-                                className="h-full rounded-full transition-all duration-300"
+                                className="h-full rounded-full transition-[width] duration-300"
                                 style={{
                                   width: `${pct}%`,
                                   background:
                                     topMetric === "cpu"
                                       ? "linear-gradient(90deg, color-mix(in srgb, var(--accent) 72%, transparent), var(--accent))"
-                                      : "linear-gradient(90deg, color-mix(in srgb, var(--claude) 72%, transparent), var(--claude))",
+                                      : "linear-gradient(90deg, color-mix(in srgb, var(--ws-cowork) 72%, transparent), var(--ws-cowork))",
                                 }}
                               />
                             </div>

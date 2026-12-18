@@ -8,6 +8,7 @@
       "packages/ipc-contract/src/**",
       "packages/ipc-contract/test/**",
       "scripts/**",
+      "!scripts/verify-design-specs.mjs",
       "!**/node_modules",
       "!**/dist",
       "!**/out"

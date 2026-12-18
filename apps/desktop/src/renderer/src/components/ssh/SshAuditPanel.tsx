@@ -329,8 +329,8 @@ export function SshAuditPanel({ open, onClose, hostId }: SshAuditPanelProps) {
                           style={
                             isMcp
                               ? {
-                                  backgroundColor: "var(--claude-soft)",
-                                  color: "var(--claude)",
+                                  backgroundColor: "var(--ws-cowork-soft)",
+                                  color: "var(--ws-cowork)",
                                 }
                               : {
                                   backgroundColor: "var(--bg-hover)",

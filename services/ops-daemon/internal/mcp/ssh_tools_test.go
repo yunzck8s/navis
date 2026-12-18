@@ -204,7 +204,12 @@ func setupSSHMCPTestEnv(t *testing.T) (*mcp.Server, *store.Store, *policy.Approv
 	t.Cleanup(mon.Close)
 	procs := sshmonitor.NewProcessManager(runner)
 
-	srv := mcp.New("0.2.0", "mcp-secret", t.TempDir(), st, gate, mcp.WithSSH(mcp.SSHServices{
+	wsDir := t.TempDir()
+	if err := st.RegisterSessionIdentity(context.Background(), "sess-ssh", wsDir, false); err != nil {
+		t.Fatalf("RegisterSessionIdentity: %v", err)
+	}
+
+	srv := mcp.New("0.2.0", "mcp-secret", wsDir, st, gate, mcp.WithSSH(mcp.SSHServices{
 		Store:     st,
 		SFTP:      sftpSvc,
 		Monitor:   mon,

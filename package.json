@@ -1,7 +1,7 @@
 {
   "name": "navis-workspace",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.0.1",
   "description": "Navis Cowork AI Desktop monorepo (Electron + React 19 + Rust napi-rs + Go Services)",
   "workspaces": [
     "packages/ipc-contract",
@@ -28,6 +28,7 @@
     "check:go-fresh": "node scripts/build-go.mjs --check-fresh",
     "check:skills": "node skills/validate-skills.mjs",
     "check:fuses": "npm run fuses:check --workspace=@navis/desktop",
+    "check:guards": "node scripts/check-pi-and-design-guards.mjs",
     "check": "node scripts/run-check.mjs",
     "inspect:session": "node scripts/inspect-latest-session.mjs",
     "sync:claude-ref": "node scripts/sync-claude-ref.mjs"

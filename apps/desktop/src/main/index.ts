@@ -7,6 +7,7 @@ import {
   dialog,
   net,
   protocol,
+  session,
   utilityProcess,
   type UtilityProcess,
 } from "electron";
@@ -22,6 +23,11 @@ import { registerAllEipcHandlers } from "./ipcHandlers.js";
 import { K8sBridge } from "./k8sBridge.js";
 import { LocalPtyManager } from "./localPtyManager.js";
 import { OpsDaemonClient } from "./opsDaemonClient.js";
+import {
+  PHASE0_SMOKE_SWITCH,
+  preparePhase0SmokeSession,
+  runPhase0PackagedSmoke,
+} from "./phase0Smoke.js";
 import { SettingsStore } from "./settingsStore.js";
 import { SkillLoader } from "./skillLoader.js";
 import { SshBridge } from "./sshBridge.js";
@@ -30,6 +36,7 @@ import {
   StorageManager,
 } from "./storageManager.js";
 import { getDefaultVmBundleDir, VmClient } from "./vmClient.js";
+import { buildMinimalAgentWorkerEnv } from "../shared/workerEnv.js";
 import type {
   PtyWorkerInboundMessage,
   PtyWorkerOutboundMessage,
@@ -81,13 +88,22 @@ const spawnedWorkers: UtilityProcess[] = [];
 function wrapUtilityProcess<TIn, TOut>(
   workerRelPath: string,
   serviceName: string,
+  options?: { env?: Record<string, string> },
 ): WorkerPortLike<TIn, TOut> | undefined {
   const fullPath = path.join(mainDir, workerRelPath);
   if (!fs.existsSync(fullPath)) {
     console.warn(`[navis:main] Worker script not found: ${fullPath}`);
     return undefined;
   }
-  const proc = utilityProcess.fork(fullPath, [], { serviceName });
+  const env =
+    options?.env ??
+    (serviceName === "navis-agent-runtime"
+      ? buildMinimalAgentWorkerEnv(process.env)
+      : undefined);
+  const proc = utilityProcess.fork(fullPath, [], {
+    serviceName,
+    ...(env ? { env } : {}),
+  });
   spawnedWorkers.push(proc);
   return {
     postMessage: (msg) => proc.postMessage(msg),
@@ -153,9 +169,14 @@ function createMainWindow(): { win: BrowserWindow; material: "mica" | "vibrancy"
     show: false,
     frame: false,
     titleBarStyle: "hidden",
-    backgroundColor: isWin || isMac ? "#00000000" : "#1a1917",
+    backgroundColor: isWin || isMac ? "#00000000" : "#161513",
     ...(isWin ? { backgroundMaterial: "mica" as const } : {}),
-    ...(isMac ? { vibrancy: "sidebar" as const } : {}),
+    ...(isMac
+      ? {
+          vibrancy: "sidebar" as const,
+          trafficLightPosition: { x: 14, y: 12 },
+        }
+      : {}),
     webPreferences: {
       preload: path.join(mainDir, "../preload/index.cjs"),
       sandbox: true,
@@ -250,13 +271,26 @@ if (!gotSingleInstanceLock) {
       `app ready (isPackaged=${String(app.isPackaged)}, dataDir=${dataDir}, vmBundleDir=${initialPaths.vmBundleDir})`,
     );
 
+    const isPhase0Smoke = app.commandLine.hasSwitch(PHASE0_SMOKE_SWITCH);
+    const smokeUncaughtExceptions: string[] = [];
+    const smokeUnhandledRejections: string[] = [];
+    const smokeRenderProcessGone: string[] = [];
+    const smokeRendererConsoleErrors: string[] = [];
+
     process.on("uncaughtException", (err) => {
-      devLogger.log("main:uncaughtException", err.stack || err.message);
+      const msg = err.stack || err.message;
+      devLogger.log("main:uncaughtException", msg);
+      if (isPhase0Smoke) {
+        smokeUncaughtExceptions.push(msg);
+      }
     });
     process.on("unhandledRejection", (reason) => {
       const msg =
         reason instanceof Error ? reason.stack || reason.message : String(reason);
       devLogger.log("main:unhandledRejection", msg);
+      if (isPhase0Smoke) {
+        smokeUnhandledRejections.push(msg);
+      }
     });
 
     settingsStore = new SettingsStore(dataDir);
@@ -296,7 +330,27 @@ if (!gotSingleInstanceLock) {
     const agentWorker = wrapUtilityProcess<
       AgentWorkerInboundMessage,
       AgentWorkerOutboundMessage
-    >("workers/agentRuntimeWorker.js", "navis-agent-runtime");
+    >("workers/agentRuntimeWorker.js", "navis-agent-runtime", {
+      env: buildMinimalAgentWorkerEnv(process.env),
+    });
+    // The synthetic Pi probe uses a separate entry point. Also require the
+    // production utility process to finish loading its own dependency graph.
+    const agentReady = isPhase0Smoke && agentWorker
+      ? new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), 15_000);
+          timer.unref();
+          agentWorker.onMessage((msg) => {
+            if (msg.type === "ready") {
+              clearTimeout(timer);
+              resolve(true);
+            }
+          });
+          agentWorker.onExit?.(() => {
+            clearTimeout(timer);
+            resolve(false);
+          });
+        })
+      : Promise.resolve(false);
 
     const mcpWorker = wrapUtilityProcess<
       McpWorkerInboundMessage,
@@ -461,11 +515,20 @@ if (!gotSingleInstanceLock) {
       windowMaterial: material,
     });
 
+    const smokeNetworkTracker = isPhase0Smoke
+      ? preparePhase0SmokeSession(session.defaultSession)
+      : null;
+
     const { win } = createMainWindow();
     mainWindow = win;
     desktopIntegration.attachWindowCloseHandler(
       win,
       () => settingsStore?.get() ?? initialSettings,
+    );
+    desktopIntegration.attachWindowMaterialSync(
+      win,
+      () => settingsStore?.get() ?? initialSettings,
+      material,
     );
     win.once("ready-to-show", () => {
       if (settingsStore && desktopIntegration) {
@@ -477,18 +540,59 @@ if (!gotSingleInstanceLock) {
     });
     win.webContents.on("console-message", (event) => {
       if (event.level === "warning" || event.level === "error") {
-        devLogger.log(
-          "renderer",
-          `level=${event.level} ${event.sourceId}:${event.lineNumber} ${event.message}`,
-        );
+        const line = `level=${event.level} ${event.sourceId}:${event.lineNumber} ${event.message}`;
+        devLogger.log("renderer", line);
+        if (isPhase0Smoke && event.level === "error") {
+          smokeRendererConsoleErrors.push(line);
+        }
       }
     });
     win.webContents.on("render-process-gone", (_ev, details) => {
-      devLogger.log(
-        "renderer",
-        `render-process-gone reason=${details.reason} exitCode=${details.exitCode}`,
-      );
+      const line = `render-process-gone reason=${details.reason} exitCode=${details.exitCode}`;
+      devLogger.log("renderer", line);
+      if (isPhase0Smoke) {
+        smokeRenderProcessGone.push(line);
+      }
     });
+
+    if (isPhase0Smoke && smokeNetworkTracker) {
+      win.webContents.once("did-finish-load", () => {
+        void runPhase0PackagedSmoke({
+          agentReady,
+          mainWindow: win,
+          mainDir,
+          opsDaemon,
+          networkTracker: smokeNetworkTracker,
+          uncaughtExceptions: smokeUncaughtExceptions,
+          unhandledRejections: smokeUnhandledRejections,
+          renderProcessGone: smokeRenderProcessGone,
+          rendererConsoleErrors: smokeRendererConsoleErrors,
+        })
+          .then((report) => {
+            desktopIntegration?.markQuitting();
+            desktopIntegration?.dispose();
+            k8sBridge?.dispose();
+            sshBridge?.dispose();
+            localPtyManager?.dispose();
+            coworkManager?.dispose();
+            opsDaemon?.stop();
+            vmClient?.dispose();
+            for (const w of spawnedWorkers) {
+              try {
+                w.kill();
+              } catch {
+                // ignore
+              }
+            }
+            app.exit(report.passed ? 0 : 1);
+          })
+          .catch((err) => {
+            console.error("[navis:phase0-smoke] Fatal smoke error:", err);
+            opsDaemon?.stop();
+            app.exit(1);
+          });
+      });
+    }
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -498,6 +602,11 @@ if (!gotSingleInstanceLock) {
           desktopIntegration.attachWindowCloseHandler(
             nextWin,
             () => settingsStore?.get() ?? initialSettings,
+          );
+          desktopIntegration.attachWindowMaterialSync(
+            nextWin,
+            () => settingsStore?.get() ?? initialSettings,
+            material,
           );
         }
       } else {
@@ -516,7 +625,20 @@ if (!gotSingleInstanceLock) {
     }
   });
 
-  app.on("before-quit", () => {
+  let draining = false;
+  let drained = false;
+  app.on("before-quit", (event) => {
+    if (!drained && (draining || coworkManager?.listBackgroundTasks().some((task) => task.status === "running"))) {
+      event.preventDefault();
+      if (!draining && coworkManager) {
+        draining = true;
+        void coworkManager.drainBackgroundTasks().finally(() => {
+          drained = true;
+          app.quit();
+        });
+      }
+      return;
+    }
     desktopIntegration?.markQuitting();
     desktopIntegration?.dispose();
     k8sBridge?.dispose();

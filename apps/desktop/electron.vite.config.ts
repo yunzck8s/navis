@@ -17,6 +17,14 @@ export default defineConfig({
       outDir: "out/main",
       externalizeDeps: {
         exclude: ["@navis/ipc-contract"],
+        include: [
+          "@earendil-works/pi-coding-agent",
+          "@earendil-works/pi-agent-core",
+          "@earendil-works/pi-ai",
+          "@earendil-works/pi-mcp",
+          "@silvia-odwyer/photon-node",
+          "pdfjs-dist",
+        ],
       },
       rollupOptions: {
         input: {
@@ -40,6 +48,10 @@ export default defineConfig({
           "workers/ptyHostWorker": resolve(
             __dirname,
             "src/workers/ptyHostWorker.ts",
+          ),
+          "workers/piSmokeWorker": resolve(
+            __dirname,
+            "src/workers/piSmokeWorker.ts",
           ),
         },
         output: {
@@ -73,6 +85,7 @@ export default defineConfig({
     },
   },
   renderer: {
+    base: "./",
     root: resolve(__dirname, "src/renderer"),
     resolve: {
       alias: {
@@ -86,6 +99,7 @@ export default defineConfig({
     plugins: [react(), tailwindcss()],
     build: {
       outDir: resolve(__dirname, "out/renderer"),
+      assetsInlineLimit: 0,
       rollupOptions: {
         input: {
           index: resolve(__dirname, "src/renderer/index.html"),

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { type SshZmodemOfferEvent, sshWsClient } from "../../lib/sshWsClient";
-import { useToastStore } from "../../store/useToastStore";
 import { Button, ConfirmDialog } from "../ui";
 import { formatBytes } from "./SshSftpHelpers";
 
@@ -31,9 +31,8 @@ export function SshZmodemDialog() {
       return { ok: false, error: "请选择用于保存 ZMODEM 接收文件的本地目录" };
     }
     sshWsClient.decideZmodem(current.offerId, "accept", targetDir);
-    useToastStore.getState().push({
-      tone: "info",
-      title: "已开始接收 ZMODEM 文件",
+    navisToast.info("已开始接收 ZMODEM 文件", {
+      id: `navis:ssh:zmodem:${current.offerId}`,
       description: `${current.fileName} → ${targetDir}`,
     });
     shiftQueue(current.offerId);

@@ -1,9 +1,19 @@
 import { AlertCircle, X } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import type * as React from "react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import {
+  backdropVariants,
+  dialogPanelVariants,
+} from "../../lib/motion/variants";
 import { cn } from "../../lib/utils";
 import { Button, type ButtonVariant } from "./Button";
+import { NavisIcon } from "./NavisIcon";
+
+const supportsExitPresence =
+  typeof Element !== "undefined" &&
+  typeof Element.prototype.animate === "function";
 
 export type FormDialogResult = void | { ok?: boolean; error?: string };
 
@@ -26,7 +36,7 @@ export interface FormDialogProps {
 
 /**
  * Shared form modal with hairline header, scrollable body, inline error banner,
- * async submit lock, and Escape/backdrop close guards.
+ * async submit lock, Motion sheet transitions, and Escape/backdrop close guards.
  */
 export function FormDialog({
   open,
@@ -126,33 +136,47 @@ export function FormDialog({
     [pending, submitDisabled, onSubmit, onClose],
   );
 
-  if (!open || typeof document === "undefined") {
+  if (typeof document === "undefined") {
     return null;
   }
 
   const displayError = externalError ?? internalError;
 
-  return createPortal(
-    <div
-      className="cds-dialog-backdrop fixed inset-0 z-[80] flex items-center justify-center p-4"
+  const dialogNode = open ? (
+    <motion.div
+      key="form-dialog-backdrop"
+      variants={backdropVariants}
+      initial="initial"
+      animate="animate"
+      exit="exit"
+      className="fixed inset-0 z-[80] flex items-center justify-center p-4"
+      style={{
+        backgroundColor: "var(--bg-scrim)",
+        backdropFilter: "blur(3px)",
+      }}
       onMouseDown={(e) => {
         if (!pending && e.target === e.currentTarget) {
           onClose();
         }
       }}
     >
-      <div
+      <motion.div
         ref={panelRef}
+        variants={dialogPanelVariants}
+        initial="initial"
+        animate="animate"
+        exit="exit"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         className={cn(
-          "cds-dialog-panel flex max-h-[85vh] w-full flex-col overflow-hidden rounded-2xl",
+          "flex max-h-[85vh] w-full flex-col overflow-hidden rounded-2xl border border-[var(--border-default)]",
           maxWidthClass,
         )}
         style={{
           backgroundColor: "var(--bg-elevated)",
-          color: "var(--text-primary)",
+          color: "var(--ink-primary)",
+          boxShadow: "var(--shadow-lg), var(--specular-popover)",
         }}
       >
         <form
@@ -175,7 +199,7 @@ export function FormDialog({
               {subtitle && (
                 <p
                   className="mt-0.5 text-[12px] leading-snug"
-                  style={{ color: "var(--text-secondary)" }}
+                  style={{ color: "var(--ink-secondary)" }}
                 >
                   {subtitle}
                 </p>
@@ -187,9 +211,9 @@ export function FormDialog({
               onClick={onClose}
               aria-label="关闭对话框"
               className="cds-ghost-btn rounded-lg p-1"
-              style={{ color: "var(--text-muted)" }}
+              style={{ color: "var(--ink-tertiary)" }}
             >
-              <X className="size-4" aria-hidden="true" />
+              <NavisIcon icon={X} scale="md" />
             </button>
           </div>
 
@@ -209,16 +233,12 @@ export function FormDialog({
                 data-testid="form-dialog-error"
                 className="flex items-start gap-2 rounded-xl px-3 py-2 text-[12px]"
                 style={{
-                  backgroundColor: "var(--danger-soft)",
-                  color: "var(--danger)",
-                  border:
-                    "1px solid color-mix(in srgb, var(--danger) 28%, transparent)",
+                  backgroundColor: "var(--sem-danger-soft)",
+                  color: "var(--sem-danger)",
+                  border: "1px solid var(--sem-danger-border)",
                 }}
               >
-                <AlertCircle
-                  className="mt-0.5 size-3.5 shrink-0"
-                  aria-hidden="true"
-                />
+                <NavisIcon icon={AlertCircle} scale="sm" className="mt-0.5" />
                 <span className="min-w-0 flex-1 break-words">
                   {displayError}
                 </span>
@@ -249,8 +269,20 @@ export function FormDialog({
             </div>
           </div>
         </form>
-      </div>
-    </div>,
+      </motion.div>
+    </motion.div>
+  ) : null;
+
+  if (!supportsExitPresence && !open) {
+    return null;
+  }
+
+  return createPortal(
+    supportsExitPresence ? (
+      <AnimatePresence>{dialogNode}</AnimatePresence>
+    ) : (
+      dialogNode
+    ),
     document.body,
   );
 }

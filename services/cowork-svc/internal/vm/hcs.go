@@ -1,18 +1,18 @@
 package vm
 
 import (
+	"github.com/Microsoft/go-winio/pkg/guid"
 	"github.com/yunzck8s/navis/services/pkg/vmproto"
 )
 
 // ComputeSystemHandle is an opaque handle to a Windows HCS compute system.
 type ComputeSystemHandle uintptr
 
-// HCSClient abstracts Windows Host Compute Service (vmcompute.dll) operations so
-// production code invokes real vmcompute.dll while unit tests run without booting
-// a live Hyper-V Utility VM.
+// HCSClient abstracts Windows Host Compute Service operations.
 type HCSClient interface {
 	CreateComputeSystem(id string, configJSON string) (ComputeSystemHandle, error)
 	OpenComputeSystem(id string) (ComputeSystemHandle, error)
+	RuntimeID(handle ComputeSystemHandle) (guid.GUID, error)
 	StartComputeSystem(handle ComputeSystemHandle) error
 	ShutdownComputeSystem(handle ComputeSystemHandle, optionsJSON string) error
 	TerminateComputeSystem(handle ComputeSystemHandle, optionsJSON string) error

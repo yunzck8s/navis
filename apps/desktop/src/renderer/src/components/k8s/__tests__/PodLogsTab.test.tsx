@@ -9,8 +9,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { navisToast } from "../../../lib/feedback/toast";
 import { type K8sLogsHandlers, type K8sLogsSubscribeOptions, k8sWsClient } from "../../../lib/k8sWsClient";
-import { useToastStore } from "../../../store/useToastStore";
 import { PodLogsTab, parseAnsiSegments } from "../PodLogsTab";
 
 describe("PodLogsTab", () => {
@@ -25,7 +25,7 @@ describe("PodLogsTab", () => {
 
   beforeEach(() => {
     capturedSubs = [];
-    useToastStore.getState().clear();
+    navisToast.dismiss();
     origNavis = (window as unknown as { navis?: unknown }).navis;
     (window as unknown as { navis: unknown }).navis = {
       k8s: {
@@ -101,7 +101,7 @@ describe("PodLogsTab", () => {
 
   afterEach(() => {
     cleanup();
-    useToastStore.getState().clear();
+    navisToast.dismiss();
     (window as unknown as { navis?: unknown }).navis = origNavis;
     HTMLElement.prototype.getBoundingClientRect = origGetBoundingClientRect;
     globalThis.ResizeObserver = origResizeObserver;

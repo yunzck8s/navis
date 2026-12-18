@@ -16,6 +16,18 @@ interface RawSkillManifestEntry {
 
 interface LoadedSkill extends SkillInfo {
   body: string;
+  skillMdPath?: string;
+  baseDir?: string;
+}
+
+export interface EnabledSkillEntry {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  entry: string;
+  skillMdPath: string;
+  baseDir: string;
 }
 
 interface LocalizedSkillMeta {
@@ -108,6 +120,7 @@ export class SkillLoader {
   private toggleStatePath?: string;
   private disabledIds = new Set<string>();
   private cache: LoadedSkill[] = [];
+  private activeSkillsRootDir: string | null = null;
 
   constructor(opts: { skillsDirs?: string[]; toggleStatePath?: string } = {}) {
     this.skillsDirs = opts.skillsDirs ?? [
@@ -137,8 +150,9 @@ export class SkillLoader {
         for (const item of list) {
           const id = item.id || item.name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
           const entryPath = path.resolve(dir, item.entry);
+          const hasEntryFile = fs.existsSync(entryPath);
           let body = item.description;
-          if (fs.existsSync(entryPath)) {
+          if (hasEntryFile) {
             body = stripFrontmatter(fs.readFileSync(entryPath, "utf8"));
           }
           const zh = BUNDLED_SKILL_ZH[id];
@@ -152,10 +166,14 @@ export class SkillLoader {
             enabled: !this.disabledIds.has(id),
             source: "bundled",
             body,
+            ...(hasEntryFile
+              ? { skillMdPath: entryPath, baseDir: path.dirname(entryPath) }
+              : {}),
           });
         }
 
         if (loaded.length > 0) {
+          this.activeSkillsRootDir = path.resolve(dir);
           this.cache = loaded;
           return this.listSkills();
         }
@@ -164,6 +182,7 @@ export class SkillLoader {
       }
     }
 
+    this.activeSkillsRootDir = null;
     this.cache = FALLBACK_SKILLS.map((s) => ({
       ...s,
       enabled: !this.disabledIds.has(s.id),
@@ -171,8 +190,18 @@ export class SkillLoader {
     return this.listSkills();
   }
 
+  private toSkillInfo(skill: LoadedSkill): SkillInfo {
+    const {
+      body: _body,
+      skillMdPath: _skillMdPath,
+      baseDir: _baseDir,
+      ...info
+    } = skill;
+    return info;
+  }
+
   listSkills(): SkillInfo[] {
-    return this.cache.map(({ body: _body, ...info }) => info);
+    return this.cache.map((s) => this.toSkillInfo(s));
   }
 
   toggleSkill(skillId: string, enabled: boolean): SkillInfo {
@@ -187,17 +216,82 @@ export class SkillLoader {
       this.disabledIds.add(skillId);
     }
     this.saveToggleState();
-    const { body: _body, ...info } = target;
-    return info;
+    return this.toSkillInfo(target);
   }
 
+  /**
+   * Resolves absolute `SKILL.md` paths for all currently enabled skills so Pi
+   * `DefaultResourceLoader` discovers and loads full `SKILL.md` files on demand
+   * without any static truncation.
+   */
+  resolveEnabledSkillPaths(): string[] {
+    const seen = new Set<string>();
+    const paths: string[] = [];
+    for (const s of this.cache) {
+      if (!s.enabled || !s.skillMdPath) continue;
+      if (!fs.existsSync(s.skillMdPath)) continue;
+      const resolved = path.resolve(s.skillMdPath);
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+      paths.push(resolved);
+    }
+    return paths;
+  }
+
+  getActiveSkillPaths(): string[] {
+    return this.resolveEnabledSkillPaths();
+  }
+
+  getActiveSkillEntries(): EnabledSkillEntry[] {
+    const entries: EnabledSkillEntry[] = [];
+    for (const s of this.cache) {
+      if (!s.enabled || !s.skillMdPath || !s.baseDir) continue;
+      if (!fs.existsSync(s.skillMdPath)) continue;
+      entries.push({
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        category: s.category,
+        entry: s.entry,
+        skillMdPath: path.resolve(s.skillMdPath),
+        baseDir: path.resolve(s.baseDir),
+      });
+    }
+    return entries;
+  }
+
+  getSkillsRootDir(): string | null {
+    return this.activeSkillsRootDir;
+  }
+
+  /**
+   * Builds a concise progressive-discovery index (name, category, description,
+   * and absolute `SKILL.md` path) for Pi / system metadata without dumping or
+   * truncating full skill bodies.
+   */
+  buildProgressiveSkillsIndex(): string {
+    const active = this.cache.filter((s) => s.enabled);
+    if (active.length === 0) return "";
+    const lines = active.map((s) => {
+      const loc = s.skillMdPath ? ` — \`${path.resolve(s.skillMdPath)}\`` : "";
+      return `- **${s.name}** (${s.category}): ${s.description}${loc}`;
+    });
+    return `## Available Navis Cowork Skills (Progressive Discovery)\n\n${lines.join("\n")}`;
+  }
+
+  /**
+   * Backward-compatible active skills prompt (e.g. for legacy runtime fallback)
+   * with the old 1,200-char truncation completely removed.
+   */
   buildActiveSkillsPrompt(): string {
     const active = this.cache.filter((s) => s.enabled);
     if (active.length === 0) return "";
-    const sections = active.map(
-      (s) =>
-        `### Skill: ${s.name} (${s.category})\n${s.description}\n${s.body.slice(0, 1200)}`,
-    );
+    const sections = active.map((s) => {
+      const pathLine = s.skillMdPath
+        ? `Location: ${path.resolve(s.skillMdPath)}\n`
+        : "";
+      return `### Skill: ${s.name} (${s.category})\n${pathLine}${s.description}\n${s.body}`;
+    });
     return `## Active Navis Cowork Skills\n\n${sections.join("\n\n")}`;
   }
 
@@ -205,6 +299,9 @@ export class SkillLoader {
     this.toggleStatePath = path.join(newDataDir, "skills-state.json");
     this.disabledIds.clear();
     this.loadToggleState();
+    for (const s of this.cache) {
+      s.enabled = !this.disabledIds.has(s.id);
+    }
     this.listSkills();
   }
 

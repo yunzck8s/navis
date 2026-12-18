@@ -18,6 +18,10 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import {
+  type NavisToastAction,
+  navisToast,
+} from "../../lib/feedback/toast";
 import { parseK8sError } from "../../lib/k8sError";
 import { getNavisApi } from "../../lib/navisClient";
 import { cn } from "../../lib/utils";
@@ -25,7 +29,6 @@ import {
   makeResourceMutationKey,
   useK8sStore,
 } from "../../store/useK8sStore";
-import { useToastStore } from "../../store/useToastStore";
 import { Button, ConfirmDialog, IconButton } from "../ui";
 
 type MonacoNamespace = typeof import("monaco-editor");
@@ -1168,20 +1171,19 @@ export function YamlEditorTab({
       transformYaml(rawOriginalYaml, sortKeys, showManagedFields),
     );
     setStatusBanner(null);
-    useToastStore.getState().push({
-      tone: "info",
-      title: "已还原 YAML 修改",
-      meta: `${clusterLabel} · ${namespace ? `${namespace}/` : ""}${name ?? "manifest"}`,
+    navisToast.info("已还原 YAML 修改", {
+      id: `navis:k8s:yaml:revert:${tabId}`,
+      description: `${clusterLabel} · ${namespace ? `${namespace}/` : ""}${name ?? "manifest"}`,
     });
   };
 
-  const buildApplyDiagnoseActions = useCallback(
+  const buildApplyDiagnoseAction = useCallback(
     (
       parsed: ReturnType<typeof parseK8sError>,
       resolvedKind: string,
       resolvedName: string,
       warningSummary: string,
-    ) => {
+    ): NavisToastAction => {
       const conflicts = diffModalData?.conflicts?.length
         ? diffModalData.conflicts
         : parsed.code === "CONFLICT" && parsed.details?.length
@@ -1192,31 +1194,28 @@ export function YamlEditorTab({
         (diffModalData && (diffModalData.beforeYaml || diffModalData.afterYaml)
           ? `--- before\n${diffModalData.beforeYaml}\n+++ after\n${diffModalData.afterYaml}`
           : undefined);
-      return [
-        {
-          label: "AI 诊断",
-          variant: "ai" as const,
-          onClick: () =>
-            void useK8sStore.getState().sendToCoworkDiagnosis({
-              clusterId,
-              clusterName: cluster?.alias || cluster?.name,
-              gvr,
-              kind: resolvedKind,
-              name: resolvedName,
-              namespace,
-              warningSummary,
-              triggerSource:
-                parsed.code === "CONFLICT" ? "yaml_conflict" : "mutation_error",
-              failedOperation: {
-                action: "apply_yaml",
-                errorCode: parsed.code,
-                errorMessage: parsed.message,
-                ...(conflicts ? { conflicts } : {}),
-                ...(ssaDiff ? { ssaDiff } : {}),
-              },
-            }),
-        },
-      ];
+      return {
+        label: "AI 诊断",
+        onClick: () =>
+          void useK8sStore.getState().sendToCoworkDiagnosis({
+            clusterId,
+            clusterName: cluster?.alias || cluster?.name,
+            gvr,
+            kind: resolvedKind,
+            name: resolvedName,
+            namespace,
+            warningSummary,
+            triggerSource:
+              parsed.code === "CONFLICT" ? "yaml_conflict" : "mutation_error",
+            failedOperation: {
+              action: "apply_yaml",
+              errorCode: parsed.code,
+              errorMessage: parsed.message,
+              ...(conflicts ? { conflicts } : {}),
+              ...(ssaDiff ? { ssaDiff } : {}),
+            },
+          }),
+      };
     },
     [
       cluster?.alias,
@@ -1253,12 +1252,10 @@ export function YamlEditorTab({
         type: "error",
         text: parsed.message,
       });
-      useToastStore.getState().push({
-        tone: "error",
-        title: parsed.title,
+      navisToast.error(parsed.title, {
+        id: `navis:k8s:apply:${clusterId}:${namespace ?? "_"}:${resolvedName}`,
         description: parsed.message,
-        meta: `${clusterLabel} · ${namespace ? `${namespace}/` : ""}${resolvedName}`,
-        actions: buildApplyDiagnoseActions(
+        action: buildApplyDiagnoseAction(
           parsed,
           resolvedKind,
           resolvedName,
@@ -1269,9 +1266,8 @@ export function YamlEditorTab({
       setPreviewingDiff(false);
     }
   }, [
-    buildApplyDiagnoseActions,
+    buildApplyDiagnoseAction,
     clusterId,
-    clusterLabel,
     fetchedKind,
     forceConflicts,
     kind,
@@ -1286,108 +1282,114 @@ export function YamlEditorTab({
 
   const handleApply = async (): Promise<{ ok: boolean; error?: string }> => {
     const k8sApi = getNavisApi().k8s;
-    const toast = useToastStore.getState();
     const resolvedName =
       extractYamlTopField(editorText, "name") || name || "manifest";
     const resolvedKind =
       extractYamlTopField(editorText, "kind") || fetchedKind || kind;
-    const meta = `${clusterLabel} · ${namespace ? `${namespace}/` : ""}${resolvedName}`;
+    const toastId = `navis:k8s:apply:${clusterId}:${namespace ?? "_"}:${resolvedName}`;
 
     if (!k8sApi?.applyYaml) {
       const msg = "YAML Apply 通道尚未就绪";
-      toast.push({ tone: "error", title: "应用 YAML 失败", description: msg, meta });
+      navisToast.error("应用 YAML 失败", { id: toastId, description: msg });
       return { ok: false, error: msg };
     }
 
     setApplying(true);
     setStatusBanner(null);
-    const toastId = toast.push({
-      tone: "loading",
-      title: `正在应用 ${resolvedKind}/${resolvedName}…`,
-      meta,
-    });
 
     try {
-      const result = await k8sApi.applyYaml({
-        clusterId,
-        yaml: editorText,
-        namespace,
-        fieldManager: "navis",
-        force: forceConflicts,
-      });
-      if (result.ok) {
-        const summary = result.appliedResources
-          .map((r) => `${r.kind}/${r.name} (${r.action ?? "updated"})`)
-          .join(", ");
-        const msg = summary ? `已应用: ${summary}` : "YAML 应用成功";
-        setStatusBanner({
-          type: "success",
-          text: msg,
-        });
-        setRawOriginalYaml(editorText);
-        setDiffModalData(null);
-        toast.update(toastId, {
-          tone: "success",
-          title: "YAML 应用成功",
-          description: summary || `${resolvedKind}/${resolvedName}`,
-          meta,
-        });
-
-        const store = useK8sStore.getState();
-        if (gvr && resolvedName) {
-          store.markResourceMutated(
-            undefined,
-            makeResourceMutationKey(clusterId, gvr, namespace, resolvedName),
-          );
-          void store.refreshResourceDetail({
+      const result = await navisToast.runAsync(
+        toastId,
+        `正在应用 ${resolvedKind}/${resolvedName}…`,
+        async () => {
+          const res = await k8sApi.applyYaml({
             clusterId,
-            gvr,
-            name: resolvedName,
+            yaml: editorText,
             namespace,
-            kind: resolvedKind,
+            fieldManager: "navis",
+            force: forceConflicts,
           });
-        }
-        onApplied?.(result);
-        return { ok: true };
-      }
+          if (!res.ok) {
+            throw { __applyResultError: res.error || "YAML 应用失败" };
+          }
+          return res;
+        },
+        {
+          onSuccess: (res) => {
+            const summary = res.appliedResources
+              .map((r) => `${r.kind}/${r.name} (${r.action ?? "updated"})`)
+              .join(", ");
+            const warningsSummary =
+              Array.isArray(res.warnings) && res.warnings.length > 0
+                ? ` · ${res.warnings.length} 条告警`
+                : "";
+            const msg = summary ? `已应用: ${summary}` : "YAML 应用成功";
+            setStatusBanner({
+              type: "success",
+              text: msg,
+            });
+            setRawOriginalYaml(editorText);
+            setDiffModalData(null);
+            return {
+              title: "YAML 应用成功",
+              opts: {
+                description: `${summary || `${resolvedKind}/${resolvedName}`}${warningsSummary}`,
+                duration: 3500,
+              },
+            };
+          },
+          onError: (err) => {
+            const rawErr =
+              typeof err === "object" &&
+              err !== null &&
+              "__applyResultError" in err
+                ? (err as { __applyResultError: string }).__applyResultError
+                : err;
+            const parsed = parseK8sError(rawErr);
+            const errText =
+              typeof rawErr === "string" ? parsed.message : parsed.message;
+            setStatusBanner({
+              type: "error",
+              text: errText,
+            });
+            return {
+              title: parsed.title,
+              opts: {
+                description: errText,
+                action: buildApplyDiagnoseAction(
+                  parsed,
+                  resolvedKind,
+                  resolvedName,
+                  errText,
+                ),
+              },
+            };
+          },
+        },
+      );
 
-      const parsed = parseK8sError(result.error || "YAML 应用失败");
-      const errText = result.error || parsed.message;
-      setStatusBanner({
-        type: "error",
-        text: errText,
-      });
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: errText,
-        meta,
-        actions: buildApplyDiagnoseActions(
-          parsed,
-          resolvedKind,
-          resolvedName,
-          errText,
-        ),
-      });
-      return { ok: false, error: errText };
+      const store = useK8sStore.getState();
+      if (gvr && resolvedName) {
+        store.markResourceMutated(
+          undefined,
+          makeResourceMutationKey(clusterId, gvr, namespace, resolvedName),
+        );
+        void store.refreshResourceDetail({
+          clusterId,
+          gvr,
+          name: resolvedName,
+          namespace,
+          kind: resolvedKind,
+        });
+      }
+      onApplied?.(result);
+      return { ok: true };
     } catch (err) {
-      const parsed = parseK8sError(err);
-      setStatusBanner({
-        type: "error",
-        text: parsed.message,
-      });
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-        meta,
-        actions: buildApplyDiagnoseActions(
-          parsed,
-          resolvedKind,
-          resolvedName,
-          parsed.message,
-        ),
-      });
+      const rawErr =
+        typeof err === "object" && err !== null && "__applyResultError" in err
+          ? (err as { __applyResultError: string }).__applyResultError
+          : err;
+      const parsed = parseK8sError(rawErr);
       return { ok: false, error: parsed.message };
     } finally {
       setApplying(false);
@@ -1435,10 +1437,9 @@ export function YamlEditorTab({
     copyTimerRef.current = setTimeout(() => setCopiedYaml(false), 1400);
     const resolvedName =
       extractYamlTopField(text, "name") || name || "manifest";
-    useToastStore.getState().push({
-      tone: "success",
-      title: "已复制 YAML",
-      meta: `${clusterLabel} · ${resolvedNamespace ? `${resolvedNamespace}/` : ""}${resolvedName}`,
+    navisToast.micro("已复制 YAML", {
+      id: "navis:clipboard:copy",
+      description: `${clusterLabel} · ${resolvedNamespace ? `${resolvedNamespace}/` : ""}${resolvedName}`,
     });
   };
 
@@ -1463,11 +1464,9 @@ export function YamlEditorTab({
       () => setDownloadedYaml(false),
       1400,
     );
-    useToastStore.getState().push({
-      tone: "success",
-      title: "已下载 YAML 文件",
+    navisToast.success("已下载 YAML 文件", {
+      id: `navis:k8s:yaml:download:${filename}`,
       description: filename,
-      meta: `${clusterLabel} · ${resolvedNamespace ? `${resolvedNamespace}/` : ""}${resolvedName}`,
     });
   };
 

@@ -205,7 +205,7 @@ export function K8sBottomDock({ visible = true }: K8sBottomDockProps) {
     [attachedTabs, resolvedActiveTab, setActiveDockTab],
   );
 
-  // Sync toast bottom offset so ToastViewport never covers dock controls
+  // Sync toast bottom offset so NavisToaster never covers dock controls
   useEffect(() => {
     if (typeof document === "undefined") return undefined;
     const bottomPx = !visible

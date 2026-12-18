@@ -1,14 +1,23 @@
 import { Check } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import type * as React from "react";
 import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { resolveTransformOrigin } from "../../lib/motion/presets";
+import { createPopoverVariants } from "../../lib/motion/variants";
 import { cn } from "../../lib/utils";
+import { NavisIcon } from "./NavisIcon";
+
+const supportsExitPresence =
+  typeof Element !== "undefined" &&
+  typeof Element.prototype.animate === "function";
 
 export interface PopoverProps {
   open: boolean;
@@ -19,6 +28,10 @@ export interface PopoverProps {
   sideOffset?: number;
   positionKey?: string | number;
   closeOnScroll?: boolean;
+  /** Optional guard evaluated before Popover consumes Escape (e.g. approval drawer arbiter). */
+  shouldCloseOnEscape?: () => boolean;
+  /** Marks the portal panel with `data-approval-drawer="true"` for R13 shortcut arbitration. */
+  isApprovalDrawer?: boolean;
   className?: string;
   role?: React.AriaRole;
   ariaLabel?: string;
@@ -62,7 +75,11 @@ function computePopoverCoords(
   let top =
     side === "bottom" ? a.bottom + sideOffset : a.top - ph - sideOffset;
 
-  if (side === "bottom" && top + ph > vh - margin && a.top - ph - sideOffset >= margin) {
+  if (
+    side === "bottom" &&
+    top + ph > vh - margin &&
+    a.top - ph - sideOffset >= margin
+  ) {
     resolvedSide = "top";
     top = a.top - ph - sideOffset;
   } else if (
@@ -92,8 +109,9 @@ function computePopoverCoords(
 }
 
 /**
- * Portal-rendered CDS popover anchored to a trigger element ref with
- * viewport boundary flip/clamping, outside-click dismissal, and Escape handling.
+ * Portal-rendered Navis popover anchored to a trigger element ref with
+ * viewport boundary flip/clamping, origin-aware Motion AnimatePresence,
+ * outside-click dismissal, and Escape handling.
  */
 export function Popover({
   open,
@@ -104,6 +122,8 @@ export function Popover({
   sideOffset = 6,
   positionKey,
   closeOnScroll = false,
+  shouldCloseOnEscape,
+  isApprovalDrawer = false,
   className,
   role = "dialog",
   ariaLabel,
@@ -111,6 +131,8 @@ export function Popover({
   children,
 }: PopoverProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const shouldCloseOnEscapeRef = useRef(shouldCloseOnEscape);
+  shouldCloseOnEscapeRef.current = shouldCloseOnEscape;
   const [coords, setCoords] = useState<FloatingCoords>({
     top: 8,
     left: 8,
@@ -174,6 +196,12 @@ export function Popover({
         if (document.querySelector('[aria-modal="true"]') !== null) {
           return;
         }
+        if (
+          shouldCloseOnEscapeRef.current &&
+          !shouldCloseOnEscapeRef.current()
+        ) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         onOpenChange(false);
@@ -187,29 +215,58 @@ export function Popover({
     };
   }, [open, anchorRef, onOpenChange]);
 
-  if (!open || typeof document === "undefined") {
+  const variants = useMemo(
+    () => createPopoverVariants(coords.resolvedSide),
+    [coords.resolvedSide],
+  );
+  const transformOrigin = resolveTransformOrigin(coords.resolvedSide, align);
+
+  if (typeof document === "undefined") {
     return null;
   }
 
-  return createPortal(
-    <div
+  const panelNode = open ? (
+    <motion.div
+      key="navis-popover-panel"
       ref={panelRef}
       role={role}
       aria-label={ariaLabel}
       data-side={coords.resolvedSide}
+      data-approval-drawer={isApprovalDrawer ? "true" : undefined}
+      variants={variants}
+      initial="initial"
+      animate="animate"
+      exit="exit"
       onKeyDown={onKeyDown}
       className={cn(
-        "cds-popover-panel fixed z-[75] rounded-xl outline-none",
+        "fixed z-[75] rounded-xl border border-[var(--border-subtle)] outline-none",
         className,
       )}
       style={{
         top: `${coords.top}px`,
         left: `${coords.left}px`,
-        color: "var(--text-primary)",
+        transformOrigin,
+        backgroundColor: "var(--bg-glass)",
+        backdropFilter: "var(--backdrop-blur-glass)",
+        WebkitBackdropFilter: "var(--backdrop-blur-glass)",
+        boxShadow: "var(--shadow-md), var(--specular-popover)",
+        color: "var(--ink-primary)",
       }}
     >
       {children}
-    </div>,
+    </motion.div>
+  ) : null;
+
+  if (!supportsExitPresence && !open) {
+    return null;
+  }
+
+  return createPortal(
+    supportsExitPresence ? (
+      <AnimatePresence>{panelNode}</AnimatePresence>
+    ) : (
+      panelNode
+    ),
     document.body,
   );
 }
@@ -241,7 +298,7 @@ export interface DropdownMenuProps {
 }
 
 /**
- * Keyboard-navigable CDS dropdown menu built on top of Portal `Popover`.
+ * Keyboard-navigable Navis dropdown menu built on top of Portal `Popover`.
  */
 export function DropdownMenu({
   open,
@@ -346,7 +403,7 @@ export function DropdownMenu({
       role="menu"
       ariaLabel={ariaLabel}
       onKeyDown={handleKeyDown}
-      className={cn("min-w-[180px] p-1.5", className)}
+      className={cn("min-w-[180px] p-1", className)}
     >
       <div className="flex flex-col gap-0.5">
         {items.map((item, idx) => {
@@ -374,24 +431,24 @@ export function DropdownMenu({
                   }}
                   onClick={() => selectItem(item)}
                   className={cn(
-                    "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors outline-none",
+                    "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors duration-100 outline-none",
                     item.disabled && "cursor-not-allowed opacity-45",
                   )}
                   style={{
                     backgroundColor:
                       isActive && !item.disabled
                         ? item.danger
-                          ? "var(--danger-soft)"
+                          ? "var(--sem-danger-soft)"
                           : "var(--bg-hover)"
                         : "transparent",
-                    color: item.danger ? "var(--danger)" : "var(--text-primary)",
+                    color: item.danger
+                      ? "var(--sem-danger)"
+                      : "var(--ink-primary)",
                   }}
                 >
                   {item.checked !== undefined ? (
                     <span className="flex size-3.5 shrink-0 items-center justify-center">
-                      {item.checked && (
-                        <Check className="size-3.5" aria-hidden="true" />
-                      )}
+                      {item.checked && <NavisIcon icon={Check} scale="sm" />}
                     </span>
                   ) : (
                     item.icon && (
@@ -399,8 +456,8 @@ export function DropdownMenu({
                         className="flex size-3.5 shrink-0 items-center justify-center"
                         style={{
                           color: item.danger
-                            ? "var(--danger)"
-                            : "var(--text-secondary)",
+                            ? "var(--sem-danger)"
+                            : "var(--ink-secondary)",
                         }}
                       >
                         {item.icon}
@@ -410,8 +467,8 @@ export function DropdownMenu({
                   <span className="min-w-0 flex-1 truncate">{item.label}</span>
                   {item.shortcut && (
                     <kbd
-                      className="ml-2 shrink-0 text-[10.5px]"
-                      style={{ color: "var(--text-muted)" }}
+                      className="ml-2 shrink-0 font-mono text-[10.5px]"
+                      style={{ color: "var(--ink-tertiary)" }}
                     >
                       {item.shortcut}
                     </kbd>

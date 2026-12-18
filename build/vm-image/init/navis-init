@@ -107,6 +107,9 @@ setup_base_fs() {
   mount_if_needed tmpfs tmpfs /dev/shm "mode=1777,nosuid,nodev"
   mount_if_needed tmpfs tmpfs /run "mode=0755,nosuid,nodev"
   mount_if_needed tmpfs tmpfs /tmp "mode=1777,nosuid,nodev"
+  # guestd creates /mnt/<share> dynamically. The root disk stays read-only.
+  mount_if_needed tmpfs tmpfs /mnt "mode=0755,nosuid,nodev"
+  mkdir -p /mnt/navis-bin /mnt/host
 
   if [ -d /sys/fs/fuse/connections ]; then
     mount_if_needed fusectl fusectl /sys/fs/fuse/connections "defaults"
@@ -159,8 +162,7 @@ mount_navis_bin() {
     return 0
   fi
 
-  # /mnt/navis-bin and /usr/local/bin/navis-{guestd,fsguard} symlinks are pre-created in rootfs
-  # so mounting navis-bin works cleanly on a strictly read-only `/`.
+  # The symlinks in /usr/local/bin point into the mounted read-only disk.
   if mount -t ext4 -o ro,noatime "$dev" /mnt/navis-bin 2>/dev/null; then
     log "mounted navis-bin ($dev) read-only at /mnt/navis-bin"
   else
@@ -281,7 +283,7 @@ fi
 
 log "starting ${GUESTD_BIN} (vsock port ${NAVIS_GUESTD_PORT})"
 if command -v tini >/dev/null 2>&1 && [ "$$" -eq 1 ]; then
-  exec /usr/bin/tini -s -- "${GUESTD_BIN}" --vsock-port "${NAVIS_GUESTD_PORT}"
+  exec tini -s -- "${GUESTD_BIN}" --vsock-port "${NAVIS_GUESTD_PORT}"
 else
   exec "${GUESTD_BIN}" --vsock-port "${NAVIS_GUESTD_PORT}"
 fi

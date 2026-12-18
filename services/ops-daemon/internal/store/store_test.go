@@ -544,3 +544,260 @@ func TestLegacySubscriptionMigrationAndAISDKDefaults(t *testing.T) {
 		t.Fatalf("google default AuthHeader = %q, want %q", gotGoogle.AuthHeader, AuthXGoogAPIKey)
 	}
 }
+
+func TestSessionReadOnlyAndRegisterSessionIdentityFreshAndLegacyMigration(t *testing.T) {
+	ctx := context.Background()
+
+	// Helper to assert that RegisterSessionIdentity updates ONLY workspace_dir/read_only/updated_at
+	// while preserving all rich metadata across double-registration and DB close/reopen.
+	assertDoubleRegisterPreservesMetadata := func(t *testing.T, dbPath string, sessID string, orig Session) {
+		t.Helper()
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open(%s): %v", dbPath, err)
+		}
+
+		// Idempotent second migrate() must succeed cleanly.
+		if err := st.migrate(); err != nil {
+			st.Close()
+			t.Fatalf("second migrate: %v", err)
+		}
+
+		// Invalid identity inputs rejected.
+		if err := st.RegisterSessionIdentity(ctx, "", "/tmp/ws", false); !errors.Is(err, ErrInvalidSessionIdentity) {
+			st.Close()
+			t.Fatalf("expected ErrInvalidSessionIdentity for empty id, got %v", err)
+		}
+		if err := st.RegisterSessionIdentity(ctx, sessID, "   ", false); !errors.Is(err, ErrInvalidSessionIdentity) {
+			st.Close()
+			t.Fatalf("expected ErrInvalidSessionIdentity for empty workspaceDir, got %v", err)
+		}
+
+		// First registration: move workspace and set readOnly=true.
+		ws1 := filepath.Join(t.TempDir(), "ws-step-1")
+		if err := st.RegisterSessionIdentity(ctx, sessID, ws1, true); err != nil {
+			st.Close()
+			t.Fatalf("first RegisterSessionIdentity: %v", err)
+		}
+		got1, err := st.GetSession(ctx, sessID)
+		if err != nil {
+			st.Close()
+			t.Fatalf("GetSession after 1st register: %v", err)
+		}
+		if got1.WorkspaceDir != ws1 || !got1.ReadOnly {
+			st.Close()
+			t.Fatalf("1st register mismatch: ws=%q ro=%v", got1.WorkspaceDir, got1.ReadOnly)
+		}
+
+		// Second registration: update workspace and toggle readOnly=false.
+		ws2 := filepath.Join(t.TempDir(), "ws-step-2")
+		if err := st.RegisterSessionIdentity(ctx, sessID, ws2, false); err != nil {
+			st.Close()
+			t.Fatalf("second RegisterSessionIdentity: %v", err)
+		}
+
+		// Register brand-new read-only session too.
+		wsNew := filepath.Join(t.TempDir(), "ws-brand-new")
+		if err := st.RegisterSessionIdentity(ctx, "sess-cron-ro", wsNew, true); err != nil {
+			st.Close()
+			t.Fatalf("brand-new RegisterSessionIdentity: %v", err)
+		}
+
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Reopen DB from disk and verify via BOTH GetSession and ListSessions!
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen Open(%s): %v", dbPath, err)
+		}
+		defer reopened.Close()
+
+		got, err := reopened.GetSession(ctx, sessID)
+		if err != nil {
+			t.Fatalf("reopened GetSession: %v", err)
+		}
+		if got.WorkspaceDir != ws2 || got.ReadOnly != false {
+			t.Fatalf("reopened identity mismatch: ws=%q (want %q) ro=%v (want false)", got.WorkspaceDir, ws2, got.ReadOnly)
+		}
+		if got.Title != orig.Title ||
+			got.Harness != orig.Harness ||
+			got.ProfileID != orig.ProfileID ||
+			got.Model != orig.Model ||
+			got.SandboxMode != orig.SandboxMode ||
+			got.PermissionMode != orig.PermissionMode ||
+			got.Status != orig.Status ||
+			string(got.MountsJSON) != string(orig.MountsJSON) ||
+			!got.CreatedAt.Equal(orig.CreatedAt) {
+			t.Fatalf("existing session metadata was clobbered!\ngot:  %+v (mounts=%s created=%v)\nwant: %+v (mounts=%s created=%v)",
+				got, string(got.MountsJSON), got.CreatedAt, orig, string(orig.MountsJSON), orig.CreatedAt)
+		}
+
+		cronSess, err := reopened.GetSession(ctx, "sess-cron-ro")
+		if err != nil || cronSess.WorkspaceDir != wsNew || !cronSess.ReadOnly {
+			t.Fatalf("reopened cron readOnly session mismatch: err=%v got=%+v", err, cronSess)
+		}
+
+		listed, err := reopened.ListSessions(ctx)
+		if err != nil {
+			t.Fatalf("reopened ListSessions: %v", err)
+		}
+		foundOrig, foundCron := false, false
+		for _, item := range listed {
+			if item.ID == sessID {
+				foundOrig = true
+				if item.Title != orig.Title || item.Model != orig.Model || item.ReadOnly != false || item.WorkspaceDir != ws2 {
+					t.Fatalf("ListSessions returned wrong orig session: %+v", item)
+				}
+			}
+			if item.ID == "sess-cron-ro" {
+				foundCron = true
+				if !item.ReadOnly || item.WorkspaceDir != wsNew {
+					t.Fatalf("ListSessions returned wrong cron session: %+v", item)
+				}
+			}
+		}
+		if !foundOrig || !foundCron {
+			t.Fatalf("ListSessions missing expected rows: foundOrig=%v foundCron=%v", foundOrig, foundCron)
+		}
+	}
+
+	// --- Case A: Fresh DB ---
+	t.Run("FreshDB", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "fresh.db")
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open fresh: %v", err)
+		}
+		createdAt := time.Date(2026, 12, 17, 8, 30, 0, 0, time.UTC)
+		orig := Session{
+			ID:             "sess-fresh-rich",
+			Title:          "Production K8s Triage",
+			Harness:        "pi",
+			ProfileID:      "anthropic-prod",
+			Model:          "claude-sonnet-4-6",
+			WorkspaceDir:   filepath.Join(t.TempDir(), "orig-ws"),
+			SandboxMode:    "local",
+			PermissionMode: "ask",
+			Status:         "running",
+			MountsJSON:     json.RawMessage(`[{"hostPath":"/repo","mode":"rw"}]`),
+			ReadOnly:       false,
+			CreatedAt:      createdAt,
+		}
+		if err := st.UpsertSession(ctx, orig); err != nil {
+			st.Close()
+			t.Fatalf("UpsertSession: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close fresh: %v", err)
+		}
+		assertDoubleRegisterPreservesMetadata(t, dbPath, orig.ID, orig)
+	})
+
+	// --- Case B: Legacy DB (sessions table created WITHOUT read_only column!) ---
+	t.Run("LegacyDBMigration", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "legacy-no-readonly.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open legacy: %v", err)
+		}
+		createdAt := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+		legacyDDL := `
+CREATE TABLE sessions (
+	id TEXT PRIMARY KEY,
+	title TEXT NOT NULL,
+	harness TEXT NOT NULL DEFAULT 'ai-sdk',
+	profile_id TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	workspace_dir TEXT NOT NULL DEFAULT '',
+	sandbox_mode TEXT NOT NULL DEFAULT 'vm',
+	permission_mode TEXT NOT NULL DEFAULT 'ask',
+	status TEXT NOT NULL DEFAULT 'idle',
+	mounts_json TEXT NOT NULL DEFAULT '[]',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);`
+		if _, err := rawDB.Exec(legacyDDL); err != nil {
+			rawDB.Close()
+			t.Fatalf("create legacy sessions table: %v", err)
+		}
+		mounts := `[{"hostPath":"/srv/app","mode":"ro"}]`
+		if _, err := rawDB.Exec(`
+INSERT INTO sessions (
+	id, title, harness, profile_id, model, workspace_dir, sandbox_mode,
+	permission_mode, status, mounts_json, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			"sess-legacy-rich", "Legacy Incident", "ai-sdk", "deepseek", "deepseek-reasoner",
+			"/legacy/ws", "vm", "bypass", "waiting_approval", mounts,
+			formatTime(createdAt), formatTime(createdAt),
+		); err != nil {
+			rawDB.Close()
+			t.Fatalf("seed legacy session: %v", err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("close raw legacy db: %v", err)
+		}
+
+		orig := Session{
+			ID:             "sess-legacy-rich",
+			Title:          "Legacy Incident",
+			Harness:        "ai-sdk",
+			ProfileID:      "deepseek",
+			Model:          "deepseek-reasoner",
+			SandboxMode:    "vm",
+			PermissionMode: "bypass",
+			Status:         "waiting_approval",
+			MountsJSON:     json.RawMessage(mounts),
+			CreatedAt:      createdAt,
+		}
+		assertDoubleRegisterPreservesMetadata(t, dbPath, orig.ID, orig)
+	})
+}
+
+func TestUpdateApprovalDecisionIfPendingAtomicCAS(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "cas.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	rec := Approval{
+		ID:            "apr-cas-1",
+		SessionID:     "sess-1",
+		TaskScope:     "sess-1:sub-a",
+		ToolName:      "k8s_scale",
+		RiskLevel:     "destructive",
+		Summary:       "scale prod",
+		TargetScope:   "k8s:prod-1",
+		IsProdTarget:  true,
+		EnvUnverified: false,
+		InvocationID:  "inv-1",
+		ToolCallID:    "call_1",
+		Status:        "pending",
+	}
+	if err := st.CreateApproval(ctx, rec); err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+	got, err := st.GetApproval(ctx, rec.ID)
+	if err != nil {
+		t.Fatalf("GetApproval: %v", err)
+	}
+	if got.TaskScope != rec.TaskScope || got.TargetScope != rec.TargetScope || !got.IsProdTarget || got.InvocationID != rec.InvocationID || got.ToolCallID != rec.ToolCallID {
+		t.Fatalf("approval extended fields round-trip mismatch: %+v", got)
+	}
+
+	won1, err := st.UpdateApprovalDecisionIfPending(ctx, rec.ID, "cancelled", "stop")
+	if err != nil || !won1 {
+		t.Fatalf("first CAS expected (true, nil), got (%v, %v)", won1, err)
+	}
+	won2, err := st.UpdateApprovalDecisionIfPending(ctx, rec.ID, "allow", "late approve")
+	if err != nil || won2 {
+		t.Fatalf("second CAS expected (false, nil), got (%v, %v)", won2, err)
+	}
+	after, _ := st.GetApproval(ctx, rec.ID)
+	if after.Status != "cancelled" {
+		t.Fatalf("expected status to remain cancelled, got %q", after.Status)
+	}
+}

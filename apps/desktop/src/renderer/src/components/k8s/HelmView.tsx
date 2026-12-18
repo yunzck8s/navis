@@ -24,12 +24,15 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import {
+  type NavisToastAction,
+  navisToast,
+} from "../../lib/feedback/toast";
 import { parseK8sError } from "../../lib/k8sError";
 import { isProdCluster } from "../../lib/k8sTheme";
 import { getNavisApi } from "../../lib/navisClient";
 import { cn, formatShortTime } from "../../lib/utils";
 import { type K8sHelmSubTab, useK8sStore } from "../../store/useK8sStore";
-import { type ToastAction, useToastStore } from "../../store/useToastStore";
 import {
   Button,
   ConfirmDialog,
@@ -224,7 +227,7 @@ function buildHelmFailureToastAction(params: {
   chart?: string;
   notes?: string;
   parsed: ReturnType<typeof parseK8sError>;
-}): ToastAction {
+}): NavisToastAction {
   const {
     clusterId,
     clusterLabel,
@@ -239,7 +242,6 @@ function buildHelmFailureToastAction(params: {
   } = params;
   return {
     label: "AI 诊断",
-    variant: "ai",
     onClick: () => {
       void useK8sStore.getState().sendToCoworkDiagnosis({
         clusterId,
@@ -334,18 +336,15 @@ export function HelmInstallUpgradeTab({
 
   const executeSubmit = async (): Promise<boolean> => {
     const k8sApi = getNavisApi().k8s;
-    const toast = useToastStore.getState();
     const cluster = useK8sStore
       .getState()
       .clusters.find((c) => c.id === clusterId);
     const clusterLabel = cluster?.alias || cluster?.name || clusterId;
 
     if (!k8sApi) {
-      toast.push({
-        tone: "error",
-        title: "Helm 操作失败",
-        description: "Helm 通道尚未就绪",
-        meta: clusterLabel,
+      navisToast.error("Helm 操作失败", {
+        id: `navis:helm:${clusterId}:unavailable`,
+        description: `Helm 通道尚未就绪 · ${clusterLabel}`,
       });
       return false;
     }
@@ -360,86 +359,81 @@ export function HelmInstallUpgradeTab({
     const trimmedRelease = releaseName.trim();
     const trimmedNs = namespace.trim();
     const trimmedRepoUrl = repoUrl.trim() || undefined;
-    const meta = `${clusterLabel} · ${trimmedNs}/${trimmedRelease}`;
-    const toastId = toast.push({
-      tone: "loading",
-      title:
-        mode === "install"
-          ? `正在安装 Helm Chart ${chart.trim()}…`
-          : `正在升级 Release ${trimmedRelease}…`,
-      meta,
-    });
+    const toastId = `navis:helm:${mode}:${clusterId}:${trimmedNs}:${trimmedRelease}`;
 
     setSubmitting(true);
     setResultBanner(null);
     try {
-      if (mode === "install") {
-        const res = await k8sApi.installHelmChart({
-          clusterId,
-          releaseName: trimmedRelease,
-          namespace: trimmedNs,
-          chart: chart.trim(),
-          version: version.trim() || undefined,
-          repoUrl: trimmedRepoUrl,
-          valuesYaml: valuesYaml || undefined,
-          createNamespace,
-          wait,
-        });
-        const msg = `已安装 ${res.name} (rev ${res.revision}, ${res.status})`;
-        setResultBanner({ type: "success", text: msg });
-        toast.update(toastId, {
-          tone: "success",
-          title: "Helm 安装成功",
-          description: msg,
-          meta,
-        });
-      } else {
-        const res = await k8sApi.upgradeHelmRelease({
-          clusterId,
-          releaseName: trimmedRelease,
-          namespace: trimmedNs,
-          chart: chart.trim(),
-          version: version.trim() || undefined,
-          repoUrl: trimmedRepoUrl,
-          valuesYaml: valuesYaml || undefined,
-          reuseValues,
-          wait,
-        });
-        const msg = `已升级 ${res.name} 至 rev ${res.revision} (${res.status})`;
-        setResultBanner({ type: "success", text: msg });
-        toast.update(toastId, {
-          tone: "success",
-          title: "Helm 升级成功",
-          description: msg,
-          meta,
-        });
-      }
-      onSuccess?.();
-      return true;
-    } catch (err) {
-      const parsed = parseK8sError(err);
-      setResultBanner({
-        type: "error",
-        text: parsed.message,
-      });
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-        meta,
-        actions: [
-          buildHelmFailureToastAction({
+      await navisToast.runAsync(
+        toastId,
+        mode === "install"
+          ? `正在安装 Helm Chart ${chart.trim()}…`
+          : `正在升级 Release ${trimmedRelease}…`,
+        async () => {
+          if (mode === "install") {
+            const res = await k8sApi.installHelmChart({
+              clusterId,
+              releaseName: trimmedRelease,
+              namespace: trimmedNs,
+              chart: chart.trim(),
+              version: version.trim() || undefined,
+              repoUrl: trimmedRepoUrl,
+              valuesYaml: valuesYaml || undefined,
+              createNamespace,
+              wait,
+            });
+            const msg = `已安装 ${res.name} (rev ${res.revision}, ${res.status})`;
+            setResultBanner({ type: "success", text: msg });
+            return { title: "Helm 安装成功", msg };
+          }
+          const res = await k8sApi.upgradeHelmRelease({
             clusterId,
-            clusterLabel,
-            action: mode === "install" ? "helm_install" : "helm_upgrade",
             releaseName: trimmedRelease,
             namespace: trimmedNs,
-            status: "failed",
-            chart: chart.trim() || undefined,
-            parsed,
+            chart: chart.trim(),
+            version: version.trim() || undefined,
+            repoUrl: trimmedRepoUrl,
+            valuesYaml: valuesYaml || undefined,
+            reuseValues,
+            wait,
+          });
+          const msg = `已升级 ${res.name} 至 rev ${res.revision} (${res.status})`;
+          setResultBanner({ type: "success", text: msg });
+          return { title: "Helm 升级成功", msg };
+        },
+        {
+          onSuccess: ({ title, msg }) => ({
+            title,
+            opts: { description: msg, duration: 4500 },
           }),
-        ],
-      });
+          onError: (err) => {
+            const parsed = parseK8sError(err);
+            setResultBanner({
+              type: "error",
+              text: parsed.message,
+            });
+            return {
+              title: parsed.title,
+              opts: {
+                description: parsed.message,
+                action: buildHelmFailureToastAction({
+                  clusterId,
+                  clusterLabel,
+                  action: mode === "install" ? "helm_install" : "helm_upgrade",
+                  releaseName: trimmedRelease,
+                  namespace: trimmedNs,
+                  status: "failed",
+                  chart: chart.trim() || undefined,
+                  parsed,
+                }),
+              },
+            };
+          },
+        },
+      );
+      onSuccess?.();
+      return true;
+    } catch {
       return false;
     } finally {
       setSubmitting(false);
@@ -453,18 +447,15 @@ export function HelmInstallUpgradeTab({
 
   const handlePreviewDiff = async () => {
     const k8sApi = getNavisApi().k8s;
-    const toast = useToastStore.getState();
     const cluster = useK8sStore
       .getState()
       .clusters.find((c) => c.id === clusterId);
     const clusterLabel = cluster?.alias || cluster?.name || clusterId;
 
     if (!k8sApi?.previewHelmUpgradeDiff) {
-      toast.push({
-        tone: "error",
-        title: "预览 Diff 失败",
-        description: "Helm Diff 通道尚未就绪",
-        meta: clusterLabel,
+      navisToast.error("预览 Diff 失败", {
+        id: `navis:helm:diff:${clusterId}`,
+        description: `Helm Diff 通道尚未就绪 · ${clusterLabel}`,
       });
       return;
     }
@@ -494,11 +485,9 @@ export function HelmInstallUpgradeTab({
     } catch (err) {
       const parsed = parseK8sError(err);
       setResultBanner({ type: "error", text: parsed.message });
-      toast.push({
-        tone: "error",
-        title: parsed.title,
+      navisToast.error(parsed.title, {
+        id: `navis:helm:diff:${clusterId}:${namespace.trim()}:${releaseName.trim()}`,
         description: parsed.message,
-        meta: `${clusterLabel} · ${namespace.trim()}/${releaseName.trim()}`,
       });
     } finally {
       setDiffLoading(false);
@@ -1185,65 +1174,59 @@ export function HelmView({
       return { ok: false, error: "请填写仓库名称与 URL" };
     }
     const k8sApi = getNavisApi().k8s;
-    const toast = useToastStore.getState();
     if (!k8sApi?.addHelmRepo) {
       return { ok: false, error: "Helm 仓库通道尚未就绪" };
     }
-    const toastId = toast.push({
-      tone: "loading",
-      title: `正在添加 Helm 仓库 ${trimmedName}…`,
-      meta: trimmedUrl,
-    });
     try {
-      const added = await k8sApi.addHelmRepo({
-        name: trimmedName,
-        url: trimmedUrl,
-        username: repoUsername.trim() || undefined,
-        password: repoPassword || undefined,
-        insecureSkipTls: repoInsecureTls || undefined,
-      });
-      toast.update(toastId, {
-        tone: "success",
-        title: "已添加 Helm 仓库",
-        description: `${added.name} (${added.url})`,
-      });
+      await navisToast.runAsync(
+        `navis:helm:repo:add:${trimmedName}`,
+        `正在添加 Helm 仓库 ${trimmedName}…`,
+        () =>
+          k8sApi.addHelmRepo({
+            name: trimmedName,
+            url: trimmedUrl,
+            username: repoUsername.trim() || undefined,
+            password: repoPassword || undefined,
+            insecureSkipTls: repoInsecureTls || undefined,
+          }),
+        {
+          onSuccess: (added) => ({
+            title: "已添加 Helm 仓库",
+            opts: { description: `${added.name} (${added.url})` },
+          }),
+          onError: (err) => {
+            const parsed = parseK8sError(err);
+            return { title: parsed.title, opts: { description: parsed.message } };
+          },
+        },
+      );
       await loadRepos();
       notifyHelmChanged();
       return { ok: true };
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-      });
       return { ok: false, error: parsed.message };
     }
   };
 
   const handleUpdateAllRepos = async () => {
     const k8sApi = getNavisApi().k8s;
-    const toast = useToastStore.getState();
+    const toastId = "navis:helm:repo:update";
     if (!k8sApi?.updateHelmRepos) {
-      toast.push({
-        tone: "error",
-        title: "更新仓库索引失败",
+      navisToast.error("更新仓库索引失败", {
+        id: toastId,
         description: "Helm 仓库通道尚未就绪",
       });
       return;
     }
     setUpdatingRepos(true);
-    const toastId = toast.push({
-      tone: "loading",
-      title: "正在更新全部 Helm 仓库索引…",
-    });
+    navisToast.loading("正在更新全部 Helm 仓库索引…", { id: toastId });
     try {
       const res = await k8sApi.updateHelmRepos();
       const errCount = res.errors ? Object.keys(res.errors).length : 0;
       if (res.ok && errCount === 0) {
-        toast.update(toastId, {
-          tone: "success",
-          title: "Helm 仓库索引已更新",
+        navisToast.success("Helm 仓库索引已更新", {
+          id: toastId,
           description:
             res.updated.length > 0
               ? `已更新 ${res.updated.length} 个仓库：${res.updated.join(", ")}`
@@ -1255,19 +1238,24 @@ export function HelmView({
               .map(([k, v]) => `${k}: ${v}`)
               .join("; ")
           : "部分仓库更新失败";
-        toast.update(toastId, {
-          tone: res.updated.length > 0 ? "warning" : "error",
-          title: "Helm 仓库索引更新存在异常",
-          description: firstErr,
-        });
+        if (res.updated.length > 0) {
+          navisToast.warning("Helm 仓库索引更新存在异常", {
+            id: toastId,
+            description: firstErr,
+          });
+        } else {
+          navisToast.error("Helm 仓库索引更新存在异常", {
+            id: toastId,
+            description: firstErr,
+          });
+        }
       }
       await loadRepos();
       notifyHelmChanged();
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
+      navisToast.error(parsed.title, {
+        id: toastId,
         description: parsed.message,
       });
     } finally {
@@ -1278,31 +1266,31 @@ export function HelmView({
   const handleConfirmRemoveRepo = async () => {
     if (!confirmRemoveRepo) return { ok: true };
     const k8sApi = getNavisApi().k8s;
-    const toast = useToastStore.getState();
     if (!k8sApi?.removeHelmRepo) {
       return { ok: false, error: "Helm 仓库通道尚未就绪" };
     }
-    const toastId = toast.push({
-      tone: "loading",
-      title: `正在移除仓库 ${confirmRemoveRepo.name}…`,
-    });
+    const repoNameToRemove = confirmRemoveRepo.name;
     try {
-      await k8sApi.removeHelmRepo({ name: confirmRemoveRepo.name });
-      toast.update(toastId, {
-        tone: "success",
-        title: "已移除 Helm 仓库",
-        description: confirmRemoveRepo.name,
-      });
+      await navisToast.runAsync(
+        `navis:helm:repo:remove:${repoNameToRemove}`,
+        `正在移除仓库 ${repoNameToRemove}…`,
+        () => k8sApi.removeHelmRepo({ name: repoNameToRemove }),
+        {
+          onSuccess: () => ({
+            title: "已移除 Helm 仓库",
+            opts: { description: repoNameToRemove },
+          }),
+          onError: (err) => {
+            const parsed = parseK8sError(err);
+            return { title: parsed.title, opts: { description: parsed.message } };
+          },
+        },
+      );
       await loadRepos();
       notifyHelmChanged();
       return { ok: true };
     } catch (err) {
       const parsed = parseK8sError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-      });
       return { ok: false, error: parsed.message };
     }
   };
@@ -1319,58 +1307,61 @@ export function HelmView({
     if (!confirmRollback) return { ok: true };
     const { rel, revision } = confirmRollback;
     const k8sApi = getNavisApi().k8s;
-    const toast = useToastStore.getState();
-    const meta = `${clusterLabel} · ${rel.namespace}/${rel.name}`;
     if (!k8sApi?.rollbackHelmRelease) {
       return { ok: false, error: "Helm 回滚通道尚未就绪" };
     }
     setRollingBackRev(revision);
     setErrorText(null);
-    const toastId = toast.push({
-      tone: "loading",
-      title: `正在回滚 ${rel.name} 至 Rev #${revision}…`,
-      meta,
-    });
+    const toastId = `navis:helm:rollback:${clusterId}:${rel.namespace}:${rel.name}`;
     try {
-      await k8sApi.rollbackHelmRelease({
-        clusterId,
-        releaseName: rel.name,
-        namespace: rel.namespace,
-        revision,
-        wait: false,
-      });
-      toast.update(toastId, {
-        tone: "success",
-        title: "Helm 回滚成功",
-        description: `${rel.name} 已回滚至 Rev #${revision}`,
-        meta,
-      });
+      await navisToast.runAsync(
+        toastId,
+        `正在回滚 ${rel.name} 至 Rev #${revision}…`,
+        () =>
+          k8sApi.rollbackHelmRelease({
+            clusterId,
+            releaseName: rel.name,
+            namespace: rel.namespace,
+            revision,
+            wait: false,
+          }),
+        {
+          onSuccess: () => ({
+            title: "Helm 回滚成功",
+            opts: {
+              description: `${rel.name} 已回滚至 Rev #${revision}`,
+              duration: 4500,
+            },
+          }),
+          onError: (err) => {
+            const parsed = parseK8sError(err);
+            setErrorText(parsed.message);
+            return {
+              title: parsed.title,
+              opts: {
+                description: parsed.message,
+                action: buildHelmFailureToastAction({
+                  clusterId,
+                  clusterLabel,
+                  action: "helm_rollback",
+                  releaseName: rel.name,
+                  namespace: rel.namespace,
+                  revision,
+                  status: rel.status,
+                  chart: rel.chart,
+                  notes: rel.notes || undefined,
+                  parsed,
+                }),
+              },
+            };
+          },
+        },
+      );
       await loadReleases();
       await openReleaseDetail(rel);
       return { ok: true };
     } catch (err) {
       const parsed = parseK8sError(err);
-      setErrorText(parsed.message);
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-        meta,
-        actions: [
-          buildHelmFailureToastAction({
-            clusterId,
-            clusterLabel,
-            action: "helm_rollback",
-            releaseName: rel.name,
-            namespace: rel.namespace,
-            revision,
-            status: rel.status,
-            chart: rel.chart,
-            notes: rel.notes || undefined,
-            parsed,
-          }),
-        ],
-      });
       return { ok: false, error: parsed.message };
     } finally {
       setRollingBackRev(null);
@@ -1380,67 +1371,68 @@ export function HelmView({
   const handleConfirmUninstall = async () => {
     if (!confirmUninstall) return { ok: true };
     const k8sApi = getNavisApi().k8s;
-    const toast = useToastStore.getState();
-    const meta = `${clusterLabel} · ${confirmUninstall.namespace}/${confirmUninstall.name}`;
     if (!k8sApi?.uninstallHelmRelease) {
       return { ok: false, error: "Helm 卸载通道尚未就绪" };
     }
+    const target = confirmUninstall;
     setErrorText(null);
-    const toastId = toast.push({
-      tone: "loading",
-      title: `正在卸载 ${confirmUninstall.name}…`,
-      meta,
-    });
+    const toastId = `navis:helm:uninstall:${clusterId}:${target.namespace}:${target.name}`;
     try {
-      await k8sApi.uninstallHelmRelease({
-        clusterId,
-        releaseName: confirmUninstall.name,
-        namespace: confirmUninstall.namespace,
-      });
-      if (
-        selectedReleaseKey ===
-        `${confirmUninstall.namespace}/${confirmUninstall.name}`
-      ) {
+      await navisToast.runAsync(
+        toastId,
+        `正在卸载 ${target.name}…`,
+        () =>
+          k8sApi.uninstallHelmRelease({
+            clusterId,
+            releaseName: target.name,
+            namespace: target.namespace,
+          }),
+        {
+          onSuccess: () => ({
+            title: "Helm Release 已卸载",
+            opts: {
+              description: `${target.namespace}/${target.name}`,
+              duration: 4500,
+            },
+          }),
+          onError: (err) => {
+            const parsed = parseK8sError(err);
+            setErrorText(parsed.message);
+            const activeDetail =
+              releaseDetail &&
+              releaseDetail.name === target.name &&
+              releaseDetail.namespace === target.namespace
+                ? releaseDetail
+                : null;
+            return {
+              title: parsed.title,
+              opts: {
+                description: parsed.message,
+                action: buildHelmFailureToastAction({
+                  clusterId,
+                  clusterLabel,
+                  action: "helm_uninstall",
+                  releaseName: target.name,
+                  namespace: target.namespace,
+                  revision: target.revision,
+                  status: target.status,
+                  chart: target.chart,
+                  notes: activeDetail?.notes || undefined,
+                  parsed,
+                }),
+              },
+            };
+          },
+        },
+      );
+      if (selectedReleaseKey === `${target.namespace}/${target.name}`) {
         setSelectedReleaseKey(null);
         setReleaseDetail(null);
       }
-      toast.update(toastId, {
-        tone: "success",
-        title: "Helm Release 已卸载",
-        description: `${confirmUninstall.namespace}/${confirmUninstall.name}`,
-        meta,
-      });
       await loadReleases();
       return { ok: true };
     } catch (err) {
       const parsed = parseK8sError(err);
-      setErrorText(parsed.message);
-      const activeDetail =
-        releaseDetail &&
-        releaseDetail.name === confirmUninstall.name &&
-        releaseDetail.namespace === confirmUninstall.namespace
-          ? releaseDetail
-          : null;
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
-        description: parsed.message,
-        meta,
-        actions: [
-          buildHelmFailureToastAction({
-            clusterId,
-            clusterLabel,
-            action: "helm_uninstall",
-            releaseName: confirmUninstall.name,
-            namespace: confirmUninstall.namespace,
-            revision: confirmUninstall.revision,
-            status: confirmUninstall.status,
-            chart: confirmUninstall.chart,
-            notes: activeDetail?.notes || undefined,
-            parsed,
-          }),
-        ],
-      });
       return { ok: false, error: parsed.message };
     }
   };

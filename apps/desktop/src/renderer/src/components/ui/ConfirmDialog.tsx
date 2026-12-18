@@ -1,9 +1,25 @@
-import { AlertCircle, AlertTriangle, Info, ShieldAlert, X } from "lucide-react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Info,
+  ShieldAlert,
+  X,
+} from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import type * as React from "react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import {
+  backdropVariants,
+  dialogPanelVariants,
+} from "../../lib/motion/variants";
 import { cn } from "../../lib/utils";
 import { Button } from "./Button";
+import { NavisIcon } from "./NavisIcon";
+
+const supportsExitPresence =
+  typeof Element !== "undefined" &&
+  typeof Element.prototype.animate === "function";
 
 export type ConfirmDialogTone = "info" | "warning" | "danger";
 
@@ -46,11 +62,11 @@ function ToneIcon({ tone }: { tone: ConfirmDialogTone }) {
       <div
         className="flex size-8 shrink-0 items-center justify-center rounded-xl"
         style={{
-          backgroundColor: "var(--danger-soft)",
-          color: "var(--danger)",
+          backgroundColor: "var(--sem-danger-soft)",
+          color: "var(--sem-danger)",
         }}
       >
-        <ShieldAlert className="size-4" aria-hidden="true" />
+        <NavisIcon icon={ShieldAlert} scale="md" />
       </div>
     );
   }
@@ -59,11 +75,11 @@ function ToneIcon({ tone }: { tone: ConfirmDialogTone }) {
       <div
         className="flex size-8 shrink-0 items-center justify-center rounded-xl"
         style={{
-          backgroundColor: "var(--warning-soft)",
-          color: "var(--warning)",
+          backgroundColor: "var(--sem-warning-soft)",
+          color: "var(--sem-warning)",
         }}
       >
-        <AlertTriangle className="size-4" aria-hidden="true" />
+        <NavisIcon icon={AlertTriangle} scale="md" />
       </div>
     );
   }
@@ -75,14 +91,15 @@ function ToneIcon({ tone }: { tone: ConfirmDialogTone }) {
         color: "var(--accent)",
       }}
     >
-      <Info className="size-4" aria-hidden="true" />
+      <NavisIcon icon={Info} scale="md" />
     </div>
   );
 }
 
 /**
  * Shared confirmation dialog supporting target metadata, impact notes,
- * typed confirmation phrases, async lock, inline error recovery, and focus restore.
+ * typed confirmation phrases, async lock, inline error recovery, Motion sheet
+ * transitions, and focus restore.
  */
 export function ConfirmDialog({
   open,
@@ -147,8 +164,7 @@ export function ConfirmDialog({
     wasOpenRef.current = open;
   }, [open, confirmPhrase]);
 
-  const phraseMatches =
-    !confirmPhrase || typedPhrase === confirmPhrase;
+  const phraseMatches = !confirmPhrase || typedPhrase === confirmPhrase;
   const canConfirm = phraseMatches && !pending;
 
   const handleConfirm = useCallback(async () => {
@@ -227,33 +243,49 @@ export function ConfirmDialog({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [open, pending, canConfirm, onClose, handleConfirm]);
 
-  if (!open || typeof document === "undefined") {
+  if (typeof document === "undefined") {
     return null;
   }
 
   const resolvedConfirmLabel =
     confirmLabel ?? (tone === "danger" ? "确认删除" : "确认");
 
-  return createPortal(
-    <div
-      className="cds-dialog-backdrop fixed inset-0 z-[80] flex items-center justify-center p-4"
+  const dialogNode = open ? (
+    <motion.div
+      key="confirm-dialog-backdrop"
+      variants={backdropVariants}
+      initial="initial"
+      animate="animate"
+      exit="exit"
+      className="fixed inset-0 z-[80] flex items-center justify-center p-4"
+      style={{
+        backgroundColor: "var(--bg-scrim)",
+        backdropFilter: "blur(3px)",
+      }}
       onMouseDown={(e) => {
         if (!pending && e.target === e.currentTarget) {
           onClose();
         }
       }}
     >
-      <div
+      <motion.div
         ref={panelRef}
+        variants={dialogPanelVariants}
+        initial="initial"
+        animate="animate"
+        exit="exit"
         tabIndex={-1}
-        role={tone === "danger" || tone === "warning" ? "alertdialog" : "dialog"}
+        role={
+          tone === "danger" || tone === "warning" ? "alertdialog" : "dialog"
+        }
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={description ? descId : undefined}
-        className="cds-dialog-panel flex max-h-[85vh] w-full max-w-[440px] flex-col overflow-hidden rounded-2xl outline-none"
+        className="flex max-h-[85vh] w-full max-w-[440px] flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] outline-none"
         style={{
           backgroundColor: "var(--bg-elevated)",
-          color: "var(--text-primary)",
+          color: "var(--ink-primary)",
+          boxShadow: "var(--shadow-lg), var(--specular-popover)",
         }}
       >
         {/* Header */}
@@ -273,7 +305,7 @@ export function ConfirmDialog({
               <p
                 id={descId}
                 className="mt-1 text-[12.5px] leading-relaxed"
-                style={{ color: "var(--text-secondary)" }}
+                style={{ color: "var(--ink-secondary)" }}
               >
                 {description}
               </p>
@@ -285,9 +317,9 @@ export function ConfirmDialog({
             onClick={onClose}
             aria-label="关闭对话框"
             className="cds-ghost-btn rounded-lg p-1"
-            style={{ color: "var(--text-muted)" }}
+            style={{ color: "var(--ink-tertiary)" }}
           >
-            <X className="size-4" aria-hidden="true" />
+            <NavisIcon icon={X} scale="md" />
           </button>
         </div>
 
@@ -306,23 +338,26 @@ export function ConfirmDialog({
                   className="rounded px-1.5 py-0.5 text-[10.5px]"
                   style={{
                     backgroundColor: "var(--bg-hover)",
-                    color: "var(--text-secondary)",
+                    color: "var(--ink-secondary)",
                   }}
                 >
                   {target.cluster}
                 </span>
               )}
               {target.namespace && (
-                <span style={{ color: "var(--text-muted)" }}>
+                <span style={{ color: "var(--ink-tertiary)" }}>
                   {target.namespace}/
                 </span>
               )}
               {target.kind && (
-                <span style={{ color: "var(--text-secondary)" }}>
+                <span style={{ color: "var(--ink-secondary)" }}>
                   {target.kind}
                 </span>
               )}
-              <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+              <span
+                className="font-semibold"
+                style={{ color: "var(--ink-primary)" }}
+              >
                 {target.name}
               </span>
             </div>
@@ -334,15 +369,15 @@ export function ConfirmDialog({
               style={{
                 backgroundColor:
                   tone === "danger"
-                    ? "var(--danger-soft)"
+                    ? "var(--sem-danger-soft)"
                     : tone === "warning"
-                      ? "var(--warning-soft)"
+                      ? "var(--sem-warning-soft)"
                       : "var(--accent-soft)",
                 color:
                   tone === "danger"
-                    ? "var(--danger)"
+                    ? "var(--sem-danger)"
                     : tone === "warning"
-                      ? "var(--warning)"
+                      ? "var(--sem-warning)"
                       : "var(--accent)",
               }}
             >
@@ -369,7 +404,7 @@ export function ConfirmDialog({
                     checked={cb.checked}
                     disabled={pending}
                     onChange={(e) => cb.onChange(e.target.checked)}
-                    className="mt-0.5 size-3.5 accent-[var(--accent)]"
+                    className="mt-0.5 size-3.5 accent-[var(--accent-solid)]"
                   />
                   <span className="min-w-0 flex-1">
                     <span className="block text-[12px] font-medium">
@@ -378,7 +413,7 @@ export function ConfirmDialog({
                     {cb.description && (
                       <span
                         className="mt-0.5 block text-[11px]"
-                        style={{ color: "var(--text-muted)" }}
+                        style={{ color: "var(--ink-tertiary)" }}
                       >
                         {cb.description}
                       </span>
@@ -396,14 +431,14 @@ export function ConfirmDialog({
               <label
                 htmlFor={`${titleId}-phrase`}
                 className="block text-[12px]"
-                style={{ color: "var(--text-secondary)" }}
+                style={{ color: "var(--ink-secondary)" }}
               >
                 请输入{" "}
                 <code
                   className="rounded px-1.5 py-0.5 text-[11.5px] font-semibold"
                   style={{
                     backgroundColor: "var(--bg-code)",
-                    color: "var(--text-primary)",
+                    color: "var(--ink-primary)",
                   }}
                 >
                   {confirmPhrase}
@@ -420,10 +455,10 @@ export function ConfirmDialog({
                 placeholder={confirmPhrase}
                 autoComplete="off"
                 spellCheck={false}
-                className="w-full rounded-lg px-3 py-1.5 font-mono text-[12.5px] outline-none"
+                className="w-full rounded-lg px-3 py-1.5 font-mono text-[12.5px] outline-none focus-visible:border-[var(--border-focus)]"
                 style={{
                   backgroundColor: "var(--bg-canvas)",
-                  color: "var(--text-primary)",
+                  color: "var(--ink-primary)",
                   border: "1px solid var(--border-default)",
                 }}
               />
@@ -436,13 +471,12 @@ export function ConfirmDialog({
               data-testid="confirm-dialog-error"
               className="flex items-start gap-2 rounded-xl px-3 py-2 text-[12px]"
               style={{
-                backgroundColor: "var(--danger-soft)",
-                color: "var(--danger)",
-                border:
-                  "1px solid color-mix(in srgb, var(--danger) 28%, transparent)",
+                backgroundColor: "var(--sem-danger-soft)",
+                color: "var(--sem-danger)",
+                border: "1px solid var(--sem-danger-border)",
               }}
             >
-              <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <NavisIcon icon={AlertCircle} scale="sm" className="mt-0.5" />
               <span className="min-w-0 flex-1 break-words">{error}</span>
             </div>
           )}
@@ -471,8 +505,20 @@ export function ConfirmDialog({
             {error ? "重试" : resolvedConfirmLabel}
           </Button>
         </div>
-      </div>
-    </div>,
+      </motion.div>
+    </motion.div>
+  ) : null;
+
+  if (!supportsExitPresence && !open) {
+    return null;
+  }
+
+  return createPortal(
+    supportsExitPresence ? (
+      <AnimatePresence>{dialogNode}</AnimatePresence>
+    ) : (
+      dialogNode
+    ),
     document.body,
   );
 }

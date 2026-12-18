@@ -43,7 +43,7 @@ const SUBAGENT_ROLES: Array<{
   {
     role: "General",
     title: "General · 通用后台任务",
-    desc: "未标明专门角色的常规子任务委派，默认回退全局子 Agent 设定。",
+    desc: "未标明专门角色的常规子任务委派，默认回退全局子智能体 设定。",
     badgeColor: "var(--accent)",
   },
 ];
@@ -174,7 +174,7 @@ export function AgentRoutingTab({
             : (globalDef.profileId ?? "默认"),
           modelId: globalDef.modelId,
           effortLabel: EFFORT_LABELS_ZH[eff] ?? eff,
-          source: "全局子 Agent",
+          source: "全局子智能体",
           crossProvider:
             Boolean(prof && activeProfile && prof.id !== activeProfile.id),
         };
@@ -210,7 +210,7 @@ export function AgentRoutingTab({
             className="text-[13.5px] font-semibold"
             style={{ color: "var(--text-primary)" }}
           >
-            主 Agent 默认模型
+            主智能体默认模型
           </h3>
         </div>
         <div
@@ -268,14 +268,14 @@ export function AgentRoutingTab({
               className="text-[13.5px] font-semibold"
               style={{ color: "var(--text-primary)" }}
             >
-              第 1 层 · 全局子 Agent 默认模型
+              子智能体默认模型
             </h3>
           </div>
           <p
             className="mt-0.5 text-[12px]"
             style={{ color: "var(--text-muted)" }}
           >
-            决定 Explore / Plan / Review / General 等后台子 Agent 默认使用的模型与思考强度，原生支持跨供应商自由混搭路由。
+            为子智能体选择模型和思考强度。
           </p>
         </div>
 
@@ -292,7 +292,7 @@ export function AgentRoutingTab({
                 className="mb-1.5 block text-[11.5px] font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                子 Agent 模型
+                子智能体 模型
               </label>
               <select
                 data-testid="subagent-default-model-select"
@@ -355,7 +355,7 @@ export function AgentRoutingTab({
                 className="mb-1.5 block text-[11.5px] font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                子 Agent 思考强度{globalDef.followMain ? "（跟随主模型设定）" : ""}
+                子智能体 思考强度{globalDef.followMain ? "（跟随主模型设定）" : ""}
               </label>
               <div
                 className="flex flex-wrap items-center gap-1.5 rounded-lg p-1"
@@ -413,13 +413,13 @@ export function AgentRoutingTab({
                 className="text-[13px] font-semibold"
                 style={{ color: "var(--text-primary)" }}
               >
-                第 2 层 · 按子 Agent 角色覆写（高级）
+                按角色设置
               </div>
               <div
                 className="text-[11.5px]"
                 style={{ color: "var(--text-muted)" }}
               >
-                按 Explore / Plan / Review / General 独立分配低成本快模型或深度推理模型
+                单独设置的角色优先使用指定模型。
               </div>
             </div>
           </div>
@@ -431,7 +431,7 @@ export function AgentRoutingTab({
                 enableRoleOverrides: enabled,
               })
             }
-            ariaLabel="启用按角色覆写子 Agent 模型"
+            ariaLabel="启用按角色覆写子智能体 模型"
           />
         </div>
 
@@ -511,7 +511,7 @@ export function AgentRoutingTab({
                       color: "var(--text-primary)",
                     }}
                   >
-                    <option value="__inherit__">继承全局子 Agent 设置</option>
+                    <option value="__inherit__">继承全局子智能体 设置</option>
                     {configuredProfiles.map((prof) => (
                       <optgroup key={prof.id} label={getProfileShortName(prof)}>
                         {getEnabledModelsForProfile(prof).map((m) => (

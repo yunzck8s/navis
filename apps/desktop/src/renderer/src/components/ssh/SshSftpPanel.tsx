@@ -8,12 +8,12 @@ import {
   Trash2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { isProdEnv } from "../../lib/opsTheme";
 import { parseSshError } from "../../lib/sshError";
 import { cn } from "../../lib/utils";
 import { useSshStore } from "../../store/useSshStore";
-import { useToastStore } from "../../store/useToastStore";
 import {
   DropdownMenu,
   type DropdownMenuItem,
@@ -193,18 +193,17 @@ export function SshSftpPanel({
           conflictPolicy: readSftpConflictPolicy(),
           symlinkPolicy: "reject",
         });
-        useToastStore.getState().push({
-          tone: "success",
-          title: `已加入上传队列 (${localPaths.length} 项)`,
+        navisToast.success(`已加入上传队列 (${localPaths.length} 项)`, {
+          id: `navis:sftp:batch:${hostId}`,
           description: targetDir,
+          duration: 3500,
         });
         if (useSshStore.getState().rightRailTab !== "transfers") {
           setRightRailTab("transfers");
         }
       } catch (err) {
-        useToastStore.getState().push({
-          tone: "error",
-          title: "发起 SFTP 上传失败",
+        navisToast.error("发起 SFTP 上传失败", {
+          id: `navis:sftp:batch:${hostId}`,
           description: parseSshError(err).message,
         });
       }
@@ -235,18 +234,17 @@ export function SshSftpPanel({
         mode: archiveMode ? "archive" : "file",
         conflictPolicy: readSftpConflictPolicy(),
       });
-      useToastStore.getState().push({
-        tone: "success",
-        title: `已加入下载队列 (${remotePaths.length} 项)`,
+      navisToast.success(`已加入下载队列 (${remotePaths.length} 项)`, {
+        id: `navis:sftp:batch:${hostId}`,
         description: localDir,
+        duration: 3500,
       });
       if (useSshStore.getState().rightRailTab !== "transfers") {
         setRightRailTab("transfers");
       }
     } catch (err) {
-      useToastStore.getState().push({
-        tone: "error",
-        title: "发起 SFTP 下载失败",
+      navisToast.error("发起 SFTP 下载失败", {
+        id: `navis:sftp:batch:${hostId}`,
         description: parseSshError(err).message,
       });
     }
@@ -257,15 +255,13 @@ export function SshSftpPanel({
       try {
         await getNavisApi().ssh.sftpSetPrivilege({ hostId, elevated: false });
         setElevated(false);
-        useToastStore.getState().push({
-          tone: "info",
-          title: "已退出 SFTP Root 提权模式",
+        navisToast.info("已退出 SFTP Root 提权模式", {
+          id: `navis:sftp:priv:${hostId}`,
         });
         void loadDirectory(currentPath);
       } catch (err) {
-        useToastStore.getState().push({
-          tone: "error",
-          title: "退出提权失败",
+        navisToast.error("退出提权失败", {
+          id: `navis:sftp:priv:${hostId}`,
           description: parseSshError(err).message,
         });
       }

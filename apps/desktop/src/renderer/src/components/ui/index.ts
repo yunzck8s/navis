@@ -42,6 +42,6 @@ export {
   type SegmentedControlOption,
   type SegmentedControlProps,
 } from "./SegmentedControl";
+export { NavisToaster } from "./NavisToaster";
 export { SplitHandle, type SplitHandleProps } from "./SplitHandle";
-export { ToastViewport } from "./ToastViewport";
 export { Tooltip, type TooltipProps, type TooltipSide } from "./Tooltip";

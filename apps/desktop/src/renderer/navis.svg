@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <title>Navis</title>
+  <defs>
+    <linearGradient id="face" x1="32" y1="36" x2="43" y2="101" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3B66F5"/>
+      <stop offset="1" stop-color="#1748EE"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="49" y1="58" x2="79" y2="70" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#091DA3"/>
+      <stop offset=".5" stop-color="#2334C9"/>
+      <stop offset="1" stop-color="#091DA3"/>
+    </linearGradient>
+    <linearGradient id="tip" x1="44" y1="84" x2="9" y2="119" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#0094FA"/>
+      <stop offset="1" stop-color="#21D4FF"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#fold)" d="M40 36H61L84 66 88 92H67L44 62Z"/>
+  <g id="needle">
+    <path fill="url(#face)" d="M8 118 33 36H61L44 87Z"/>
+    <path fill="url(#tip)" d="M8 118 44 87 13 101.6Z"/>
+  </g>
+  <use href="#needle" transform="rotate(180 64 64)"/>
+</svg>

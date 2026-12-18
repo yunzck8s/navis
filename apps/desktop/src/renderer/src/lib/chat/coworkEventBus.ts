@@ -3,8 +3,8 @@ import type { CoworkEvent } from "@navis/ipc-contract";
 type EventListener = (event: CoworkEvent) => void;
 
 interface PendingDeltaBatch {
-  textDelta?: { sessionId: string; timestamp: string; delta: string };
-  thinkingDelta?: { sessionId: string; timestamp: string; delta: string };
+  textDelta?: Extract<CoworkEvent, { type: "text.delta" }>;
+  thinkingDelta?: Extract<CoworkEvent, { type: "thinking.delta" }>;
   rafHandle: number | ReturnType<typeof setTimeout> | null;
   usingRaf: boolean;
 }
@@ -88,22 +88,8 @@ class CoworkEventBus {
       }
     }
 
-    if (batch.thinkingDelta) {
-      this.emitImmediate({
-        type: "thinking.delta",
-        sessionId: batch.thinkingDelta.sessionId,
-        timestamp: batch.thinkingDelta.timestamp,
-        delta: batch.thinkingDelta.delta,
-      });
-    }
-    if (batch.textDelta) {
-      this.emitImmediate({
-        type: "text.delta",
-        sessionId: batch.textDelta.sessionId,
-        timestamp: batch.textDelta.timestamp,
-        delta: batch.textDelta.delta,
-      });
-    }
+    if (batch.thinkingDelta) this.emitImmediate(batch.thinkingDelta);
+    if (batch.textDelta) this.emitImmediate(batch.textDelta);
   }
 
   private scheduleFlush(sessionId: string, batch: PendingDeltaBatch): void {
@@ -125,7 +111,7 @@ class CoworkEventBus {
 
   publish(event: CoworkEvent): void {
     const sid = event.sessionId;
-    if (event.type === "session.init") {
+    if (event.type === "session.init" || event.type === "queue.started") {
       this.runningSessions.add(sid);
     } else if (event.type === "turn.done") {
       this.runningSessions.delete(sid);
@@ -137,7 +123,7 @@ class CoworkEventBus {
         rafHandle: null,
         usingRaf: false,
       };
-      if (batch.thinkingDelta) {
+      if (batch.thinkingDelta || (batch.textDelta && batch.textDelta.turnId !== event.turnId)) {
         // Flush pending thinking before switching to text delta
         this.flushSession(sid);
       }
@@ -145,17 +131,10 @@ class CoworkEventBus {
         rafHandle: null,
         usingRaf: false,
       };
-      nextBatch.textDelta = nextBatch.textDelta
-        ? {
-            sessionId: sid,
-            timestamp: event.timestamp,
-            delta: nextBatch.textDelta.delta + event.delta,
-          }
-        : {
-            sessionId: sid,
-            timestamp: event.timestamp,
-            delta: event.delta,
-          };
+      nextBatch.textDelta = {
+        ...event,
+        delta: (nextBatch.textDelta?.delta ?? "") + event.delta,
+      };
       this.pendingDeltas.set(sid, nextBatch);
       this.scheduleFlush(sid, nextBatch);
       return;
@@ -167,7 +146,7 @@ class CoworkEventBus {
         rafHandle: null,
         usingRaf: false,
       };
-      if (batch.textDelta) {
+      if (batch.textDelta || (batch.thinkingDelta && batch.thinkingDelta.turnId !== event.turnId)) {
         // Flush pending text before switching to thinking delta
         this.flushSession(sid);
       }
@@ -175,17 +154,10 @@ class CoworkEventBus {
         rafHandle: null,
         usingRaf: false,
       };
-      nextBatch.thinkingDelta = nextBatch.thinkingDelta
-        ? {
-            sessionId: sid,
-            timestamp: event.timestamp,
-            delta: nextBatch.thinkingDelta.delta + event.delta,
-          }
-        : {
-            sessionId: sid,
-            timestamp: event.timestamp,
-            delta: event.delta,
-          };
+      nextBatch.thinkingDelta = {
+        ...event,
+        delta: (nextBatch.thinkingDelta?.delta ?? "") + event.delta,
+      };
       this.pendingDeltas.set(sid, nextBatch);
       this.scheduleFlush(sid, nextBatch);
       return;

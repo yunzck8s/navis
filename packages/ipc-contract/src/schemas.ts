@@ -28,6 +28,34 @@ export const ApprovalDecisionSchema = z.enum([
 ]);
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
 
+export const ApprovalRiskLevelSchema = z.enum([
+  "low",
+  "medium",
+  "high",
+  "destructive",
+]);
+export type ApprovalRiskLevel = z.infer<typeof ApprovalRiskLevelSchema>;
+
+export const ApprovalResolvedOutcomeSchema = z.enum([
+  "approved",
+  "rejected",
+  "cancelled",
+  "timed_out",
+]);
+export type ApprovalResolvedOutcome = z.infer<
+  typeof ApprovalResolvedOutcomeSchema
+>;
+
+export const ChannelBDecisionActionSchema = z.enum([
+  "approve",
+  "reconfirm",
+  "edit_and_approve",
+  "reject",
+]);
+export type ChannelBDecisionAction = z.infer<
+  typeof ChannelBDecisionActionSchema
+>;
+
 export const ModelTrackSchema = z.enum(["api-key", "external-gateway"]);
 export type ModelTrack = z.infer<typeof ModelTrackSchema>;
 
@@ -82,7 +110,9 @@ export const SubagentStepSchema = z.object({
   id: z.string(),
   tool: z.string(),
   arg: z.string().optional(),
-  status: z.enum(["running", "done", "error"]).default("done"),
+  status: z
+    .enum(["running", "done", "truncated", "error", "stopped"])
+    .default("done"),
   summary: z.string().optional(),
   timestamp: z.string().optional(),
 });
@@ -153,6 +183,9 @@ export const UploadedFileSchema = z.object({
   sizeBytes: z.number().nonnegative(),
   mimeType: z.string(),
   uploadedAt: z.string(),
+  pageCount: z.number().int().positive().optional(),
+  pdfStatus: z.enum(["pending", "ready", "error"]).optional(),
+  pdfError: z.string().optional(),
 });
 export type UploadedFile = z.infer<typeof UploadedFileSchema>;
 
@@ -231,10 +264,11 @@ export const TimelineEntrySchema = z.discriminatedUnion("kind", [
     title: z.string(),
     description: z.string().optional(),
     role: z.string().optional(),
+    provider: z.string().optional(),
     model: z.string().optional(),
     effort: z.string().optional(),
     parentToolCallId: z.string().optional(),
-    status: z.enum(["running", "done", "error"]),
+    status: z.enum(["running", "done", "truncated", "error", "stopped"]),
     progress: z.array(z.string()),
     steps: z.array(SubagentStepSchema).optional(),
     summary: z.string().optional(),
@@ -242,6 +276,10 @@ export const TimelineEntrySchema = z.discriminatedUnion("kind", [
     durationMs: z.number().optional(),
     toolCount: z.number().int().nonnegative().optional(),
     tokens: z.number().int().nonnegative().optional(),
+    costUsd: z.number().nonnegative().optional(),
+    truncated: z.boolean().optional(),
+    incomplete: z.boolean().optional(),
+    stopReason: z.string().optional(),
     timestamp: z.string(),
   }),
   z.object({
@@ -258,12 +296,16 @@ export const TimelineEntrySchema = z.discriminatedUnion("kind", [
   z.object({
     id: z.string(),
     kind: z.literal("turn_done"),
+    turnId: z.string().optional(),
+    status: z.enum(["completed", "failed", "cancelled"]).optional(),
+    error: z.string().optional(),
     durationMs: z.number().optional(),
     costUsd: z.number().optional(),
     inputTokens: z.number().optional(),
     outputTokens: z.number().optional(),
     reasoningTokens: z.number().optional(),
     cacheReadTokens: z.number().optional(),
+    cacheWriteTokens: z.number().optional(),
     contextWindow: z.number().int().positive().optional(),
     model: z.string().optional(),
     isError: z.boolean().optional(),
@@ -309,10 +351,13 @@ export const CoworkSessionSchema = CoworkSessionSummarySchema.extend({
   contextTokens: z.number().int().nonnegative().optional(),
   thinkingEnabled: z.boolean().optional(),
   thinkingEffort: ThinkingEffortLevelSchema.optional(),
+  readOnlySession: z.boolean().optional(),
+  activeLeafId: z.string().nullable().optional(),
   workspaceDir: z.string(),
   uploads: z.array(UploadedFileSchema),
   mounts: z.array(FolderMountSchema),
   outputs: z.array(OutputArtifactSchema),
+  presentedByTurn: z.record(z.array(z.string())).optional(),
   timeline: z.array(TimelineEntrySchema),
 });
 export type CoworkSession = z.infer<typeof CoworkSessionSchema>;
@@ -324,10 +369,19 @@ export const CreateSessionRequestSchema = z.object({
   permissionMode: PermissionModeSchema.optional(),
   thinkingEnabled: z.boolean().optional(),
   thinkingEffort: ThinkingEffortLevelSchema.optional(),
+  readOnlySession: z.boolean().optional(),
+  activeLeafId: z.string().nullable().optional(),
   initialFolderPath: z.string().optional(),
   initialFolderMode: MountModeSchema.optional(),
 });
 export type CreateSessionRequest = z.infer<typeof CreateSessionRequestSchema>;
+
+export const WorkspaceDiffRequestSchema = z.object({
+  sessionId: z.string(),
+  mountId: z.string(),
+  scope: z.enum(["unstaged", "staged", "turn"]),
+});
+export type WorkspaceDiffRequest = z.infer<typeof WorkspaceDiffRequestSchema>;
 
 export const SessionIdRequestSchema = z.object({
   sessionId: z.string().min(1),
@@ -413,6 +467,9 @@ export const RegenerateTurnRequestSchema = z.object({
   fromTimelineEntryId: z.string().optional(),
   thinkingEnabled: z.boolean().optional(),
   thinkingEffort: ThinkingEffortLevelSchema.optional(),
+  profileId: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  effort: ThinkingEffortLevelSchema.optional(),
 });
 export type RegenerateTurnRequest = z.infer<
   typeof RegenerateTurnRequestSchema
@@ -435,6 +492,17 @@ export const SteerMessageRequestSchema = z.object({
   interrupt: z.boolean().optional(),
 });
 export type SteerMessageRequest = z.infer<typeof SteerMessageRequestSchema>;
+
+export const ListBackgroundTasksRequestSchema = z.object({ sessionId: z.string().min(1).optional() });
+export interface BackgroundTask {
+  sessionId: string;
+  taskId: string;
+  command: string;
+  startedAt: string;
+  endedAt?: string;
+  status: "running" | "done" | "error" | "stopped";
+  output: string;
+}
 
 export const StopSubagentRequestSchema = z.object({
   sessionId: z.string().min(1),
@@ -477,6 +545,7 @@ export type TranscriptSearchHit = z.infer<typeof TranscriptSearchHitSchema>;
 
 export const CompactSessionRequestSchema = z.object({
   sessionId: z.string().min(1),
+  customInstructions: z.string().max(4000).optional(),
 });
 export type CompactSessionRequest = z.infer<typeof CompactSessionRequestSchema>;
 
@@ -489,6 +558,254 @@ export const CompactSessionResultSchema = z.object({
   message: z.string().optional(),
 });
 export type CompactSessionResult = z.infer<typeof CompactSessionResultSchema>;
+
+/* -------------------------------------------------------------------------- */
+/*  Pi Harness Frozen Schemas (Queue, Tree, Context Snapshot & Diagnostics)   */
+/* -------------------------------------------------------------------------- */
+
+export const QueuedMessageItemStatusSchema = z.enum([
+  "queued",
+  "starting",
+  "steering",
+]);
+export type QueuedMessageItemStatus = z.infer<
+  typeof QueuedMessageItemStatusSchema
+>;
+
+export const QueuedMessageItemSchema = z.object({
+  id: z.string().min(1),
+  text: z.string(),
+  attachments: z.array(z.string()).optional(),
+  createdAt: z.string(),
+  status: QueuedMessageItemStatusSchema,
+  steering: z.boolean().optional(),
+  lastStartError: z.string().optional(),
+});
+export type QueuedMessageItem = z.infer<typeof QueuedMessageItemSchema>;
+
+export const DiagnosticContextBadgeSchema = z.object({
+  label: z.string(),
+  tone: z.enum(["neutral", "info", "warning", "danger"]),
+});
+export type DiagnosticContextBadge = z.infer<
+  typeof DiagnosticContextBadgeSchema
+>;
+
+export const DiagnosticContextSectionSchema = z.object({
+  kind: z.enum([
+    "events",
+    "logs",
+    "previous_logs",
+    "yaml_diff",
+    "processes",
+    "metrics",
+    "command_output",
+  ]),
+  label: z.string(),
+  lineCount: z.number().int().nonnegative().optional(),
+});
+export type DiagnosticContextSection = z.infer<
+  typeof DiagnosticContextSectionSchema
+>;
+
+export const DiagnosticReturnAnchorSchema = z.discriminatedUnion("domain", [
+  z.object({
+    domain: z.literal("k8s"),
+    clusterId: z.string().min(1),
+    gvr: z.string().min(1),
+    kind: z.string().min(1),
+    name: z.string().min(1),
+    namespace: z.string().optional(),
+    tab: z.enum(["overview", "logs", "events", "yaml"]).optional(),
+  }),
+  z.object({
+    domain: z.literal("ssh"),
+    hostId: z.string().min(1),
+    tabId: z.string().optional(),
+    cwd: z.string().optional(),
+    filePath: z.string().optional(),
+  }),
+]);
+export type DiagnosticReturnAnchor = z.infer<
+  typeof DiagnosticReturnAnchorSchema
+>;
+
+export const DiagnosticContextAttachmentSchema = z.object({
+  id: z.string().min(1),
+  domain: z.enum(["k8s", "ssh"]),
+  envTag: z.string().optional(),
+  title: z.string(),
+  subtitle: z.string(),
+  triggerSource: z.enum([
+    "pod_status_badge",
+    "pod_logs",
+    "yaml_ssa_conflict",
+    "helm_release",
+    "ssh_failed_cmd",
+    "ssh_monitor_alert",
+    "ssh_process",
+    "ssh_remote_editor",
+  ]),
+  badges: z.array(DiagnosticContextBadgeSchema),
+  snapshotFilePath: z.string().min(1),
+  includedSections: z.array(DiagnosticContextSectionSchema),
+  returnAnchor: DiagnosticReturnAnchorSchema,
+});
+export type DiagnosticContextAttachment = z.infer<
+  typeof DiagnosticContextAttachmentSchema
+>;
+
+export const ContextSnapshotSchema = z.object({
+  contextWindow: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  percent: z.number().nonnegative(),
+  breakdown: z.object({
+    systemAndRules: z.number().int().nonnegative(),
+    history: z.number().int().nonnegative(),
+    toolCache: z.number().int().nonnegative(),
+    reasoning: z.number().int().nonnegative(),
+  }),
+  loadedAgentsFiles: z.array(
+    z.object({
+      path: z.string(),
+      bytes: z.number().int().nonnegative(),
+      preview: z.string(),
+    }),
+  ),
+  activeSkills: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      path: z.string(),
+      activatedAt: z.string().optional(),
+    }),
+  ),
+  compactionAnchors: z.array(
+    z.object({
+      entryId: z.string(),
+      timestamp: z.string(),
+      tokensBefore: z.number().int().nonnegative(),
+      tokensAfter: z.number().int().nonnegative(),
+      summaryPreview: z.string(),
+    }),
+  ),
+});
+export type ContextSnapshot = z.infer<typeof ContextSnapshotSchema>;
+
+export const SessionTreeNodeSchema = z.object({
+  id: z.string().min(1),
+  parentId: z.string().nullable(),
+  type: z.string(),
+  role: z
+    .enum(["user", "assistant", "toolResult", "compaction", "system", "other"])
+    .optional(),
+  preview: z.string().optional(),
+  timestamp: z.string(),
+  children: z.array(z.string()).default([]),
+  isActiveBranch: z.boolean().optional(),
+  label: z.string().optional(),
+});
+export type SessionTreeNode = z.infer<typeof SessionTreeNodeSchema>;
+
+export const SessionTreeSnapshotSchema = z.object({
+  sessionId: z.string().min(1),
+  activeLeafId: z.string().nullable(),
+  branchCount: z.number().int().nonnegative(),
+  nodes: z.array(SessionTreeNodeSchema),
+});
+export type SessionTreeSnapshot = z.infer<typeof SessionTreeSnapshotSchema>;
+
+export const NavigateBranchRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  targetEntryId: z.string().min(1),
+});
+export type NavigateBranchRequest = z.infer<typeof NavigateBranchRequestSchema>;
+
+export const NavigateBranchResultSchema = z.object({
+  ok: z.boolean(),
+  activeLeafId: z.string().nullable().optional(),
+  cancelled: z.boolean().optional(),
+  error: z.string().optional(),
+  code: z.string().optional(),
+});
+export type NavigateBranchResult = z.infer<typeof NavigateBranchResultSchema>;
+
+export const ForkSessionRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  fromEntryId: z.string().min(1),
+  title: z.string().max(120).optional(),
+});
+export type ForkSessionRequest = z.infer<typeof ForkSessionRequestSchema>;
+
+export const ForkSessionResultSchema = z.object({
+  ok: z.boolean(),
+  session: CoworkSessionSchema.optional(),
+  error: z.string().optional(),
+  code: z.string().optional(),
+});
+export type ForkSessionResult = z.infer<typeof ForkSessionResultSchema>;
+
+export const DispatchNextQueuedRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  expectedItemId: z.string().min(1),
+  turnId: z.string().min(1),
+});
+export type DispatchNextQueuedRequest = z.infer<
+  typeof DispatchNextQueuedRequestSchema
+>;
+
+export const DispatchNextQueuedResultSchema = z.object({
+  ok: z.boolean(),
+  reason: z.string().optional(),
+  error: z.string().optional(),
+});
+export type DispatchNextQueuedResult = z.infer<
+  typeof DispatchNextQueuedResultSchema
+>;
+
+export const ReorderQueueRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  orderedIds: z.array(z.string().min(1)),
+});
+export type ReorderQueueRequest = z.infer<typeof ReorderQueueRequestSchema>;
+
+export const EnqueueFollowUpRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  itemId: z.string().min(1),
+  text: z.string().trim().min(1),
+  attachments: z.array(z.string()).optional(),
+});
+export type EnqueueFollowUpRequest = z.infer<typeof EnqueueFollowUpRequestSchema>;
+
+export const UpdateQueuedRequestSchema = EnqueueFollowUpRequestSchema;
+export type UpdateQueuedRequest = z.infer<typeof UpdateQueuedRequestSchema>;
+
+export const PromoteQueuedToSteerRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  itemId: z.string().min(1),
+});
+export type PromoteQueuedToSteerRequest = z.infer<
+  typeof PromoteQueuedToSteerRequestSchema
+>;
+
+export const ResumeQueueRequestSchema = z.object({
+  sessionId: z.string().min(1),
+});
+export type ResumeQueueRequest = z.infer<typeof ResumeQueueRequestSchema>;
+
+export const RemoveQueuedRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  itemId: z.string().min(1),
+});
+export type RemoveQueuedRequest = z.infer<typeof RemoveQueuedRequestSchema>;
+
+export const QueueMutationResultSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  code: z.string().optional(),
+  items: z.array(QueuedMessageItemSchema).optional(),
+});
+export type QueueMutationResult = z.infer<typeof QueueMutationResultSchema>;
 
 /* -------------------------------------------------------------------------- */
 /*  navis.approval                                                            */
@@ -510,13 +827,24 @@ export const PendingApprovalSchema = z.object({
   toolName: z.string(),
   title: z.string(),
   summary: z.string(),
+  riskReason: z.string().optional(),
   input: z.unknown(),
   diffPreview: z.string().optional(),
   clusterId: z.string().optional(),
-  riskLevel: z.enum(["low", "medium", "high", "destructive"]),
+  riskLevel: ApprovalRiskLevelSchema,
   mountId: z.string().optional(),
   targetPath: z.string().optional(),
   createdAt: z.string(),
+  revision: z.number().int().positive().optional(),
+  confirmToken: z.string().min(1).optional(),
+  invocationId: z.string().min(1).optional(),
+  validationError: z.string().optional(),
+  expiresAt: z.string().optional(),
+  timeoutMs: z.number().int().positive().optional(),
+  editableInput: z.boolean().optional(),
+  isProdTarget: z.boolean().optional(),
+  requiresReconfirmation: z.boolean().optional(),
+  originalInput: z.record(z.unknown()).optional(),
 });
 export type PendingApproval = z.infer<typeof PendingApprovalSchema>;
 
@@ -525,13 +853,109 @@ export const ApprovalRequestSchema = PendingApprovalSchema.extend({
 });
 export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
 
-export const ApprovalDecideRequestSchema = z.object({
+const ChannelBDecideApproveSchema = z.object({
   approvalId: z.string().min(1),
-  decision: ApprovalDecisionSchema,
+  action: z.literal("approve"),
+  decision: z.enum(["allow", "allow_always"]),
+  revision: z.number().int().positive(),
+  confirmToken: z.string().trim().min(1),
   reason: z.string().max(500).optional(),
-  updatedInput: z.record(z.unknown()).optional(),
+  updatedInput: z.never().optional(),
+  allowAlways: z.never().optional(),
 });
-export type ApprovalDecideRequest = z.infer<typeof ApprovalDecideRequestSchema>;
+
+const ChannelBDecideReconfirmSchema = z.object({
+  approvalId: z.string().min(1),
+  action: z.literal("reconfirm"),
+  decision: z.literal("allow"),
+  revision: z.number().int().positive(),
+  confirmToken: z.string().trim().min(1),
+  reason: z.string().max(500).optional(),
+  updatedInput: z.never().optional(),
+  allowAlways: z.never().optional(),
+});
+
+const ChannelBDecideEditAndApproveSchema = z.object({
+  approvalId: z.string().min(1),
+  action: z.literal("edit_and_approve"),
+  decision: z.literal("allow"),
+  revision: z.number().int().positive(),
+  confirmToken: z.string().trim().min(1),
+  updatedInput: z.record(z.unknown()),
+  reason: z.string().max(500).optional(),
+  allowAlways: z.never().optional(),
+});
+
+const ChannelBDecideRejectSchema = z.object({
+  approvalId: z.string().min(1),
+  action: z.literal("reject"),
+  decision: z.literal("deny"),
+  revision: z.number().int().positive(),
+  confirmToken: z.string().trim().min(1),
+  reason: z.string().max(500).optional(),
+  updatedInput: z.never().optional(),
+  allowAlways: z.never().optional(),
+});
+
+export const ChannelBDecideApprovalRequestSchema = z.discriminatedUnion(
+  "action",
+  [
+    ChannelBDecideApproveSchema,
+    ChannelBDecideReconfirmSchema,
+    ChannelBDecideEditAndApproveSchema,
+    ChannelBDecideRejectSchema,
+  ],
+);
+export type ChannelBDecideApprovalRequest = z.infer<
+  typeof ChannelBDecideApprovalRequestSchema
+>;
+
+export const LegacyDecideApprovalRequestSchema = z
+  .object({
+    approvalId: z.string().min(1),
+    action: z.never().optional(),
+    decision: ApprovalDecisionSchema,
+    reason: z.string().max(500).optional(),
+    updatedInput: z.record(z.unknown()).optional(),
+    revision: z.number().int().positive().optional(),
+    confirmToken: z.string().trim().min(1).optional(),
+    allowAlways: z.boolean().optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.allowAlways === undefined) return;
+    const contradictory =
+      (val.decision === "allow" && val.allowAlways === true) ||
+      (val.decision === "allow_always" && val.allowAlways === false) ||
+      ((val.decision === "deny" || val.decision === "upgrade_rwd") &&
+        val.allowAlways === true);
+    if (contradictory) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["allowAlways"],
+        message: `Contradictory allowAlways=${String(val.allowAlways)} with decision="${val.decision}"`,
+      });
+    }
+  });
+export type LegacyDecideApprovalRequest = z.infer<
+  typeof LegacyDecideApprovalRequestSchema
+>;
+
+export const DecideApprovalRequestSchema = z.union([
+  ChannelBDecideApprovalRequestSchema,
+  LegacyDecideApprovalRequestSchema,
+]);
+export type DecideApprovalRequest = z.infer<typeof DecideApprovalRequestSchema>;
+
+export const ApprovalDecideRequestSchema = DecideApprovalRequestSchema;
+export type ApprovalDecideRequest = DecideApprovalRequest;
+
+export const DecideApprovalResultSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  code: z.string().optional(),
+  retained: z.boolean().optional(),
+});
+export type DecideApprovalResult = z.infer<typeof DecideApprovalResultSchema>;
 
 export const DialogQuestionOptionSchema = z.object({
   label: z.string(),
@@ -986,7 +1410,7 @@ export const AppSettingsSchema = z.object({
   // Capabilities
   defaultThinkingEnabled: z.boolean().default(true),
   defaultThinkingEffort: ThinkingEffortLevelSchema.default("high"),
-  autoOpenOutputs: z.boolean().default(true),
+  autoOpenOutputs: z.boolean().default(false),
   renderDiagrams: z.boolean().default(true),
   sendKey: SendKeySchema.default("enter"),
 

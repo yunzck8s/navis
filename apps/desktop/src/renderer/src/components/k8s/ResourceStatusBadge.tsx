@@ -1,8 +1,10 @@
 import type { K8sClusterStatus } from "@navis/ipc-contract";
 import { AlertTriangle, Sparkles } from "lucide-react";
 import { useRef, useState } from "react";
+import { K8S_SEMANTIC_TOKENS } from "../../lib/k8sTheme";
 import { cn } from "../../lib/utils";
 import { Button, Popover } from "../ui";
+import { NavisIcon } from "../ui/NavisIcon";
 
 export type StatusTone = "success" | "warning" | "danger" | "muted" | "info";
 
@@ -89,44 +91,13 @@ function getToneStyles(tone: StatusTone): {
   border: string;
   dot: string;
 } {
-  switch (tone) {
-    case "success":
-      return {
-        color: "var(--success)",
-        bg: "var(--success-soft)",
-        border: "color-mix(in srgb, var(--success) 28%, transparent)",
-        dot: "var(--success)",
-      };
-    case "warning":
-      return {
-        color: "var(--warning)",
-        bg: "var(--warning-soft)",
-        border: "color-mix(in srgb, var(--warning) 30%, transparent)",
-        dot: "var(--warning)",
-      };
-    case "danger":
-      return {
-        color: "var(--danger)",
-        bg: "var(--danger-soft)",
-        border: "color-mix(in srgb, var(--danger) 30%, transparent)",
-        dot: "var(--danger)",
-      };
-    case "info":
-      return {
-        color: "var(--accent)",
-        bg: "var(--accent-soft)",
-        border: "color-mix(in srgb, var(--accent) 28%, transparent)",
-        dot: "var(--accent)",
-      };
-    case "muted":
-    default:
-      return {
-        color: "var(--text-secondary)",
-        bg: "var(--bg-active)",
-        border: "var(--border-subtle)",
-        dot: "var(--text-muted)",
-      };
-  }
+  const ramp = K8S_SEMANTIC_TOKENS[tone] ?? K8S_SEMANTIC_TOKENS.muted;
+  return {
+    color: ramp.fg,
+    bg: ramp.soft,
+    border: ramp.border,
+    dot: tone === "muted" ? "var(--ink-muted)" : ramp.fg,
+  };
 }
 
 export interface ResourceStatusBadgeProps {
@@ -160,6 +131,8 @@ export function ResourceStatusBadge({
       className={cn("relative inline-flex items-center gap-1.5", className)}
     >
       <span
+        data-testid="resource-status-badge-pill"
+        data-tone={effectiveTone}
         className={cn(
           "inline-flex items-center gap-1.5 rounded-md font-medium whitespace-nowrap",
           compact
@@ -197,12 +170,12 @@ export function ResourceStatusBadge({
               setPopoverOpen((v) => !v);
             }}
             className="cds-icon-press inline-flex size-5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--bg-hover)]"
-            style={{ color: "var(--warning)" }}
+            style={{ color: "var(--sem-warning)" }}
             title="查看异常告警详情"
             aria-label="查看异常告警详情"
             aria-expanded={popoverOpen}
           >
-            <AlertTriangle className="size-3.5" />
+            <NavisIcon icon={AlertTriangle} scale="sm" />
           </button>
 
           <Popover
@@ -218,16 +191,16 @@ export function ResourceStatusBadge({
               <div className="mb-2 flex items-center justify-between gap-2">
                 <span
                   className="flex items-center gap-1.5 text-[12px] font-semibold"
-                  style={{ color: "var(--warning)" }}
+                  style={{ color: "var(--sem-warning)" }}
                 >
-                  <AlertTriangle className="size-3.5 shrink-0" />
+                  <NavisIcon icon={AlertTriangle} scale="sm" />
                   <span>异常告警 ({warnings!.length})</span>
                 </span>
                 {onDiagnose && (
                   <Button
                     variant="ai"
                     size="xs"
-                    leftIcon={<Sparkles className="size-3" />}
+                    leftIcon={<NavisIcon icon={Sparkles} scale="xs" />}
                     onClick={(e) => {
                       e.stopPropagation();
                       setPopoverOpen(false);

@@ -41,7 +41,7 @@
         <uap3:Extension Category="windows.protocol">
           <uap3:Protocol Name="navis" />
         </uap3:Extension>
-        <desktop6:Extension Category="windows.service" Executable="resources\bin\navis-cowork-svc.exe" EntryPoint="Windows.FullTrustApplication">
+        <desktop6:Extension Category="windows.service" Executable="app\resources\bin\navis-cowork-svc.exe" EntryPoint="Windows.FullTrustApplication">
           <desktop6:Service Name="NavisCoworkSvc" StartupType="manual" StartAccount="localSystem" />
         </desktop6:Extension>
       </Extensions>

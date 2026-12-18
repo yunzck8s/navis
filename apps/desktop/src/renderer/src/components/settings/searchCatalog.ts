@@ -82,7 +82,7 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchItem[] = [
   {
     id: "agent-routing",
     tab: "agents",
-    title: "主 / 子 Agent 模型分层调度",
+    title: "主智能体与子智能体模型",
     keywords: "subagent agent explore plan review 子agent 调度 分层 跨供应商",
   },
   {

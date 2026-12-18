@@ -3,7 +3,13 @@ export type AppShortcutActionId =
   | "commandPalette"
   | "toggleSidebar"
   | "openSettings"
-  | "focusComposer";
+  | "focusComposer"
+  | "workspaceCowork"
+  | "workspaceK8s"
+  | "workspaceSsh"
+  | "workspaceSkillsMcp"
+  | "workspaceSchedules"
+  | "focusNotifications";
 
 export type KeyboardShortcutScope =
   | "k8s-main-view"
@@ -140,7 +146,59 @@ export const APP_SHORTCUT_ACTIONS: AppShortcutActionSpec[] = [
     description: "将键盘焦点快速定位到当前对话输入框",
     defaultAccelerator: "Mod+L",
   },
+  {
+    id: "workspaceCowork",
+    label: "切换至 Cowork 工作区",
+    description: "无损切换至 Cowork AI 协作工作区",
+    defaultAccelerator: "Mod+1",
+  },
+  {
+    id: "workspaceK8s",
+    label: "切换至 K8s 工作区",
+    description: "无损切换至 Kubernetes 多集群工作台",
+    defaultAccelerator: "Mod+2",
+  },
+  {
+    id: "workspaceSsh",
+    label: "切换至 SSH 工作区",
+    description: "无损切换至 Linux SSH / SFTP 运维工作台",
+    defaultAccelerator: "Mod+3",
+  },
+  {
+    id: "workspaceSkillsMcp",
+    label: "切换至技能与 MCP",
+    description: "打开协作技能与外部 MCP 工具配置视图",
+    defaultAccelerator: "Mod+4",
+  },
+  {
+    id: "workspaceSchedules",
+    label: "切换至定时任务",
+    description: "打开定时巡检与计划任务视图",
+    defaultAccelerator: "Mod+5",
+  },
+  {
+    id: "focusNotifications",
+    label: "聚焦 / 展开通知中心",
+    description: "将焦点移至 Sonner 通知栈并展开未读通知",
+    defaultAccelerator: "Alt+T",
+  },
 ];
+
+/**
+ * Matches Alt+1..9 (without Ctrl/Meta/Shift) for workspace-internal tab switching
+ * in K8s and SSH Dockview groups, freeing Mod+1/2/3 for global workspace switching.
+ */
+export function matchesAltTabIndex(e: KeyboardEvent): number | null {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return null;
+  if (/^[1-9]$/.test(e.key)) {
+    return Number.parseInt(e.key, 10) - 1;
+  }
+  const codeMatch = /^Digit([1-9])$/.exec(e.code);
+  if (codeMatch) {
+    return Number.parseInt(codeMatch[1], 10) - 1;
+  }
+  return null;
+}
 
 export function resolveShortcut(
   actionId: AppShortcutActionId,

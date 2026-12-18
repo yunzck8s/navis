@@ -9,8 +9,9 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { navisToast } from "../../../lib/feedback/toast";
 import { useK8sStore } from "../../../store/useK8sStore";
-import { useToastStore } from "../../../store/useToastStore";
+import { NavisToaster } from "../../ui/NavisToaster";
 import { isRbacVerbAllowed, ResourceActionMenu } from "../ResourceActionMenu";
 
 const POD_ITEM: K8sCompactItem = {
@@ -101,7 +102,7 @@ describe("ResourceActionMenu RBAC fail-closed & confirmation flows", () => {
 
   beforeEach(() => {
     origNavis = (window as unknown as { navis?: unknown }).navis;
-    useToastStore.getState().clear();
+    navisToast.dismiss();
     useK8sStore.setState({
       clusters: [BASE_CLUSTER],
       lastMutatedResource: null,
@@ -134,7 +135,7 @@ describe("ResourceActionMenu RBAC fail-closed & confirmation flows", () => {
   afterEach(() => {
     cleanup();
     (window as unknown as { navis?: unknown }).navis = origNavis;
-    useToastStore.getState().clear();
+    navisToast.dismiss();
     vi.restoreAllMocks();
   });
 
@@ -206,12 +207,15 @@ describe("ResourceActionMenu RBAC fail-closed & confirmation flows", () => {
 
     const onActionComplete = vi.fn();
     render(
-      <ResourceActionMenu
-        clusterId="cls-1"
-        item={STS_ITEM}
-        variant="toolbar"
-        onActionComplete={onActionComplete}
-      />,
+      <>
+        <ResourceActionMenu
+          clusterId="cls-1"
+          item={STS_ITEM}
+          variant="toolbar"
+          onActionComplete={onActionComplete}
+        />
+        <NavisToaster />
+      </>,
     );
 
     // Clicking Restart opens L1 ConfirmDialog and does NOT execute yet
@@ -233,9 +237,14 @@ describe("ResourceActionMenu RBAC fail-closed & confirmation flows", () => {
     });
     expect(onActionComplete).toHaveBeenCalledTimes(1);
     expect(useK8sStore.getState().lastMutatedResource?.uid).toBe("sts-1");
-    expect(useToastStore.getState().toasts.some((t) => t.tone === "success")).toBe(
-      true,
-    );
+    await waitFor(() => {
+      const list = document.querySelector<HTMLElement>("[data-sonner-toaster]");
+      expect(list).not.toBeNull();
+      const successCard = list?.querySelector(
+        '[data-sonner-toast][data-type="success"]',
+      );
+      expect(successCard).not.toBeNull();
+    });
   });
 
   it("Cordon opens L1 ConfirmDialog before executing", async () => {

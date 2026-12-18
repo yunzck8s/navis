@@ -54,7 +54,6 @@ type Manager struct {
 	hideGlobs       []string
 	state           string
 	vmID            string
-	vmGUID          guid.GUID
 	handle          ComputeSystemHandle
 	vmCtx           context.Context
 	vmCancel        context.CancelFunc
@@ -439,7 +438,6 @@ func (m *Manager) StartVM(ctx context.Context, p vmproto.StartVMParams) (vmproto
 	prevState := m.state
 	m.state = vmproto.VMStateStarting
 	m.vmID = vmID
-	m.vmGUID = vmGUID
 	m.lastHCSJSON = string(hcsJSONBytes)
 	m.guestConnected = false
 	m.guestReadyCh = make(chan struct{})
@@ -464,8 +462,15 @@ func (m *Manager) StartVM(ctx context.Context, p vmproto.StartVMParams) (vmproto
 		return vmproto.StartVMResult{}, err
 	}
 
-	// Start HvSocket listener for guest userspace network framing (best-effort if unavailable in mock).
-	if netLn, err := NewHVSocketListener(m.transport, vmGUID, resolved.NetworkPort); err == nil {
+	// Hyper-V assigns a separate RuntimeId for AF_HYPERV addressing.
+	runtimeID, err := m.hcs.RuntimeID(handle)
+	if err != nil {
+		_ = m.hcs.TerminateComputeSystem(handle, "")
+		_ = m.hcs.CloseComputeSystem(handle)
+		m.failStart(vmCancel, fmt.Sprintf("query HCS RuntimeId failed: %v", err))
+		return vmproto.StartVMResult{}, err
+	}
+	if netLn, err := NewHVSocketListener(m.transport, runtimeID, resolved.NetworkPort); err == nil {
 		if err := netLn.Start(); err == nil {
 			m.mu.Lock()
 			m.netListener = netLn
@@ -487,7 +492,7 @@ func (m *Manager) StartVM(ctx context.Context, p vmproto.StartVMParams) (vmproto
 	m.emitStateChanged(vmproto.VMStateRunning, vmproto.VMStateStarting, false, "compute system started")
 
 	// Dial guestd RPC over Hyper-V socket asynchronously.
-	go m.connectGuestLoop(vmCtx, vmGUID, resolved.GuestRPCPort)
+	go m.connectGuestLoop(vmCtx, runtimeID, resolved.GuestRPCPort)
 
 	guestConnected := false
 	if p.WaitForGuest {
@@ -536,12 +541,16 @@ func (m *Manager) waitForGuest(ctx context.Context, readyCh <-chan struct{}, tim
 
 func (m *Manager) connectGuestLoop(vmCtx context.Context, vmGUID guid.GUID, port uint32) {
 	backoff := 100 * time.Millisecond
+	// Bound outstanding native operations, including attempts blocked during boot.
+	slots := make(chan struct{}, 8)
 	for {
 		if vmCtx.Err() != nil {
 			return
 		}
 		dialCtx, cancel := context.WithTimeout(vmCtx, 2*time.Second)
-		conn, err := m.transport.Dial(dialCtx, vmGUID, port)
+		conn, err := dialGuest(dialCtx, slots, func() (net.Conn, error) {
+			return m.transport.Dial(dialCtx, vmGUID, port)
+		})
 		cancel()
 		if err != nil {
 			select {
@@ -635,6 +644,7 @@ func (m *Manager) replayStateToGuest(ctx context.Context, peer *vmproto.Peer) {
 		var res vmproto.MountPathResult
 		err := peer.Call(callCtx, vmproto.MethodMountPath, vmproto.MountPathParams{
 			ShareName: share.ShareName,
+			Plan9Port: uint32(share.Port),
 			HostPath:  share.HostPath,
 			GuestPath: share.GuestPath,
 			Mode:      share.Mode,
@@ -823,6 +833,7 @@ func (m *Manager) MountPath(ctx context.Context, p vmproto.MountPathParams) (vmp
 		guestReq := vmproto.MountPathParams{
 			SessionID: p.SessionID,
 			ShareName: tr.State.ShareName,
+			Plan9Port: uint32(tr.State.Port),
 			HostPath:  tr.State.HostPath,
 			GuestPath: tr.State.GuestPath,
 			Mode:      tr.State.Mode,

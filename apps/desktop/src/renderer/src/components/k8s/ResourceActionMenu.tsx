@@ -1318,7 +1318,7 @@ export function ResourceActionMenu({
     {
       id: "diagnose",
       label: "AI 诊断",
-      icon: <Sparkles className="size-3.5" style={{ color: "var(--claude)" }} />,
+      icon: <Sparkles className="size-3.5" style={{ color: "var(--ws-cowork)" }} />,
       disabled: busy || diagnosing,
       onSelect: () => void handleDiagnose(),
     },

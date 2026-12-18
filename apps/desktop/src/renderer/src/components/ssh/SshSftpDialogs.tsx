@@ -14,10 +14,10 @@ import {
 } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { parseSshError } from "../../lib/sshError";
 import { useSshStore } from "../../store/useSshStore";
-import { useToastStore } from "../../store/useToastStore";
 import { Button, FormDialog, IconButton, Popover } from "../ui";
 import { joinRemotePath, parentRemotePath } from "./SshSftpHelpers";
 
@@ -59,9 +59,8 @@ export function SshSftpMkdirDialog({
             path: joinRemotePath(currentDir, name.trim()),
             recursive: true,
           });
-          useToastStore.getState().push({
-            tone: "success",
-            title: "已新建远端文件夹",
+          navisToast.success("已新建远端文件夹", {
+            id: `navis:sftp:mkdir:${hostId}:${name.trim()}`,
             description: name.trim(),
           });
           onDone();
@@ -124,9 +123,8 @@ export function SshSftpRenameDialog({
             oldPath: entry.path,
             newPath,
           });
-          useToastStore.getState().push({
-            tone: "success",
-            title: "已重命名",
+          navisToast.success("已重命名", {
+            id: `navis:sftp:rename:${hostId}:${entry.path}`,
             description: `${entry.name} -> ${nextName.trim()}`,
           });
           onDone();
@@ -182,9 +180,8 @@ export function SshSftpPrivilegeDialog({
           if (!res.elevated) {
             return { ok: false, error: "sudo sftp-server 提权未验证通过" };
           }
-          useToastStore.getState().push({
-            tone: "warning",
-            title: "已开启 SFTP Root 提权模式",
+          navisToast.warning("已开启 SFTP Root 提权模式", {
+            id: `navis:sftp:priv:${hostId}`,
             description: `已实证验证 UID=${res.verifiedUid ?? 0}`,
           });
           onElevated(res.verifiedUid);
@@ -263,9 +260,8 @@ export function SshSftpCrossTransferDialog({
             targetDir: targetDir.trim(),
             conflictPolicy: policy,
           });
-          useToastStore.getState().push({
-            tone: "success",
-            title: "已启动跨机 SFTP 直传任务",
+          navisToast.success("已启动跨机 SFTP 直传任务", {
+            id: `navis:sftp:batch:${sourceHostId}->${targetHostId}`,
             description: `${sourcePaths.length} 项 -> ${targetDir.trim()}`,
           });
           if (useSshStore.getState().rightRailTab !== "transfers") {
@@ -392,9 +388,8 @@ export function SshSftpBookmarksPopover({
       });
       await load();
     } catch (err) {
-      useToastStore.getState().push({
-        tone: "error",
-        title: "保存书签失败",
+      navisToast.error("保存书签失败", {
+        id: `navis:ssh:bookmark:${hostId}:${currentPath}`,
         description: parseSshError(err).message,
       });
     } finally {
@@ -407,9 +402,8 @@ export function SshSftpBookmarksPopover({
       await getNavisApi().ssh.deleteBookmark({ bookmarkId });
       setBookmarks((prev) => prev.filter((b) => b.id !== bookmarkId));
     } catch (err) {
-      useToastStore.getState().push({
-        tone: "error",
-        title: "删除书签失败",
+      navisToast.error("删除书签失败", {
+        id: `navis:ssh:bookmark:delete:${bookmarkId}`,
         description: parseSshError(err).message,
       });
     }

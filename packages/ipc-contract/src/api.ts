@@ -4,16 +4,21 @@ import type {
   AddMcpServerRequest,
   AgentModelConfig,
   AnswerDialogRequest,
-  ApprovalDecideRequest,
   AppSettings,
   AppSettingsPatch,
   CompactSessionRequest,
   CompactSessionResult,
+  ContextSnapshot,
   CoworkSession,
   CoworkSessionSummary,
   CreateScheduleRequest,
   CreateSessionRequest,
+  DecideApprovalRequest,
+  DecideApprovalResult,
   DeleteModelProfileRequest,
+  DispatchNextQueuedRequest,
+  DispatchNextQueuedResult,
+  EnqueueFollowUpRequest,
   EditAndResendRequest,
   ExecutionMode,
   ExportDataResult,
@@ -21,6 +26,8 @@ import type {
   FetchProfileModelsRequest,
   FetchProfileModelsResult,
   FolderMount,
+  ForkSessionRequest,
+  ForkSessionResult,
   GatewayStatus,
   K8sActionRequest,
   K8sActionResult,
@@ -79,32 +86,42 @@ import type {
   ListPendingApprovalsResponse,
   McpServerConfig,
   ModelProfile,
+  NavigateBranchRequest,
+  NavigateBranchResult,
   OpenConfigFileRequest,
   OpenExternalUrlRequest,
   OpenPathRequest,
   OutputArtifact,
   OutputPreview,
   PlatformInfo,
+  PromoteQueuedToSteerRequest,
   PruneInactiveSessionsRequest,
   PruneInactiveSessionsResult,
+  QueueMutationResult,
   ReadOutputPreviewRequest,
   RegenerateTurnRequest,
   ReloadMcpServerRequest,
   RemoveMcpServerRequest,
+  RemoveQueuedRequest,
   RemoveUploadedFileRequest,
+  ReorderQueueRequest,
+  ResumeQueueRequest,
   SaveModelProfileRequest,
   ScheduleIdRequest,
   ScheduleItem,
   SelectFilesRequest,
   SelectFolderRequest,
   SendMessageRequest,
+  WorkspaceDiffRequest,
   SessionIdRequest,
+  SessionTreeSnapshot,
   SetExecutionModeRequest,
   SetPermissionModeRequest,
   SetSessionModelRequest,
   SetThinkingConfigRequest,
   SkillInfo,
   SteerMessageRequest,
+  BackgroundTask,
   StopSubagentRequest,
   SshActiveContext,
   SshAuditEntry,
@@ -198,6 +215,7 @@ import type {
   TranscriptSearchHit,
   TranscriptSearchRequest,
   UpdateFolderMountModeRequest,
+  UpdateQueuedRequest,
   UploadedFile,
   UploadFilesRequest,
   UploadPastedFileRequest,
@@ -234,6 +252,7 @@ export interface NavisPreloadApi {
     listSessions(): Promise<CoworkSessionSummary[]>;
     createSession(req?: CreateSessionRequest): Promise<CoworkSession>;
     getSession(req: SessionIdRequest): Promise<CoworkSession | null>;
+    renameSession(req: SessionIdRequest & { title: string }): Promise<void>;
     deleteSession(req: SessionIdRequest): Promise<{ ok: boolean }>;
     sendMessage(req: SendMessageRequest): Promise<{ ok: boolean }>;
     interruptSession(req: SessionIdRequest): Promise<{ ok: boolean }>;
@@ -252,7 +271,10 @@ export interface NavisPreloadApi {
     steerMessage(
       req: SteerMessageRequest,
     ): Promise<{ ok: boolean; delivered?: boolean }>;
+    listBackgroundTasks(req: { sessionId?: string }): Promise<BackgroundTask[]>;
+    stopBackgroundTask(req: StopSubagentRequest): Promise<{ ok: boolean }>;
     stopSubagent(req: StopSubagentRequest): Promise<{ ok: boolean }>;
+    workspaceDiff(req: WorkspaceDiffRequest): Promise<string>;
     listOutputs(req: SessionIdRequest): Promise<OutputArtifact[]>;
     readOutputPreview(req: ReadOutputPreviewRequest): Promise<OutputPreview>;
     exportOutput(
@@ -262,11 +284,26 @@ export interface NavisPreloadApi {
       req: TranscriptSearchRequest,
     ): Promise<TranscriptSearchHit[]>;
     compactSession(req: CompactSessionRequest): Promise<CompactSessionResult>;
+    enqueueFollowUp(req: EnqueueFollowUpRequest): Promise<QueueMutationResult>;
+    dispatchNextQueued(
+      req: DispatchNextQueuedRequest,
+    ): Promise<DispatchNextQueuedResult>;
+    reorderQueue(req: ReorderQueueRequest): Promise<QueueMutationResult>;
+    updateQueued(req: UpdateQueuedRequest): Promise<QueueMutationResult>;
+    promoteQueuedToSteer(
+      req: PromoteQueuedToSteerRequest,
+    ): Promise<QueueMutationResult>;
+    resumeQueue(req: ResumeQueueRequest): Promise<QueueMutationResult>;
+    removeQueued(req: RemoveQueuedRequest): Promise<QueueMutationResult>;
+    getContextSnapshot(req: SessionIdRequest): Promise<ContextSnapshot>;
+    getSessionTree(req: SessionIdRequest): Promise<SessionTreeSnapshot>;
+    navigateBranch(req: NavigateBranchRequest): Promise<NavigateBranchResult>;
+    forkSession(req: ForkSessionRequest): Promise<ForkSessionResult>;
     onEvent(listener: (event: CoworkEvent) => void): () => void;
   };
   approval: {
     listPending(): Promise<ListPendingApprovalsResponse>;
-    decide(req: ApprovalDecideRequest): Promise<{ ok: boolean }>;
+    decide(req: DecideApprovalRequest): Promise<DecideApprovalResult>;
     answerDialog(req: AnswerDialogRequest): Promise<{ ok: boolean }>;
   };
   models: {

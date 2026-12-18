@@ -14,8 +14,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { navisToast } from "../../../lib/feedback/toast";
 import { useK8sStore } from "../../../store/useK8sStore";
-import { useToastStore } from "../../../store/useToastStore";
 import { PortForwardsView } from "../PortForwardsView";
 
 const CLUSTER: K8sClusterSummary = {
@@ -114,10 +114,11 @@ describe("PortForwardsView Phase 3 Smart Picker, Protocol Toggle & Reconnect", (
       activeClusterId: CLUSTER.id,
       portForwards: [],
     });
-    useToastStore.setState({ toasts: [] });
+    navisToast.dismiss();
   });
 
   afterEach(() => {
+    navisToast.dismiss();
     cleanup();
     (window as unknown as { navis?: unknown }).navis = origNavis;
     Object.defineProperty(navigator, "clipboard", {

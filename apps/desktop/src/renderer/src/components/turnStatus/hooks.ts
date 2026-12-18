@@ -17,6 +17,7 @@ export type StepStatusState =
   | "failed"
   | "denied"
   | "stopped"
+  | "cancelled"
   | "done";
 
 export function prefersReducedMotion(): boolean {
@@ -126,7 +127,7 @@ function formatCategoryBucketPhrase(
     case "web_fetch":
       return `读取了 ${effectiveCount} 个网页`;
     case "task":
-      return `调度了 ${effectiveCount} 个子代理`;
+      return `调度了 ${effectiveCount} 个子智能体`;
     case "share":
       return `交付了 ${effectiveCount} 个文件`;
     case "skill":

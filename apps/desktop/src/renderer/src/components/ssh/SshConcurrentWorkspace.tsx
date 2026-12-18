@@ -2,12 +2,12 @@ import type { SshHostSummary } from "@navis/ipc-contract";
 import { CheckSquare, Radio, RefreshCw, Send, ShieldAlert, Square, Terminal, Upload, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { getEnvTag, isProdEnv, resolveOpsAccent } from "../../lib/opsTheme";
 import { parseSshError } from "../../lib/sshError";
 import { type SshPtyHandle, sshWsClient } from "../../lib/sshWsClient";
 import { useSshStore } from "../../store/useSshStore";
-import { useToastStore } from "../../store/useToastStore";
 import { Button, ConfirmDialog, IconButton, SegmentedControl } from "../ui";
 
 export interface SshConcurrentWorkspaceProps {
@@ -94,7 +94,6 @@ function BuiltinTiledTerminal({
 
 export function SshConcurrentWorkspace({ initialHostIds, onClose, renderTerminal }: SshConcurrentWorkspaceProps) {
   const hosts = useSshStore((s) => s.hosts);
-  const pushToast = useToastStore((s) => s.push);
 
   const [selectedHostIds, setSelectedHostIds] = useState<string[]>(() => {
     const unique = Array.from(new Set(initialHostIds));
@@ -198,11 +197,18 @@ export function SshConcurrentWorkspace({ initialHostIds, onClose, renderTerminal
           failedNames.push(`${hostById.get(id)?.title ?? id}: ${parseSshError(err).message}`);
         }
       }
-      pushToast({
-        tone: failedNames.length > 0 ? "warning" : "success",
-        title: `批量上传已投递至 ${okCount}/${selectedHostIds.length} 台主机`,
-        description: failedNames.length > 0 ? failedNames.join("；") : undefined,
-      });
+      const batchTitle = `批量上传已投递至 ${okCount}/${selectedHostIds.length} 台主机`;
+      if (failedNames.length > 0) {
+        navisToast.warning(batchTitle, {
+          id: "navis:sftp:batch:concurrent",
+          description: failedNames.join("；"),
+        });
+      } else {
+        navisToast.success(batchTitle, {
+          id: "navis:sftp:batch:concurrent",
+          duration: 3500,
+        });
+      }
     } finally {
       setUploading(false);
     }

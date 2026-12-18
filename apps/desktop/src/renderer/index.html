@@ -18,20 +18,24 @@
         height: 100%;
         width: 100%;
         overflow: hidden;
+      }
+      html {
         background: #1B1B1A;
-        color: #ECEBE6;
-        font-family:
-          "Inter",
-          "PingFang SC",
-          "Microsoft YaHei UI",
-          "Segoe UI Variable",
-          system-ui,
-          sans-serif;
       }
       .boot-shell {
         display: flex;
         height: 100%;
         width: 100%;
+        background: #1B1B1A;
+        color: #ECEBE6;
+        font-family:
+          "Geist Variable",
+          "Noto Sans SC Variable",
+          "PingFang SC",
+          "Hiragino Sans GB",
+          "Microsoft YaHei UI",
+          system-ui,
+          sans-serif;
       }
       .boot-sidebar {
         width: 252px;
@@ -48,16 +52,6 @@
         justify-content: center;
         gap: 14px;
         background: #1B1B1A;
-      }
-      .boot-mark {
-        width: 36px;
-        height: 36px;
-        border-radius: 10px;
-        background: rgba(91, 141, 239, 0.13);
-        border: 1px solid rgba(91, 141, 239, 0.25);
-        display: flex;
-        align-items: center;
-        justify-content: center;
       }
       .boot-bar {
         height: 10px;
@@ -89,13 +83,7 @@
           <div class="boot-bar" style="width: 72%"></div>
         </div>
         <div class="boot-main">
-          <div class="boot-mark">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <circle cx="12" cy="12" r="9.25" stroke="#5B8DEF" stroke-width="1.6" />
-              <path d="M12 5.5L14.5 12L12 18.5L9.5 12L12 5.5Z" fill="#5B8DEF" />
-              <circle cx="12" cy="12" r="1.4" fill="#1B1B1A" />
-            </svg>
-          </div>
+          <img src="./navis.svg" width="36" height="36" alt="" />
           <div style="font-size: 13px; color: #9E9C94; letter-spacing: 0.01em">
             正在启动 Navis…
           </div>

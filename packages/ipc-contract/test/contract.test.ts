@@ -7,12 +7,19 @@ import {
   AuthHeaderModeSchema,
   CompactSessionRequestSchema,
   CompactSessionResultSchema,
+  ContextSnapshotSchema,
   CoworkEventSchema,
   CoworkSessionSchema,
   CreateScheduleRequestSchema,
+  CreateSessionRequestSchema,
   DEFAULT_APP_SETTINGS,
+  DecideApprovalRequestSchema,
+  DecideApprovalResultSchema,
+  DiagnosticContextAttachmentSchema,
+  DispatchNextQueuedRequestSchema,
   EIPC_CHANNELS,
   FetchProfileModelsResultSchema,
+  ForkSessionRequestSchema,
   GatewayStatusSchema,
   K8sActionRequestSchema,
   K8sActiveContextSchema,
@@ -50,18 +57,28 @@ import {
   K8sWsServerFrameSchema,
   ModelProtocolSchema,
   ModelTrackSchema,
+  NavigateBranchRequestSchema,
   OpenExternalUrlRequestSchema,
   PendingApprovalSchema,
   PermissionModeSchema,
+  PromoteQueuedToSteerRequestSchema,
+  QueuedMessageItemSchema,
   RegenerateTurnRequestSchema,
+  RemoveQueuedRequestSchema,
   RemoveUploadedFileRequestSchema,
+  ReorderQueueRequestSchema,
+  ResumeQueueRequestSchema,
   ScheduleItemSchema,
+  SessionTreeNodeSchema,
+  SessionTreeSnapshotSchema,
   SetExecutionModeRequestSchema,
   SetThinkingConfigRequestSchema,
   SteerMessageRequestSchema,
   StopSubagentRequestSchema,
   StorageBreakdownSchema,
   StorageRelocateRequestSchema,
+  UpdateQueuedRequestSchema,
+  UploadedFileSchema,
   UploadPastedFileRequestSchema,
   eipcEventChannel,
   eipcMessageChannel,
@@ -832,5 +849,675 @@ describe("@navis/ipc-contract", () => {
         clusters: [cluster],
       }).success,
     ).toBe(true);
+  });
+
+  it("freezes all 7 new CoworkEvent variants, additive fields, 10 new cowork EIPC channels, and Pi schemas (0.3)", () => {
+    const newCoworkChannels = [
+      "dispatchNextQueued",
+      "reorderQueue",
+      "updateQueued",
+      "promoteQueuedToSteer",
+      "resumeQueue",
+      "removeQueued",
+      "getContextSnapshot",
+      "getSessionTree",
+      "navigateBranch",
+      "forkSession",
+    ] as const;
+    for (const method of newCoworkChannels) {
+      expect(EIPC_CHANNELS.cowork[method]).toBe(
+        `$eipc_message$_navis.cowork_$_${method}`,
+      );
+    }
+
+    const base = { sessionId: "sess-pi-1", timestamp: "2026-12-17T12:00:00.000Z" };
+    const queuedItem = QueuedMessageItemSchema.parse({
+      id: "q-1",
+      text: "Run post-deploy smoke test",
+      attachments: ["logs.txt"],
+      createdAt: base.timestamp,
+      status: "queued",
+    });
+    expect(queuedItem.status).toBe("queued");
+
+    const treeNode = SessionTreeNodeSchema.parse({
+      id: "entry-1",
+      parentId: null,
+      type: "message",
+      role: "user",
+      preview: "Check cluster health",
+      timestamp: base.timestamp,
+      children: ["entry-2"],
+      isActiveBranch: true,
+    });
+    expect(treeNode.children).toEqual(["entry-2"]);
+
+    const newEvents = [
+      {
+        ...base,
+        type: "tool.delta",
+        toolCallId: "tc-bash-1",
+        stream: "stdout",
+        delta: "ok\n",
+      },
+      {
+        ...base,
+        type: "tool.delta",
+        toolCallId: "tc-pdf-1",
+        toolName: "read_pdf",
+        stream: "progress",
+        delta: "Rendering page 2/10",
+        page: 2,
+        totalPages: 10,
+        progress: { currentPage: 2, totalPages: 10, phase: "render" },
+      },
+      {
+        ...base,
+        type: "skill.activated",
+        skillName: "k8s-triage",
+        skillPath: "C:\\skills\\k8s-triage\\SKILL.md",
+        source: "workspace",
+      },
+      {
+        ...base,
+        type: "approval.updated",
+        approvalId: "apr-b-1",
+        toolCallId: "tc-edit-1",
+        revision: 2,
+        confirmToken: "tok-rev-2",
+        status: "reconfirm_required",
+        riskLevel: "high",
+        input: { command: "rm -rf ./dist" },
+        diffPreview: "- ls\n+ rm -rf ./dist",
+        originalInput: { command: "ls" },
+        editableInput: true,
+        requiresReconfirmation: true,
+      },
+      {
+        ...base,
+        type: "approval.updated",
+        approvalId: "apr-b-1",
+        toolCallId: "tc-edit-1",
+        revision: 1,
+        confirmToken: "tok-rev-1",
+        status: "validation_error",
+        validationError: "Invalid command parameter",
+      },
+      ...(["approved", "rejected", "cancelled", "timed_out"] as const).map(
+        (outcome) => ({
+          ...base,
+          type: "approval.resolved" as const,
+          approvalId: "apr-b-1",
+          outcome,
+          invocationId: "inv-uuid-1",
+          toolCallId: "tc-edit-1",
+          reason: `outcome=${outcome}`,
+        }),
+      ),
+      {
+        ...base,
+        type: "queue.updated",
+        steering: [],
+        followUp: [queuedItem],
+        paused: true,
+        unwinding: false,
+        canResume: true,
+      },
+      {
+        ...base,
+        type: "session.tree.updated",
+        activeLeafId: "entry-2",
+        nodes: [treeNode],
+        branchCount: 2,
+      },
+      {
+        ...base,
+        type: "compaction.status",
+        phase: "completed",
+        reason: "manual",
+        tokensBefore: 80_000,
+        tokensAfter: 18_000,
+        summary: "Retained K8s pod crash findings",
+      },
+      // Additive fields on existing events
+      {
+        ...base,
+        type: "turn.done",
+        turnId: "turn-42",
+        status: "completed",
+        cacheWriteTokens: 512,
+        durationMs: 950,
+      },
+      {
+        ...base,
+        type: "turn.done",
+        turnId: "turn-43",
+        status: "failed",
+        error: "Rate limited",
+        isError: true,
+      },
+      {
+        ...base,
+        type: "subagent.started",
+        taskId: "sub-2",
+        title: "Inspect logs",
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+      },
+      {
+        ...base,
+        type: "subagent.done",
+        taskId: "sub-2",
+        status: "truncated",
+        summary: "Partial log findings...",
+        costUsd: 0.012,
+        truncated: true,
+        incomplete: true,
+        stopReason: "length",
+      },
+    ];
+
+    for (const ev of newEvents) {
+      const parsed = CoworkEventSchema.safeParse(ev);
+      expect(parsed.success, `Failed event: ${ev.type}`).toBe(true);
+    }
+
+    // Invalid approval.resolved outcome & approval.updated without confirmToken rejected
+    expect(
+      CoworkEventSchema.safeParse({
+        ...base,
+        type: "approval.resolved",
+        approvalId: "apr-1",
+        outcome: "expired",
+      }).success,
+    ).toBe(false);
+    expect(
+      CoworkEventSchema.safeParse({
+        ...base,
+        type: "approval.updated",
+        approvalId: "apr-1",
+        toolCallId: "tc-1",
+        revision: 1,
+        status: "validation_error",
+      }).success,
+    ).toBe(false);
+
+    // Frozen request / snapshot / diagnostic schemas
+    expect(
+      DiagnosticContextAttachmentSchema.safeParse({
+        id: "diag-1",
+        domain: "k8s",
+        envTag: "prod",
+        title: "Pod/checkout-7d9f",
+        subtitle: "prod-eks / payments",
+        triggerSource: "pod_logs",
+        badges: [{ label: "OOMKilled", tone: "danger" }],
+        snapshotFilePath: "uploads/.context/diag-1.json",
+        includedSections: [
+          { kind: "previous_logs", label: "Previous logs", lineCount: 100 },
+        ],
+        returnAnchor: {
+          domain: "k8s",
+          clusterId: "cls-prod",
+          gvr: "v1/pods",
+          kind: "Pod",
+          name: "checkout-7d9f",
+          namespace: "payments",
+          tab: "logs",
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      DiagnosticContextAttachmentSchema.safeParse({
+        id: "diag-2",
+        domain: "ssh",
+        title: "prod-api-01",
+        subtitle: "ops@10.0.2.10",
+        triggerSource: "ssh_failed_cmd",
+        badges: [{ label: "exit 1", tone: "warning" }],
+        snapshotFilePath: "uploads/.context/diag-2.json",
+        includedSections: [{ kind: "command_output", label: "stderr" }],
+        returnAnchor: {
+          domain: "ssh",
+          hostId: "host-1",
+          cwd: "/etc/nginx",
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      ContextSnapshotSchema.safeParse({
+        contextWindow: 200_000,
+        totalTokens: 42_000,
+        percent: 21,
+        breakdown: {
+          systemAndRules: 5_000,
+          history: 20_000,
+          toolCache: 15_000,
+          reasoning: 2_000,
+        },
+        loadedAgentsFiles: [
+          { path: "AGENTS.md", bytes: 1024, preview: "# AGENTS.md" },
+        ],
+        activeSkills: [
+          { id: "sk-1", name: "k8s", path: "/skills/k8s/SKILL.md" },
+        ],
+        compactionAnchors: [
+          {
+            entryId: "cmp-1",
+            timestamp: base.timestamp,
+            tokensBefore: 120_000,
+            tokensAfter: 24_000,
+            summaryPreview: "Summary...",
+          },
+        ],
+      }).success,
+    ).toBe(true);
+    expect(
+      SessionTreeSnapshotSchema.safeParse({
+        sessionId: "sess-pi-1",
+        activeLeafId: "entry-1",
+        branchCount: 1,
+        nodes: [treeNode],
+      }).success,
+    ).toBe(true);
+    expect(
+      NavigateBranchRequestSchema.safeParse({
+        sessionId: "sess-pi-1",
+        targetEntryId: "entry-1",
+      }).success,
+    ).toBe(true);
+    expect(
+      ForkSessionRequestSchema.safeParse({
+        sessionId: "sess-pi-1",
+        fromEntryId: "entry-1",
+        title: "Forked branch",
+      }).success,
+    ).toBe(true);
+    expect(
+      DispatchNextQueuedRequestSchema.safeParse({
+        sessionId: "sess-pi-1",
+        expectedItemId: "q-1",
+        turnId: "turn-2",
+      }).success,
+    ).toBe(true);
+    expect(
+      ReorderQueueRequestSchema.safeParse({
+        sessionId: "sess-pi-1",
+        orderedIds: ["q-1", "q-2"],
+      }).success,
+    ).toBe(true);
+    expect(
+      UpdateQueuedRequestSchema.safeParse({
+        sessionId: "sess-pi-1",
+        itemId: "q-1",
+        text: "Updated prompt",
+      }).success,
+    ).toBe(true);
+    expect(
+      PromoteQueuedToSteerRequestSchema.safeParse({
+        sessionId: "sess-pi-1",
+        itemId: "q-1",
+      }).success,
+    ).toBe(true);
+    expect(
+      ResumeQueueRequestSchema.safeParse({ sessionId: "sess-pi-1" }).success,
+    ).toBe(true);
+    expect(
+      RemoveQueuedRequestSchema.safeParse({
+        sessionId: "sess-pi-1",
+        itemId: "q-1",
+      }).success,
+    ).toBe(true);
+
+    // Additive fields on existing schemas
+    expect(
+      CreateSessionRequestSchema.parse({
+        readOnlySession: true,
+        activeLeafId: "leaf-1",
+      }),
+    ).toMatchObject({ readOnlySession: true, activeLeafId: "leaf-1" });
+    expect(
+      UploadedFileSchema.parse({
+        id: "up-pdf-1",
+        name: "runbook.pdf",
+        relativePath: "runbook.pdf",
+        sizeBytes: 2048,
+        mimeType: "application/pdf",
+        uploadedAt: base.timestamp,
+        pageCount: 12,
+        pdfStatus: "ready",
+      }),
+    ).toMatchObject({ pageCount: 12, pdfStatus: "ready" });
+    expect(
+      RegenerateTurnRequestSchema.parse({
+        sessionId: "sess-pi-1",
+        profileId: "anthropic",
+        model: "claude-sonnet-4-5",
+        effort: "high",
+      }),
+    ).toMatchObject({ profileId: "anthropic", effort: "high" });
+    expect(
+      CompactSessionRequestSchema.parse({
+        sessionId: "sess-pi-1",
+        customInstructions: "Keep all pod names",
+      }).customInstructions,
+    ).toBe("Keep all pod names");
+    expect(
+      PendingApprovalSchema.parse({
+        id: "apr-chb-1",
+        sessionId: "sess-pi-1",
+        requestId: "req-1",
+        toolCallId: "tc-1",
+        kind: "can_use_tool",
+        toolName: "Bash",
+        title: "Run bash",
+        summary: "echo hi",
+        input: { command: "echo hi" },
+        riskLevel: "medium",
+        createdAt: base.timestamp,
+        revision: 1,
+        confirmToken: "tok-1",
+        invocationId: "inv-1",
+        validationError: undefined,
+        expiresAt: base.timestamp,
+        timeoutMs: 300_000,
+        editableInput: true,
+        isProdTarget: false,
+        requiresReconfirmation: false,
+        originalInput: { command: "echo hi" },
+      }),
+    ).toMatchObject({ revision: 1, confirmToken: "tok-1", editableInput: true });
+    expect(
+      DecideApprovalResultSchema.parse({
+        ok: false,
+        error: "Invalid confirm token",
+        code: "invalid_confirm_token",
+        retained: true,
+      }),
+    ).toMatchObject({ ok: false, retained: true });
+  });
+
+  it("enforces R06 strict action-discriminated Channel B rules on DecideApprovalRequestSchema", () => {
+    // Valid canonical Channel B payloads
+    const validChannelBCases = [
+      {
+        approvalId: "ap-1",
+        action: "approve",
+        decision: "allow",
+        revision: 1,
+        confirmToken: "tok-1",
+      },
+      {
+        approvalId: "ap-1",
+        action: "approve",
+        decision: "allow_always",
+        revision: 1,
+        confirmToken: "tok-1",
+      },
+      {
+        approvalId: "ap-1",
+        action: "reconfirm",
+        decision: "allow",
+        revision: 2,
+        confirmToken: "tok-2",
+      },
+      {
+        approvalId: "ap-1",
+        action: "edit_and_approve",
+        decision: "allow",
+        revision: 1,
+        confirmToken: "tok-1",
+        updatedInput: { command: "ls -la" },
+      },
+      {
+        approvalId: "ap-1",
+        action: "reject",
+        decision: "deny",
+        revision: 1,
+        confirmToken: "tok-1",
+        reason: "unsafe target",
+      },
+    ];
+    for (const payload of validChannelBCases) {
+      expect(
+        DecideApprovalRequestSchema.safeParse(payload).success,
+        `Expected valid Channel B payload: ${JSON.stringify(payload)}`,
+      ).toBe(true);
+    }
+
+    // Valid backward-compatible Channel A / C / legacy payloads
+    expect(
+      DecideApprovalRequestSchema.safeParse({
+        approvalId: "ap-a",
+        decision: "allow",
+      }).success,
+    ).toBe(true);
+    expect(
+      DecideApprovalRequestSchema.safeParse({
+        approvalId: "ap-c",
+        decision: "upgrade_rwd",
+      }).success,
+    ).toBe(true);
+
+    // Invalid R06 payloads MUST all be rejected
+    const invalidCases: Array<{ label: string; payload: unknown }> = [
+      {
+        label: "missing decision on approve",
+        payload: {
+          approvalId: "ap-1",
+          action: "approve",
+          revision: 1,
+          confirmToken: "tok-1",
+        },
+      },
+      {
+        label: "missing decision on edit_and_approve",
+        payload: {
+          approvalId: "ap-1",
+          action: "edit_and_approve",
+          revision: 1,
+          confirmToken: "tok-1",
+          updatedInput: { command: "ls" },
+        },
+      },
+      {
+        label: "missing decision on reconfirm",
+        payload: {
+          approvalId: "ap-1",
+          action: "reconfirm",
+          revision: 2,
+          confirmToken: "tok-2",
+        },
+      },
+      {
+        label: "missing decision on legacy payload",
+        payload: { approvalId: "ap-1" },
+      },
+      {
+        label: "bogus decision on approve",
+        payload: {
+          approvalId: "ap-1",
+          action: "approve",
+          decision: "bogus",
+          revision: 1,
+          confirmToken: "tok-1",
+        },
+      },
+      {
+        label: "bogus decision on edit_and_approve",
+        payload: {
+          approvalId: "ap-1",
+          action: "edit_and_approve",
+          decision: "bogus",
+          revision: 1,
+          confirmToken: "tok-1",
+          updatedInput: { command: "ls" },
+        },
+      },
+      {
+        label: "missing confirmToken",
+        payload: {
+          approvalId: "ap-1",
+          action: "approve",
+          decision: "allow",
+          revision: 1,
+        },
+      },
+      {
+        label: "blank confirmToken",
+        payload: {
+          approvalId: "ap-1",
+          action: "approve",
+          decision: "allow",
+          revision: 1,
+          confirmToken: "   ",
+        },
+      },
+      {
+        label: "missing revision",
+        payload: {
+          approvalId: "ap-1",
+          action: "approve",
+          decision: "allow",
+          confirmToken: "tok-1",
+        },
+      },
+      {
+        label: "non-positive revision",
+        payload: {
+          approvalId: "ap-1",
+          action: "approve",
+          decision: "allow",
+          revision: 0,
+          confirmToken: "tok-1",
+        },
+      },
+      {
+        label: "approve with updatedInput",
+        payload: {
+          approvalId: "ap-1",
+          action: "approve",
+          decision: "allow",
+          revision: 1,
+          confirmToken: "tok-1",
+          updatedInput: { command: "echo hi" },
+        },
+      },
+      {
+        label: "reconfirm with updatedInput",
+        payload: {
+          approvalId: "ap-1",
+          action: "reconfirm",
+          decision: "allow",
+          revision: 2,
+          confirmToken: "tok-2",
+          updatedInput: { command: "echo hi" },
+        },
+      },
+      {
+        label: "edit_and_approve with allow_always",
+        payload: {
+          approvalId: "ap-1",
+          action: "edit_and_approve",
+          decision: "allow_always",
+          revision: 1,
+          confirmToken: "tok-1",
+          updatedInput: { command: "echo hi" },
+        },
+      },
+      {
+        label: "reconfirm with allow_always",
+        payload: {
+          approvalId: "ap-1",
+          action: "reconfirm",
+          decision: "allow_always",
+          revision: 2,
+          confirmToken: "tok-2",
+        },
+      },
+      {
+        label: "edit_and_approve missing updatedInput",
+        payload: {
+          approvalId: "ap-1",
+          action: "edit_and_approve",
+          decision: "allow",
+          revision: 1,
+          confirmToken: "tok-1",
+        },
+      },
+      {
+        label: "reject with allow",
+        payload: {
+          approvalId: "ap-1",
+          action: "reject",
+          decision: "allow",
+          revision: 1,
+          confirmToken: "tok-1",
+        },
+      },
+      {
+        label: "canonical Channel B with contradictory allowAlways=true",
+        payload: {
+          approvalId: "ap-1",
+          action: "approve",
+          decision: "allow",
+          allowAlways: true,
+          revision: 1,
+          confirmToken: "tok-1",
+        },
+      },
+      {
+        label: "canonical Channel B with allowAlways=false",
+        payload: {
+          approvalId: "ap-1",
+          action: "approve",
+          decision: "allow_always",
+          allowAlways: false,
+          revision: 1,
+          confirmToken: "tok-1",
+        },
+      },
+      {
+        label: "legacy payload with contradictory decision=allow + allowAlways=true",
+        payload: {
+          approvalId: "ap-1",
+          decision: "allow",
+          allowAlways: true,
+        },
+      },
+      {
+        label: "legacy payload with contradictory decision=allow_always + allowAlways=false",
+        payload: {
+          approvalId: "ap-1",
+          decision: "allow_always",
+          allowAlways: false,
+        },
+      },
+      {
+        label: "legacy payload with contradictory decision=deny + allowAlways=true",
+        payload: {
+          approvalId: "ap-1",
+          decision: "deny",
+          allowAlways: true,
+        },
+      },
+      {
+        label: "unknown action string",
+        payload: {
+          approvalId: "ap-1",
+          action: "bypass",
+          decision: "allow",
+          revision: 1,
+          confirmToken: "tok-1",
+        },
+      },
+    ];
+
+    for (const { label, payload } of invalidCases) {
+      expect(
+        DecideApprovalRequestSchema.safeParse(payload).success,
+        `Expected invalid payload to fail: ${label}`,
+      ).toBe(false);
+    }
   });
 });

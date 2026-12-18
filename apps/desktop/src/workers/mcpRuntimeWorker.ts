@@ -177,7 +177,7 @@ async function initializeMcp(entry: SupervisedMcp): Promise<Record<string, unkno
     params: {
       protocolVersion: "2025-03-26",
       capabilities: {},
-      clientInfo: { name: "navis-mcp-supervisor", version: "0.2.0" },
+      clientInfo: { name: "navis-mcp-supervisor", version: "0.0.1" },
     },
   });
   if (response.error || !response.result || typeof response.result !== "object") {

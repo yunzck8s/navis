@@ -9,8 +9,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "dockview-react/dist/styles/dockview.css";
 import "@xterm/xterm/css/xterm.css";
 import type { SshHostSummary } from "@navis/ipc-contract";
-import { registerScopedShortcutHandler } from "../../lib/shortcuts";
-import { sharedTerminalPool } from "../../lib/terminalPool";
+import {
+  isShortcutSuppressedTarget,
+  matchesAltTabIndex,
+  registerScopedShortcutHandler,
+} from "../../lib/shortcuts";
+import {
+  getNavisTerminalTheme,
+  sharedTerminalPool,
+} from "../../lib/terminalPool";
 import { cn } from "../../lib/utils";
 import { useAppStore } from "../../store/useAppStore";
 import { useSshStore } from "../../store/useSshStore";
@@ -107,14 +114,53 @@ export function SshWorkspace({ visible = true, className }: SshWorkspaceProps) {
     hostId?: string;
   }>({ open: false });
 
-  const isDark = useMemo(() => {
-    if (theme === "dark") return true;
-    if (theme === "light") return false;
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
     if (typeof document !== "undefined") {
       return document.documentElement.classList.contains("dark");
     }
     return true;
+  });
+
+  useEffect(() => {
+    if (theme !== "system" || typeof window === "undefined") return;
+    const sync = () => {
+      const mqlDark = window.matchMedia?.("(prefers-color-scheme: dark)")
+        ?.matches;
+      setSystemPrefersDark(
+        mqlDark ?? document.documentElement.classList.contains("dark"),
+      );
+    };
+    sync();
+    const mql = window.matchMedia?.("(prefers-color-scheme: dark)");
+    mql?.addEventListener?.("change", sync);
+    const observer =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            setSystemPrefersDark(
+              document.documentElement.classList.contains("dark"),
+            );
+          })
+        : null;
+    observer?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    return () => {
+      mql?.removeEventListener?.("change", sync);
+      observer?.disconnect();
+    };
   }, [theme]);
+
+  const isDark = useMemo(() => {
+    if (theme === "dark") return true;
+    if (theme === "light") return false;
+    return systemPrefersDark;
+  }, [theme, systemPrefersDark]);
+
+  // Keep pooled xterm.js terminals calibrated cleanly across light/dark switches
+  useEffect(() => {
+    sharedTerminalPool.setTheme(getNavisTerminalTheme(isDark));
+  }, [isDark]);
 
   useEffect(() => {
     void bootstrap();
@@ -377,11 +423,37 @@ export function SshWorkspace({ visible = true, className }: SshWorkspaceProps) {
   }, [openTabs, activeTabId, syncTabsToDockview]);
 
   // Scoped shortcuts (respecting .xterm & .monaco-editor suppression via lib/shortcuts.ts)
+  const switchTabByIndex = useCallback(
+    (idx: number): boolean => {
+      const api = dockviewApiRef.current;
+      const group = api?.activeGroup ?? api?.groups[0];
+      const targetPanel = group?.panels[idx];
+      if (targetPanel) {
+        targetPanel.api.setActive();
+        return true;
+      }
+      const tabs = useSshStore.getState().openTabs;
+      const fallbackTab = tabs[idx];
+      if (fallbackTab) {
+        setActiveTab(fallbackTab.tabId);
+        return true;
+      }
+      return false;
+    },
+    [setActiveTab],
+  );
+
   useEffect(() => {
     if (!visible || workspaceMode !== "workspace" || concurrentHostIds !== null) {
       return undefined;
     }
-    return registerScopedShortcutHandler("ssh-main-view", (e) => {
+    const unsubScoped = registerScopedShortcutHandler("ssh-main-view", (e) => {
+      const altIdx = matchesAltTabIndex(e);
+      if (altIdx !== null && switchTabByIndex(altIdx)) {
+        e.preventDefault();
+        return true;
+      }
+
       const mod = e.ctrlKey || e.metaKey;
       if (!mod || e.shiftKey || e.altKey) return false;
 
@@ -402,7 +474,26 @@ export function SshWorkspace({ visible = true, className }: SshWorkspaceProps) {
       }
       return false;
     });
-  }, [visible, workspaceMode, concurrentHostIds, requestClosePanel]);
+
+    const handleAltTabKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isShortcutSuppressedTarget(e.target)) return;
+      const altIdx = matchesAltTabIndex(e);
+      if (altIdx !== null && switchTabByIndex(altIdx)) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("keydown", handleAltTabKeyDown);
+    return () => {
+      unsubScoped();
+      window.removeEventListener("keydown", handleAltTabKeyDown);
+    };
+  }, [
+    visible,
+    workspaceMode,
+    concurrentHostIds,
+    requestClosePanel,
+    switchTabByIndex,
+  ]);
 
   const ctxValue = useMemo<SshWorkspaceCtxValue>(
     () => ({
@@ -453,6 +544,7 @@ export function SshWorkspace({ visible = true, className }: SshWorkspaceProps) {
   return (
     <div
       data-testid="ssh-workspace"
+      data-density="compact"
       data-keyboard-shortcut-scope="ssh-main-view"
       className={cn(
         "flex h-full min-h-0 flex-1 flex-col overflow-hidden outline-none",
@@ -462,18 +554,19 @@ export function SshWorkspace({ visible = true, className }: SshWorkspaceProps) {
         backgroundColor: "var(--bg-canvas)",
         ["--dv-background-color" as string]: "var(--bg-canvas)",
         ["--dv-group-view-background-color" as string]: "var(--bg-canvas)",
+        ["--dv-tabs-and-actions-container-height" as string]: "32px",
         ["--dv-tabs-and-actions-container-background-color" as string]:
-          "var(--bg-elevated)",
+          "var(--bg-surface-1)",
         ["--dv-activegroup-visiblepanel-tab-background-color" as string]:
           "var(--bg-canvas)",
         ["--dv-activegroup-hiddenpanel-tab-background-color" as string]:
-          "var(--bg-elevated)",
+          "var(--bg-surface-1)",
         ["--dv-inactivegroup-visiblepanel-tab-background-color" as string]:
           "var(--bg-canvas)",
         ["--dv-inactivegroup-hiddenpanel-tab-background-color" as string]:
-          "var(--bg-elevated)",
-        ["--dv-tab-divider-color" as string]: "var(--border-subtle)",
-        ["--dv-separator-border" as string]: "var(--border-subtle)",
+          "var(--bg-surface-1)",
+        ["--dv-tab-divider-color" as string]: "var(--border-hairline)",
+        ["--dv-separator-border" as string]: "var(--border-hairline)",
         ["--dv-active-sash-color" as string]: "var(--accent)",
       }}
     >
@@ -496,7 +589,13 @@ export function SshWorkspace({ visible = true, className }: SshWorkspaceProps) {
           >
             <SshLeftRailSection />
 
-            <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
+            <div
+              className="relative min-h-0 min-w-0 flex-1 overflow-hidden"
+              style={{
+                fontVariantLigatures: "none",
+                fontFeatureSettings: '"liga" 0, "calt" 0',
+              }}
+            >
               <SshWorkspaceContext.Provider value={ctxValue}>
                 <DockviewReact
                   theme={isDark ? themeDark : themeLight}

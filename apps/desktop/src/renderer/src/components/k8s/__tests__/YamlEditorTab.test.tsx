@@ -51,8 +51,9 @@ vi.mock("monaco-editor", () => ({
   },
 }));
 
+import { navisToast } from "../../../lib/feedback/toast";
 import { useK8sStore } from "../../../store/useK8sStore";
-import { useToastStore } from "../../../store/useToastStore";
+import { NavisToaster } from "../../ui/NavisToaster";
 import { K8sBottomDock } from "../K8sBottomDock";
 import { YamlEditorTab } from "../YamlEditorTab";
 
@@ -66,7 +67,7 @@ describe("YamlEditorTab & K8sBottomDock", () => {
     mockGetValue.mockClear();
     mockCreateEditor.mockClear();
     mockCreateModel.mockClear();
-    useToastStore.getState().clear();
+    navisToast.dismiss();
     useK8sStore.setState({
       clusters: [],
       dockTabs: [],
@@ -79,8 +80,10 @@ describe("YamlEditorTab & K8sBottomDock", () => {
   });
 
   afterEach(() => {
+    act(() => {
+      navisToast.dismiss();
+    });
     cleanup();
-    useToastStore.getState().clear();
     (window as unknown as { navis?: unknown }).navis = origNavis;
     vi.restoreAllMocks();
   });
@@ -176,16 +179,19 @@ describe("YamlEditorTab & K8sBottomDock", () => {
     };
 
     const { container } = render(
-      <YamlEditorTab
-        tabId="yaml-cm-2"
-        clusterId="cls-1"
-        gvr="v1/configmaps"
-        namespace="default"
-        name="app-config"
-        kind="ConfigMap"
-        apiVersion="v1"
-        initialYaml={"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-config\n"}
-      />,
+      <>
+        <YamlEditorTab
+          tabId="yaml-cm-2"
+          clusterId="cls-1"
+          gvr="v1/configmaps"
+          namespace="default"
+          name="app-config"
+          kind="ConfigMap"
+          apiVersion="v1"
+          initialYaml={"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-config\n"}
+        />
+        <NavisToaster />
+      </>,
     );
 
     // Ctrl+S triggers SSA Dry-Run Preview Diff
@@ -221,11 +227,11 @@ describe("YamlEditorTab & K8sBottomDock", () => {
       expect(applyYaml).toHaveBeenCalledTimes(1);
     });
     await waitFor(() => {
-      expect(
-        useToastStore
-          .getState()
-          .toasts.some((t) => t.tone === "success" && t.title === "YAML 应用成功"),
-      ).toBe(true);
+      const toastList = document.querySelector<HTMLElement>(
+        "[data-sonner-toaster]",
+      );
+      expect(toastList).not.toBeNull();
+      expect(toastList?.textContent).toContain("YAML 应用成功");
     });
   });
 
@@ -469,36 +475,38 @@ describe("YamlEditorTab & K8sBottomDock", () => {
     };
 
     render(
-      <YamlEditorTab
-        tabId="yaml-cm-err"
-        clusterId="cls-1"
-        gvr="v1/configmaps"
-        namespace="default"
-        name="app-config"
-        kind="ConfigMap"
-        apiVersion="v1"
-        initialYaml={"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-config\n"}
-      />,
+      <>
+        <YamlEditorTab
+          tabId="yaml-cm-err"
+          clusterId="cls-1"
+          gvr="v1/configmaps"
+          namespace="default"
+          name="app-config"
+          kind="ConfigMap"
+          apiVersion="v1"
+          initialYaml={"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-config\n"}
+        />
+        <NavisToaster />
+      </>,
     );
 
     // 1. SSA Diff failure Toast includes AI 诊断 with triggerSource: "mutation_error"
     fireEvent.click(
       screen.getByRole("button", { name: /Preview Diff \(SSA Dry-Run\)/ }),
     );
-    await waitFor(() => {
-      const errToast = useToastStore
-        .getState()
-        .toasts.find((t) => t.tone === "error");
-      expect(errToast).toBeDefined();
-      expect(errToast?.actions?.[0]).toMatchObject({
-        label: "AI 诊断",
-        variant: "ai",
-      });
+    const toastList = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>("[data-sonner-toaster]");
+      expect(el).not.toBeNull();
+      return el as HTMLElement;
     });
-    const diffErrToast = useToastStore
-      .getState()
-      .toasts.find((t) => t.tone === "error");
-    diffErrToast?.actions?.[0]?.onClick();
+    const diffDiagnoseBtn = await waitFor(() => {
+      const btn = toastList.querySelector<HTMLButtonElement>(
+        '[data-sonner-toast][data-type="error"] button[data-button]',
+      );
+      expect(btn?.textContent).toContain("AI 诊断");
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(diffDiagnoseBtn);
     expect(sendDiagnosisSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         triggerSource: "mutation_error",
@@ -509,7 +517,9 @@ describe("YamlEditorTab & K8sBottomDock", () => {
       }),
     );
 
-    useToastStore.getState().clear();
+    act(() => {
+      navisToast.dismiss();
+    });
     sendDiagnosisSpy.mockClear();
 
     // 2. Preview Diff succeeds with conflicts + unifiedDiff, then Apply fails with CONFLICT
@@ -523,21 +533,23 @@ describe("YamlEditorTab & K8sBottomDock", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "确认并 Apply" }));
-    await waitFor(() => {
-      const applyErrToast = useToastStore
-        .getState()
-        .toasts.find((t) => t.tone === "error");
-      expect(applyErrToast).toBeDefined();
-      expect(applyErrToast?.actions?.[0]).toMatchObject({
-        label: "AI 诊断",
-        variant: "ai",
-      });
+    const applyDiagnoseBtn = await waitFor(() => {
+      const cards = Array.from(
+        toastList.querySelectorAll<HTMLElement>(
+          '[data-sonner-toast][data-type="error"]',
+        ),
+      );
+      const conflictCard = cards.find((c) =>
+        c.textContent?.includes("Apply conflict on data.A"),
+      );
+      expect(conflictCard).toBeDefined();
+      const btn = conflictCard?.querySelector<HTMLButtonElement>(
+        "button[data-button]",
+      );
+      expect(btn?.textContent).toContain("AI 诊断");
+      return btn as HTMLButtonElement;
     });
-
-    const applyErrToast = useToastStore
-      .getState()
-      .toasts.find((t) => t.tone === "error");
-    applyErrToast?.actions?.[0]?.onClick();
+    fireEvent.click(applyDiagnoseBtn);
     expect(sendDiagnosisSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         triggerSource: "yaml_conflict",

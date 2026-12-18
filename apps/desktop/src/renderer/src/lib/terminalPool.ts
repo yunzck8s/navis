@@ -25,53 +25,66 @@ export interface TerminalPoolOptions {
   createWebglAddon?: () => WebglAddonLike;
 }
 
+export const NAVIS_TERMINAL_FONT_FAMILY =
+  '"JetBrains Mono Variable", "Noto Sans SC Variable", "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, monospace';
+
+/**
+ * Calibrated dark xterm.js mineral palette aligned with Machined Obsidian `--bg-terminal` (#0F0E0C).
+ */
 export const NAVIS_DARK_TERMINAL_THEME: ITheme = {
-  background: "#161615",
-  foreground: "#ECEBE6",
-  cursor: "#5B8DEF",
-  cursorAccent: "#161615",
-  selectionBackground: "rgba(91, 141, 239, 0.28)",
-  black: "#1B1B1A",
-  red: "#E06C65",
-  green: "#3FB984",
-  yellow: "#E5A93B",
-  blue: "#5B8DEF",
-  magenta: "#AD7BF9",
-  cyan: "#2DD4BF",
-  white: "#ECEBE6",
-  brightBlack: "#6E6D66",
-  brightRed: "#F0857F",
-  brightGreen: "#5CD49E",
-  brightYellow: "#F3BE59",
-  brightBlue: "#7BA5F7",
-  brightMagenta: "#C49EFA",
-  brightCyan: "#5EEAD4",
-  brightWhite: "#FFFFFF",
+  background: "#0F0E0C",
+  foreground: "#EBE9E5",
+  cursor: "#5ABFCE",
+  cursorAccent: "#0F0E0C",
+  selectionBackground: "rgba(90, 191, 206, 0.26)",
+  black: "#161513",
+  red: "#F37B76",
+  green: "#6AC48E",
+  yellow: "#E7AF59",
+  blue: "#6AAEEC",
+  magenta: "#C495B8",
+  cyan: "#5ABFCE",
+  white: "#EBE9E5",
+  brightBlack: "#6C6A66",
+  brightRed: "#F69894",
+  brightGreen: "#86D4A4",
+  brightYellow: "#EFC27B",
+  brightBlue: "#88C0F2",
+  brightMagenta: "#D4AFCB",
+  brightCyan: "#7AD0DD",
+  brightWhite: "#FCFBFA",
 };
 
+/**
+ * Calibrated light xterm.js mineral palette aligned with Warm Alabaster `--bg-terminal` (#F4F2EF).
+ */
 export const NAVIS_LIGHT_TERMINAL_THEME: ITheme = {
-  background: "#F4F2EB",
-  foreground: "#1D1C1A",
-  cursor: "#3B66F5",
-  cursorAccent: "#F4F2EB",
-  selectionBackground: "rgba(59, 102, 245, 0.20)",
-  black: "#1D1C1A",
-  red: "#D14E47",
-  green: "#2A9D6F",
-  yellow: "#C98A1C",
-  blue: "#3B66F5",
-  magenta: "#7C3AED",
-  cyan: "#0D9488",
-  white: "#E5E2D9",
-  brightBlack: "#66645E",
-  brightRed: "#E06C65",
-  brightGreen: "#3FB984",
-  brightYellow: "#D99B26",
-  brightBlue: "#5B8DEF",
-  brightMagenta: "#9333EA",
-  brightCyan: "#14B8A6",
-  brightWhite: "#FFFFFF",
+  background: "#F4F2EF",
+  foreground: "#171411",
+  cursor: "#0F6475",
+  cursorAccent: "#F4F2EF",
+  selectionBackground: "rgba(15, 100, 117, 0.18)",
+  black: "#171411",
+  red: "#A93032",
+  green: "#216942",
+  yellow: "#8E5A14",
+  blue: "#195D9A",
+  magenta: "#884A76",
+  cyan: "#0F6475",
+  white: "#E5E2DD",
+  brightBlack: "#6F6B67",
+  brightRed: "#C24143",
+  brightGreen: "#2B8053",
+  brightYellow: "#A56B1E",
+  brightBlue: "#2671B3",
+  brightMagenta: "#9E5E8B",
+  brightCyan: "#157B8F",
+  brightWhite: "#FEFEFC",
 };
+
+export function getNavisTerminalTheme(isDark: boolean): ITheme {
+  return isDark ? NAVIS_DARK_TERMINAL_THEME : NAVIS_LIGHT_TERMINAL_THEME;
+}
 
 /**
  * Single-active WebGL terminal pool modeled after Lens / Phase 0 spike.
@@ -95,9 +108,7 @@ export class TerminalPool {
     this.options = {
       scrollback: options.scrollback ?? 10_000,
       fontSize: options.fontSize ?? 12,
-      fontFamily:
-        options.fontFamily ??
-        '"JetBrains Mono", "Cascadia Code", "Cascadia Mono", Menlo, Consolas, monospace',
+      fontFamily: options.fontFamily ?? NAVIS_TERMINAL_FONT_FAMILY,
       theme: options.theme ?? NAVIS_DARK_TERMINAL_THEME,
       createWebglAddon:
         options.createWebglAddon ?? (() => new WebglAddon()),
@@ -112,6 +123,11 @@ export class TerminalPool {
     const host = document.createElement("div");
     host.className = "h-full w-full";
     host.style.visibility = "hidden";
+    host.style.fontFamily = "var(--font-mono)";
+    host.style.fontVariantLigatures = "none";
+    host.style.fontFeatureSettings = '"liga" 0, "calt" 0';
+    host.style.backgroundColor =
+      this.options.theme.background ?? "var(--bg-terminal)";
 
     const termOpts: ITerminalOptions = {
       fontFamily: this.options.fontFamily,
@@ -292,8 +308,22 @@ export class TerminalPool {
 
   setTheme(theme: ITheme): void {
     this.options.theme = theme;
+    const nextBg = theme.background ?? "var(--bg-terminal)";
     for (const entry of this.terms.values()) {
       entry.term.options.theme = theme;
+      entry.host.style.backgroundColor = nextBg;
+      const viewport =
+        entry.host.querySelector<HTMLElement>(".xterm-viewport");
+      if (viewport) {
+        viewport.style.backgroundColor = nextBg;
+      }
+      if (entry.opened && typeof entry.term.refresh === "function") {
+        try {
+          entry.term.refresh(0, Math.max(0, entry.term.rows - 1));
+        } catch {
+          // ignore refresh errors in headless/unmounted states
+        }
+      }
     }
   }
 

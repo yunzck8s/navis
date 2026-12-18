@@ -1,18 +1,22 @@
 import type { K8sCrdDescriptor, SshQuickCommand } from "@navis/ipc-contract";
 import {
   ArrowRightLeft,
+  Bell,
   Blocks,
   Cable,
   CalendarClock,
+  Compass,
   FolderPlus,
   HardDrive,
   Hexagon,
   History,
   KeyRound,
+  Layers,
   LayoutGrid,
   MessageSquare,
   Moon,
   PanelBottom,
+  PanelLeft,
   Plus,
   RefreshCw,
   Search,
@@ -20,13 +24,19 @@ import {
   Settings,
   ShieldCheck,
   Sliders,
+  SquareTerminal,
   Sun,
   Table2,
   Terminal,
   X,
   Zap,
 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  backdropVariants,
+  dialogPanelVariants,
+} from "../lib/motion/variants";
 import { getNavisApi } from "../lib/navisClient";
 import {
   getEnvTag,
@@ -34,6 +44,7 @@ import {
   opsTintBorder,
   resolveOpsAccent,
 } from "../lib/opsTheme";
+import { formatShortcutForDisplay } from "../lib/shortcuts";
 import { formatShortTime } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { type K8sResourceRef, useK8sStore } from "../store/useK8sStore";
@@ -44,6 +55,11 @@ import {
   openCredentialsDialog,
   sendInputToActiveTerminal,
 } from "./ssh/sshUiEvents";
+import { NavisIcon } from "./ui/NavisIcon";
+
+const supportsExitPresence =
+  typeof Element !== "undefined" &&
+  typeof Element.prototype.animate === "function";
 
 interface QuickActionItem {
   id: string;
@@ -108,11 +124,12 @@ export function CommandPalette() {
   const searchHits = useAppStore((s) => s.searchHits);
   const searchTranscripts = useAppStore((s) => s.searchTranscripts);
   const selectSession = useAppStore((s) => s.selectSession);
-  const createSession = useAppStore((s) => s.createSession);
+  const startNewTask = useAppStore((s) => s.startNewTask);
   const addFolderMount = useAppStore((s) => s.addFolderMount);
   const openSettings = useAppStore((s) => s.openSettings);
   const activeView = useAppStore((s) => s.activeView);
   const setActiveView = useAppStore((s) => s.setActiveView);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const theme = useAppStore((s) => s.theme);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
 
@@ -142,16 +159,33 @@ export function CommandPalette() {
   const rescanSshConfig = useSshStore((s) => s.rescanSshConfig);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [sshQuickCommands, setSshQuickCommands] = useState<SshQuickCommand[]>(
     [],
   );
 
   useEffect(() => {
-    if (!open) return;
-    setSelectedIndex(0);
-    const id = requestAnimationFrame(() => inputRef.current?.focus());
-    return () => cancelAnimationFrame(id);
+    if (open && !wasOpenRef.current) {
+      prevFocusRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      setSelectedIndex(0);
+      const id = requestAnimationFrame(() => inputRef.current?.focus());
+      wasOpenRef.current = true;
+      return () => cancelAnimationFrame(id);
+    }
+    if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const prev = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    }
+    return undefined;
   }, [open]);
 
   const quickActions = useMemo<QuickActionItem[]>(
@@ -164,7 +198,7 @@ export function CommandPalette() {
         icon: Plus,
         run: () => {
           closeCommandPalette();
-          void createSession();
+          void startNewTask();
         },
       },
       {
@@ -210,8 +244,8 @@ export function CommandPalette() {
         id: "toggle-theme",
         label:
           theme === "dark"
-            ? "切换为浅色主题（象牙纸韵）"
-            : "切换为深色主题（暖炭曜石）",
+            ? "切换为浅色主题（温润宣石）"
+            : "切换为深色主题（哑光曜石）",
         keywords: "主题 深色 浅色 配色 theme",
         icon: theme === "dark" ? Sun : Moon,
         run: () => {
@@ -220,8 +254,83 @@ export function CommandPalette() {
         },
       },
       {
+        id: "toggle-solid-window-mode",
+        label: "切换纯实色窗口模式（降低透明度）",
+        keywords: "透明 实色 mica vibrancy reduce transparency solid 窗口 材质",
+        icon: Layers,
+        run: () => {
+          try {
+            const cur =
+              window.localStorage?.getItem("navis.reduceTransparency") ===
+              "true";
+            const next = !cur;
+            window.localStorage?.setItem(
+              "navis.reduceTransparency",
+              String(next),
+            );
+            window.dispatchEvent(
+              new CustomEvent("navis:reduce-transparency-change", {
+                detail: { reduceTransparency: next },
+              }),
+            );
+          } catch {
+            // ignore storage errors
+          }
+          closeCommandPalette();
+        },
+      },
+      {
+        id: "toggle-sidebar",
+        label: "收起 / 展开侧边栏",
+        hint: formatShortcutForDisplay("Mod+B"),
+        keywords: "侧边栏 收起 展开 sidebar collapse toggle",
+        icon: PanelLeft,
+        run: () => {
+          toggleSidebar();
+          closeCommandPalette();
+        },
+      },
+      {
+        id: "focus-notifications",
+        label: "聚焦通知中心 (Sonner)",
+        hint: formatShortcutForDisplay("Alt+T"),
+        keywords: "通知 提示 toast sonner notifications alert alt+t",
+        icon: Bell,
+        run: () => {
+          closeCommandPalette();
+          queueMicrotask(() => {
+            const toaster = document.querySelector<HTMLElement>(
+              "[data-sonner-toaster]",
+            );
+            if (toaster) {
+              toaster.focus();
+            }
+            document.dispatchEvent(
+              new KeyboardEvent("keydown", {
+                key: "t",
+                code: "KeyT",
+                altKey: true,
+                bubbles: true,
+              }),
+            );
+          });
+        },
+      },
+      {
+        id: "nav-cowork",
+        label: "前往 Cowork AI 协作工作区",
+        hint: formatShortcutForDisplay("Mod+1"),
+        keywords: "cowork ai 对话 协作 工作区 workspace",
+        icon: Compass,
+        run: () => {
+          setActiveView("cowork");
+          closeCommandPalette();
+        },
+      },
+      {
         id: "nav-skills",
         label: "前往技能与工具",
+        hint: formatShortcutForDisplay("Mod+4"),
         keywords: "技能 工具 skills mcp",
         icon: Blocks,
         run: () => {
@@ -232,6 +341,7 @@ export function CommandPalette() {
       {
         id: "nav-schedules",
         label: "前往定时任务",
+        hint: formatShortcutForDisplay("Mod+5"),
         keywords: "定时 计划 cron schedule",
         icon: CalendarClock,
         run: () => {
@@ -242,6 +352,7 @@ export function CommandPalette() {
       {
         id: "nav-k8s",
         label: "前往 K8s 多集群工作台",
+        hint: formatShortcutForDisplay("Mod+2"),
         keywords: "k8s kubernetes 集群 多集群 工作台",
         icon: Hexagon,
         isK8s: true,
@@ -364,8 +475,9 @@ export function CommandPalette() {
       {
         id: "nav-ssh",
         label: "前往 SSH 运维工作台",
+        hint: formatShortcutForDisplay("Mod+3"),
         keywords: "ssh linux terminal server sftp 终端 服务器 工作台",
-        icon: Terminal,
+        icon: SquareTerminal,
         isSsh: true,
         run: () => {
           setActiveView("ssh");
@@ -435,7 +547,7 @@ export function CommandPalette() {
       addFolderMount,
       closeCommandPalette,
       clusters,
-      createSession,
+      startNewTask,
       openCatalogTab,
       openClusterSelector,
       openClusterSettings,
@@ -449,6 +561,7 @@ export function CommandPalette() {
       setSshWorkspaceMode,
       theme,
       toggleDockCollapsed,
+      toggleSidebar,
       toggleTheme,
     ],
   );
@@ -864,7 +977,7 @@ export function CommandPalette() {
     sshQuickConnectCandidate,
   ]);
 
-  if (!open) return null;
+  if (!supportsExitPresence && !open) return null;
 
   const safeSelectedIndex =
     selectableItems.length === 0
@@ -873,19 +986,33 @@ export function CommandPalette() {
 
   let runningIdx = 0;
 
-  return (
-    <div
+  const paletteNode = open ? (
+    <motion.div
+      key="command-palette-backdrop"
       data-testid="command-palette"
-      className="cds-dialog-backdrop fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
+      variants={backdropVariants}
+      initial="initial"
+      animate="animate"
+      exit="exit"
+      className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
+      style={{
+        backgroundColor: "var(--bg-scrim)",
+        backdropFilter: "blur(3px)",
+      }}
       onClick={closeCommandPalette}
     >
-      <div
+      <motion.div
         role="dialog"
         aria-modal="true"
         aria-label="命令面板"
-        className="cds-dialog-panel flex max-h-[68vh] w-full max-w-[560px] flex-col overflow-hidden rounded-[18px]"
+        variants={dialogPanelVariants}
+        initial="initial"
+        animate="animate"
+        exit="exit"
+        className="flex max-h-[68vh] w-full max-w-[560px] flex-col overflow-hidden rounded-2xl border border-[var(--border-default)]"
         style={{
           backgroundColor: "var(--bg-elevated)",
+          boxShadow: "var(--shadow-lg), var(--specular-popover)",
         }}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
@@ -950,7 +1077,7 @@ export function CommandPalette() {
                 void searchTranscripts(val);
               }
             }}
-            placeholder="搜索任务、K8s / SSH（输入 > 操作，@k8s 聚焦 K8s，@ssh 聚焦 SSH）…"
+            placeholder="搜索任务、集群或主机"
             aria-label="全局搜索"
             className="flex-1 bg-transparent text-[14px] outline-none select-text"
             style={{ color: "var(--text-primary)" }}
@@ -1542,19 +1669,23 @@ export function CommandPalette() {
                     }}
                   >
                     <span className="flex items-center gap-2.5">
-                      <Icon
-                        className="size-3.5 shrink-0"
-                        style={{ color: "var(--text-secondary)" }}
+                      <NavisIcon
+                        icon={Icon}
+                        scale="sm"
+                        style={{ color: "var(--ink-secondary)" }}
                       />
                       <span>{act.label}</span>
                     </span>
                     {act.hint && (
-                      <span
-                        className="text-[11px]"
-                        style={{ color: "var(--text-muted)" }}
+                      <kbd
+                        className="rounded border px-1.5 py-0.5 font-mono text-[10.5px]"
+                        style={{
+                          borderColor: "var(--border-subtle)",
+                          color: "var(--ink-tertiary)",
+                        }}
                       >
                         {act.hint}
-                      </span>
+                      </kbd>
                     )}
                   </button>
                 );
@@ -1571,7 +1702,21 @@ export function CommandPalette() {
             </div>
           )}
         </div>
-      </div>
-    </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] px-4 py-2 text-[11px] text-[var(--ink-tertiary)]">
+          <div className="flex gap-3">
+            <span>&gt; 操作</span>
+            <span>@k8s 集群</span>
+            <span>@ssh 主机</span>
+          </div>
+          <span>↑↓ 选择 · ↵ 执行 · Esc 关闭</span>
+        </div>
+      </motion.div>
+    </motion.div>
+  ) : null;
+
+  return supportsExitPresence ? (
+    <AnimatePresence>{paletteNode}</AnimatePresence>
+  ) : (
+    paletteNode
   );
 }

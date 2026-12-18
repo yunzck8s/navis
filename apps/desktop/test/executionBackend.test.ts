@@ -1,21 +1,24 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { FolderMount } from "@navis/ipc-contract";
+import type { BackgroundTask, FolderMount } from "@navis/ipc-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   fallbackValidatePathWithinRoot,
   getNativeBridge,
   type NavisNativeAddon,
 } from "../src/main/nativeBridge.js";
+import { BackgroundTasks } from "../src/workers/pi/backgroundTasks.js";
 import {
-  ExecutionAccessError,
-  LocalExecutionBackend,
   matchesHideGlobs,
   sanitizeChildProcessEnv,
-  VmExecutionBackend,
-} from "../src/workers/agent/executionBackend.js";
-import type { AgentHostBridge } from "../src/workers/agent/types.js";
+} from "../src/workers/pi/executionCore.js";
+import { createLocalOperations } from "../src/workers/pi/localOperations.js";
+import type { PiHostToolBridge, VmProcEventPayload } from "../src/workers/pi/types.js";
+import {
+  createVmOperations,
+  VmPathContainmentError,
+} from "../src/workers/pi/vmOperations.js";
 
 function makeMount(overrides: Partial<FolderMount>): FolderMount {
   return {
@@ -30,12 +33,9 @@ function makeMount(overrides: Partial<FolderMount>): FolderMount {
 }
 
 function createMockHostBridge(
-  overrides: Partial<AgentHostBridge> = {},
-): AgentHostBridge {
+  overrides: Partial<PiHostToolBridge> = {},
+): PiHostToolBridge {
   return {
-    emitEvent: vi.fn(),
-    acquireModelLease: vi.fn(),
-    callMcpRpc: vi.fn(),
     vmExec: vi.fn(async () => ({
       exitCode: 0,
       stdout: "",
@@ -49,6 +49,8 @@ function createMockHostBridge(
       encoding: "utf8",
       sizeBytes: 12,
       truncated: false,
+      isDir: false,
+      mtimeMs: Date.now(),
     })),
     vmFsWrite: vi.fn(async (_sid, params) => ({
       path: params.path,
@@ -61,7 +63,7 @@ function createMockHostBridge(
   };
 }
 
-describe("executionBackend — Local & VM isolation guarantees", () => {
+describe("Pi Operations — Local & VM isolation guarantees", () => {
   let tmpRoot: string;
   let workspaceDir: string;
   let roMountDir: string;
@@ -70,7 +72,7 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
   let outsideDir: string;
 
   beforeEach(() => {
-    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "navis-exec-backend-"));
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "navis-exec-ops-"));
     workspaceDir = path.join(tmpRoot, "workspace");
     roMountDir = path.join(tmpRoot, "ro-mount");
     rwMountDir = path.join(tmpRoot, "rw-mount");
@@ -99,6 +101,100 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
   afterEach(() => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
+
+  it("runs real background commands and captures their final output", async () => {
+    const ops = createLocalOperations({
+      sessionId: "sess-1",
+      workspaceDir,
+      mounts: [],
+      hideGlobs: [],
+    });
+    const events: BackgroundTask[] = [];
+    const tasks = new BackgroundTasks((task) => events.push(task));
+    const taskId = tasks.start("sess-1", ops, { command: "echo navis-background" });
+    expect(events[0]).toMatchObject({ taskId, status: "running" });
+    await vi.waitFor(
+      () =>
+        expect(events.at(-1)).toMatchObject({
+          taskId,
+          status: "done",
+          output: expect.stringContaining("navis-background"),
+        }),
+      { timeout: 4000 },
+    );
+  });
+
+  it("subscribes before VM spawn and stops only the selected guest process", async () => {
+    const listeners = new Map<string, (ev: VmProcEventPayload) => void>();
+    const bridge = createMockHostBridge({
+      subscribeVmProc: (id, listener) => {
+        listeners.set(id, listener);
+        return () => listeners.delete(id);
+      },
+      vmSpawn: async (_, { processId }) => {
+        listeners.get(processId!)!({ kind: "stdout", data: "early output" });
+        return { processId: processId! };
+      },
+      vmKill: async (_, id) => listeners.get(id)?.({ kind: "exit", exitCode: -1 }),
+    });
+    const ops = createVmOperations({
+      sessionId: "sess-1",
+      bridge,
+      mounts: [],
+      hideGlobs: [],
+    });
+    const current = new Map<string, BackgroundTask>();
+    const tasks = new BackgroundTasks((task) => current.set(task.taskId, task));
+    const a = tasks.start("sess-1", ops, { command: "sleep 3" });
+    const b = tasks.start("sess-1", ops, { command: "sleep 4" });
+    tasks.stop(a);
+    await vi.waitFor(() =>
+      expect(current.get(a)).toMatchObject({ status: "stopped", output: "early output" }),
+    );
+    expect(current.get(b)?.status).toBe("running");
+    expect(listeners.size).toBe(1);
+    tasks.stopAll();
+    await vi.waitFor(() => expect(current.get(b)?.status).toBe("stopped"));
+    expect(listeners.size).toBe(0);
+  });
+
+  it("streams logs before completion and stops a live local shell", async () => {
+    const ops = createLocalOperations({
+      sessionId: "sess-1",
+      workspaceDir,
+      mounts: [],
+      hideGlobs: [],
+    });
+    const events: BackgroundTask[] = [];
+    const tasks = new BackgroundTasks((task) => events.push(task));
+    const taskId = tasks.start("sess-1", ops, {
+      command: "echo ready; sleep 12",
+      timeoutMs: 15_000,
+    });
+    try {
+      await vi.waitFor(
+        () =>
+          expect(events.at(-1)).toMatchObject({
+            taskId,
+            status: "running",
+            output: expect.stringContaining("ready"),
+          }),
+        { timeout: 5000 },
+      );
+      tasks.stop(taskId);
+      await vi.waitFor(
+        () =>
+          expect(events.at(-1)).toMatchObject({
+            taskId,
+            status: "stopped",
+            endedAt: expect.any(String),
+          }),
+        { timeout: 4000 },
+      );
+    } finally {
+      tasks.stopAll();
+    }
+  }, 12_000);
 
   it("matches hideGlobs accurately across nested paths and filenames", () => {
     const globs = ["**/.env*", "*.pem", "secrets/**"];
@@ -134,7 +230,7 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
     const linkType = process.platform === "win32" ? "junction" : "dir";
     fs.symlinkSync(workspaceDir, alias, linkType);
     fs.symlinkSync(outsideDir, path.join(workspaceDir, "escape"), linkType);
-    const backend = new LocalExecutionBackend({
+    const ops = createLocalOperations({
       sessionId: "sess-alias",
       workspaceDir: alias,
       mounts: [],
@@ -145,15 +241,23 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
       },
     });
 
-    expect((await backend.readFile("uploads/input.txt")).content).toBe("uploaded content");
-    await backend.writeFile("outputs/new.txt", "output");
+    expect(
+      (await ops.readOps.readFile(path.join(alias, "uploads", "input.txt"))).toString("utf8"),
+    ).toBe("uploaded content");
+    await ops.writeOps.writeFile(path.join(alias, "outputs", "new.txt"), "output");
     expect(fs.readFileSync(path.join(workspaceDir, "outputs/new.txt"), "utf8")).toBe("output");
-    await expect(backend.writeFile("uploads/input.txt", "changed")).rejects.toMatchObject({ code: "EROFS" });
-    await expect(backend.readFile("escape/secret.txt")).rejects.toMatchObject({ code: "PATH_BLOCKED" });
-    await expect(backend.writeFile("escape/new.txt", "outside")).rejects.toMatchObject({ code: "PATH_BLOCKED" });
+    await expect(
+      ops.writeOps.writeFile(path.join(alias, "uploads", "input.txt"), "changed"),
+    ).rejects.toMatchObject({ code: "EROFS" });
+    await expect(
+      ops.readOps.readFile(path.join(alias, "escape", "secret.txt")),
+    ).rejects.toMatchObject({ code: "PATH_BLOCKED" });
+    await expect(
+      ops.writeOps.writeFile(path.join(alias, "escape", "new.txt"), "outside"),
+    ).rejects.toMatchObject({ code: "PATH_BLOCKED" });
   });
 
-  it("LocalExecutionBackend enforces safe_fs containment, mount modes, uploads RO, and hideGlobs", async () => {
+  it("LocalOperations enforces safe_fs containment, mount modes, uploads RO, and hideGlobs", async () => {
     const mounts: FolderMount[] = [
       makeMount({
         id: "m-ro",
@@ -178,76 +282,70 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
       }),
     ];
 
-    const backend = new LocalExecutionBackend({
+    const ops = createLocalOperations({
       sessionId: "sess-local",
       workspaceDir,
       mounts,
       hideGlobs: ["**/.env*"],
     });
 
-    // Read uploads works; write uploads throws EROFS
-    const uploaded = await backend.readFile("uploads/input.txt");
-    expect(uploaded.content).toBe("uploaded content");
+    const uploaded = await ops.readOps.readFile(path.join(workspaceDir, "uploads", "input.txt"));
+    expect(uploaded.toString("utf8")).toBe("uploaded content");
     await expect(
-      backend.writeFile("uploads/hack.txt", "nope"),
+      ops.writeOps.writeFile(path.join(workspaceDir, "uploads", "hack.txt"), "nope"),
     ).rejects.toMatchObject({ code: "EROFS" });
 
-    // Write & read outputs works
-    const written = await backend.writeFile("outputs/report.md", "# Report\nhello");
-    expect(written.bytesWritten).toBe(14);
-    expect((await backend.readFile("outputs/report.md")).content).toContain("# Report");
-
-    // RO mount: read ok, write blocked with EROFS
+    await ops.writeOps.writeFile(
+      path.join(workspaceDir, "outputs", "report.md"),
+      "# Report\nhello",
+    );
     expect(
-      (await backend.readFile(path.join(roMountDir, "readme.txt"))).content,
+      (await ops.readOps.readFile(path.join(workspaceDir, "outputs", "report.md"))).toString("utf8"),
+    ).toContain("# Report");
+
+    expect(
+      (await ops.readOps.readFile(path.join(roMountDir, "readme.txt"))).toString("utf8"),
     ).toBe("read only");
     await expect(
-      backend.writeFile(path.join(roMountDir, "readme.txt"), "mutated"),
+      ops.writeOps.writeFile(path.join(roMountDir, "readme.txt"), "mutated"),
     ).rejects.toMatchObject({ code: "EROFS", mountId: "m-ro" });
 
-    // OFF mount: both read and write blocked with EACCES
     await expect(
-      backend.readFile(path.join(offMountDir, "hidden.txt")),
+      ops.readOps.readFile(path.join(offMountDir, "hidden.txt")),
     ).rejects.toMatchObject({ code: "EACCES", mountId: "m-off" });
 
-    // RW mount: read/write ok, but hideGlobs blocks .env.local
-    await backend.writeFile(path.join(rwMountDir, "new.ts"), "export const y = 2;\n");
+    await ops.writeOps.writeFile(path.join(rwMountDir, "new.ts"), "export const y = 2;\n");
     await expect(
-      backend.readFile(path.join(rwMountDir, ".env.local")),
+      ops.readOps.readFile(path.join(rwMountDir, ".env.local")),
     ).rejects.toMatchObject({ code: "HIDDEN_PATH" });
 
-    // glob & grep hide .env.local
-    const globbed = await backend.glob({ pattern: "**/*", cwd: rwMountDir });
+    const globbed = await ops.findOps.glob("**/*", rwMountDir, { ignore: [], limit: 100 });
     expect(globbed).toContain("app.ts");
     expect(globbed).toContain("new.ts");
     expect(globbed).not.toContain(".env.local");
 
-    const grepped = await backend.grep({ pattern: "SECRET|export", cwd: rwMountDir });
-    expect(grepped.some((m) => m.path === "app.ts")).toBe(true);
-    expect(grepped.some((m) => m.path === ".env.local")).toBe(false);
+    const grepped = await ops.grep({ pattern: "SECRET|export", path: rwMountDir });
+    expect(grepped.matches.some((m) => m.path === "app.ts")).toBe(true);
+    expect(grepped.matches.some((m) => m.path === ".env.local")).toBe(false);
 
-    // Path traversal & outside directory blocked
     await expect(
-      backend.readFile(path.join(outsideDir, "secret.txt")),
+      ops.readOps.readFile(path.join(outsideDir, "secret.txt")),
     ).rejects.toMatchObject({ code: "PATH_BLOCKED" });
     await expect(
-      backend.readFile("../outside-secret/secret.txt"),
+      ops.readOps.readFile(path.join(workspaceDir, "../outside-secret/secret.txt")),
     ).rejects.toMatchObject({ code: "PATH_BLOCKED" });
 
-    // Internal session metadata files cannot be overwritten
     await expect(
-      backend.writeFile("agent-messages.jsonl", "corrupt"),
+      ops.writeOps.writeFile(path.join(workspaceDir, "pi-session.jsonl"), "corrupt"),
     ).rejects.toMatchObject({ code: "EACCES" });
   });
 
-  it("LocalExecutionBackend binds spawned shell processes to native JobObject and strips secrets", async () => {
+  it("LocalOperations binds spawned shell processes to native JobObject and strips secrets", async () => {
     const realNative = getNativeBridge();
     const createJobSpy = vi.fn((pid: number, killOnClose: boolean) =>
       realNative.createProcessJob(pid, killOnClose),
     );
-    const closeJobSpy = vi.fn((jobId: string) =>
-      realNative.closeProcessJob(jobId),
-    );
+    const closeJobSpy = vi.fn((jobId: string) => realNative.closeProcessJob(jobId));
     const wrappedNative: NavisNativeAddon = {
       ...realNative,
       createProcessJob: createJobSpy,
@@ -257,7 +355,7 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
     const prevKey = process.env.ANTHROPIC_API_KEY;
     process.env.ANTHROPIC_API_KEY = "sk-ant-must-not-leak";
     try {
-      const backend = new LocalExecutionBackend({
+      const ops = createLocalOperations({
         sessionId: "sess-job",
         workspaceDir,
         mounts: [],
@@ -265,11 +363,12 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
         nativeBridge: wrappedNative,
       });
 
-      const res = await backend.execBash({
-        command: "echo navis_ok",
+      const out: string[] = [];
+      const res = await ops.bashOps.exec("echo navis_ok", workspaceDir, {
+        onData: (buf) => out.push(buf.toString("utf8")),
       });
       expect(res.exitCode).toBe(0);
-      expect(res.stdout).toContain("navis_ok");
+      expect(out.join("")).toContain("navis_ok");
       expect(createJobSpy).toHaveBeenCalledWith(expect.any(Number), true);
       expect(closeJobSpy).toHaveBeenCalledTimes(1);
     } finally {
@@ -281,7 +380,7 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
     }
   });
 
-  it("VmExecutionBackend routes all I/O through AgentHostBridge, blocks backing paths, and surfaces EROFS/EACCES", async () => {
+  it("VmOperations blocks backing paths, host Windows paths, and surfaces EROFS/EACCES", async () => {
     const bridge = createMockHostBridge({
       vmExec: vi.fn(async (_sid, params) => {
         if (params.command === "find") {
@@ -332,80 +431,52 @@ describe("executionBackend — Local & VM isolation guarantees", () => {
       }),
     ];
 
-    const vmBackend = new VmExecutionBackend({
+    const vmOps = createVmOperations({
       sessionId: "sess-vm",
       mounts,
       hideGlobs: ["**/.env*"],
       bridge,
     });
 
-    // Relative paths resolve inside /sessions/sess-vm
-    const readRes = await vmBackend.readFile("outputs/a.txt");
-    expect(readRes.content).toBe("vm file body");
-    expect(bridge.vmFsRead).toHaveBeenCalledWith("sess-vm", {
-      path: "/sessions/sess-vm/outputs/a.txt",
-      maxBytes: 1024 * 1024,
-    });
+    const readBuf = await vmOps.readOps.readFile("/sessions/sess-vm/outputs/a.txt");
+    expect(readBuf.toString("utf8")).toBe("vm file body");
 
-    // Raw host backing paths (/run/navis/9p, /mnt/host), host Windows paths, and traversal MUST be blocked
     for (const badPath of [
       "/run/navis/9p/share/file.txt",
       "/mnt/host/repo/file.txt",
       "../../etc/passwd",
       "/sessions/other-session/secret.txt",
       "C:\\Windows\\System32\\drivers\\etc\\hosts",
-      ".env.local",
+      "/sessions/sess-vm/.env.local",
     ]) {
-      await expect(vmBackend.readFile(badPath)).rejects.toBeInstanceOf(
-        ExecutionAccessError,
+      await expect(vmOps.readOps.readFile(badPath)).rejects.toBeInstanceOf(
+        VmPathContainmentError,
       );
     }
 
-    // RO mount write blocked
     await expect(
-      vmBackend.writeFile("/sessions/sess-vm/mnt/readonly/a.txt", "x"),
-    ).rejects.toMatchObject({ code: "EROFS", mountId: "vm-ro" });
+      vmOps.writeOps.writeFile("/sessions/sess-vm/mnt/readonly/a.txt", "x"),
+    ).rejects.toMatchObject({ code: "EROFS" });
 
-    // Propagates guestd/fsguard EACCES overwrite-blocked as requiresUpgradeRwd
     vi.mocked(bridge.vmFsWrite).mockRejectedValueOnce(
       new Error("RPC -32021: fsWrite: overwrite blocked or permission denied (EACCES)"),
     );
     await expect(
-      vmBackend.writeFile("/sessions/sess-vm/mnt/code/app.ts", "x"),
+      vmOps.writeOps.writeFile("/sessions/sess-vm/mnt/code/app.ts", "x"),
     ).rejects.toMatchObject({
       code: "EACCES",
       requiresUpgradeRwd: true,
-      mountId: "vm-rw",
     });
 
-    // glob & grep filter hideGlobs in JS without shell interpolation
-    const files = await vmBackend.glob({ pattern: "**/*" });
-    expect(files).toEqual(["mnt/code/index.ts", "outputs/report.md"]);
+    const files = await vmOps.findOps.glob("**/*", "/sessions/sess-vm", {
+      ignore: [],
+      limit: 100,
+    });
+    expect([...files].sort()).toEqual(["mnt/code/index.ts", "outputs/report.md"]);
 
-    const grepHits = await vmBackend.grep({ pattern: "ok|TOKEN" });
-    expect(grepHits).toEqual([
+    const grepRes = await vmOps.grep({ pattern: "ok|TOKEN" });
+    expect(grepRes.matches).toEqual([
       { path: "mnt/code/index.ts", line: 3, text: "const ok = true;" },
     ]);
-
-    // execBash delegates to bridge.vmExec
-    const execRes = await vmBackend.execBash({ command: "uname -a" });
-    expect(execRes.stdout).toBe("vm-exec-ok\n");
-    expect(bridge.vmExec).toHaveBeenCalledWith(
-      "sess-vm",
-      expect.objectContaining({
-        command: "/bin/sh",
-        args: ["-c", "uname -a"],
-        cwd: "/sessions/sess-vm",
-      }),
-    );
-    await vmBackend.execBash({ command: "navis-ensure-kubectl v1.35.5" });
-    expect(bridge.vmExec).toHaveBeenLastCalledWith(
-      "sess-vm",
-      expect.objectContaining({
-        command: "/bin/sh",
-        args: ["-c", expect.stringContaining("sha256sum"), "navis-ensure-kubectl", "v1.35.5", "/sessions/sess-vm"],
-        timeoutMs: 200_000,
-      }),
-    );
   });
 });

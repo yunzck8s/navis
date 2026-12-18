@@ -543,6 +543,44 @@ func (m *spyMounter) Unmount(_ context.Context, shareName, _ string) error {
 	return nil
 }
 
+func TestHCSPlan9MountChanges(t *testing.T) {
+	m := &spyMounter{}
+	h := startTestHarness(t, daemon.Config{CADir: t.TempDir(), Mounter: m})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	p := vmproto.MountPathParams{
+		ShareName: "workspace", HostPath: `E:\workspace`, Mode: vmproto.MountModeRO, Plan9Port: 50002,
+	}
+	mount := func() {
+		t.Helper()
+		var res vmproto.MountPathResult
+		if err := h.client.Call(ctx, vmproto.MethodMountPath, p, &res); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mount()
+	if len(m.mounted) != 1 || m.mounted[0].Plan9Port != p.Plan9Port {
+		t.Fatalf("missing HCS port: %+v", m.mounted)
+	}
+	p.Mode = vmproto.MountModeRW
+	mount()
+	p.Mode = vmproto.MountModeRWD
+	mount()
+	if len(m.mounted) != 2 || len(m.unmounts) != 1 || m.mounted[1].Mode != vmproto.MountModeRW {
+		t.Fatalf("expected remount only when leaving RO: %+v", m)
+	}
+	p.HostPath = `E:\other`
+	mount()
+	if len(m.mounted) != 3 || len(m.unmounts) != 2 || m.mounted[2].HostPath != p.HostPath {
+		t.Fatalf("expected remount on backing path change: %+v", m)
+	}
+	p.ShareName = "foo,cache=loose"
+	var res vmproto.MountPathResult
+	if err := h.client.Call(ctx, vmproto.MethodMountPath, p, &res); err == nil {
+		t.Fatal("unsafe 9p mount option accepted")
+	}
+}
+
 func TestMountPathAndFSDeleteBlockedEventStreaming(t *testing.T) {
 	mounter := &spyMounter{}
 	h := startTestHarness(t, daemon.Config{

@@ -14,13 +14,13 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { parseSshError } from "../../lib/sshError";
 import {
   type SshTransferConflictEvent,
   sshWsClient,
 } from "../../lib/sshWsClient";
-import { useToastStore } from "../../store/useToastStore";
 import { Button, EmptyState, IconButton } from "../ui";
 import { formatBps, formatBytes } from "./SshSftpHelpers";
 
@@ -80,12 +80,12 @@ export function SshTransferQueue({ hostId }: SshTransferQueueProps) {
     const sub = sshWsClient.subscribeTransfers(hostId, {
       onProgress: (ev) => {
         setJobs((prev) => {
-          const exists = prev.some((j) => j.id === ev.jobId);
-          if (!exists) {
+          const prevJob = prev.find((j) => j.id === ev.jobId);
+          if (!prevJob) {
             void loadJobs();
             return prev;
           }
-          return prev.map((j) =>
+          const next = prev.map((j) =>
             j.id === ev.jobId
               ? {
                   ...j,
@@ -97,6 +97,48 @@ export function SshTransferQueue({ hostId }: SshTransferQueueProps) {
                 }
               : j,
           );
+          // Scenario 11: emit summarized terminal toast only when a job finishes/fails (never per-chunk)
+          if (prevJob.status !== ev.status) {
+            const batchId = `navis:sftp:batch:${hostId ?? prevJob.hostId}`;
+            if (ev.status === "completed") {
+              const targetLocal = prevJob.localPath;
+              navisToast.success(
+                prevJob.direction === "download"
+                  ? "SFTP 下载已完成"
+                  : "SFTP 上传已完成",
+                {
+                  id: batchId,
+                  description: prevJob.currentFile || prevJob.remotePath,
+                  duration: 3500,
+                  action:
+                    prevJob.direction === "download" && targetLocal
+                      ? {
+                          label: "在文件夹中显示",
+                          onClick: () =>
+                            void getNavisApi().window.openPath({
+                              path: targetLocal,
+                              revealInFolder: true,
+                            }),
+                        }
+                      : undefined,
+                },
+              );
+            } else if (ev.status === "failed") {
+              navisToast.error(
+                prevJob.direction === "download"
+                  ? "SFTP 下载失败"
+                  : "SFTP 上传失败",
+                {
+                  id: batchId,
+                  description:
+                    prevJob.errorText ||
+                    prevJob.currentFile ||
+                    prevJob.remotePath,
+                },
+              );
+            }
+          }
+          return next;
         });
       },
       onConflict: (ev) => {
@@ -137,9 +179,8 @@ export function SshTransferQueue({ hostId }: SshTransferQueueProps) {
         void loadJobs();
       }
     } catch (err) {
-      useToastStore.getState().push({
-        tone: "error",
-        title: "控制传输任务失败",
+      navisToast.error("控制传输任务失败", {
+        id: `navis:sftp:transfer:${jobId}`,
         description: parseSshError(err).message,
       });
     }
@@ -390,7 +431,7 @@ export function SshTransferQueue({ hostId }: SshTransferQueueProps) {
                     ) : (
                       <ArrowRightLeft
                         className="size-3.5 shrink-0"
-                        style={{ color: "var(--claude)" }}
+                        style={{ color: "var(--ws-cowork)" }}
                       />
                     )}
                     <span

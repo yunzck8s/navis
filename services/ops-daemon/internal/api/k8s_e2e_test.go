@@ -437,6 +437,9 @@ func TestK8sGatewayIsolationAndLeaseTokenMCP(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertProfile: %v", err)
 	}
+	if err := st.RegisterSessionIdentity(context.Background(), "sess-vm-k8s", t.TempDir(), false); err != nil {
+		t.Fatalf("RegisterSessionIdentity: %v", err)
+	}
 	leaseCode, leaseRaw := doAuthJSON(t, http.MethodPost, ctrlTS.URL+"/api/leases", token, map[string]any{
 		"profileId": "lease-prof",
 		"sessionId": "sess-vm-k8s",
@@ -671,6 +674,9 @@ func TestK8sE2EHITLApplyDiffAndDeleteRejectsAllowAlways(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.RegisterSessionIdentity(ctx, "sess-e2e-k8s", t.TempDir(), false); err != nil {
+		t.Fatalf("RegisterSessionIdentity: %v", err)
+	}
 	_, leaseRaw := doAuthJSON(t, http.MethodPost, ctrlTS.URL+"/api/leases", token, map[string]any{
 		"profileId": "e2e-prof",
 		"sessionId": "sess-e2e-k8s",
@@ -778,7 +784,15 @@ data:
 
 func TestE2EMCPLeaseIssueAndRevoke(t *testing.T) {
 	state := &e2eK8sMockState{cmData: map[string]any{"mode": "dev"}, scale: 1}
-	_, ctrlTS, gwTS, _, token, cid := setupK8sE2EServer(t, state)
+	_, ctrlTS, gwTS, st, token, cid := setupK8sE2EServer(t, state)
+
+	// Register root sessions before requesting MCP leases (R03).
+	if err := st.RegisterSessionIdentity(context.Background(), "sess-sub-1", t.TempDir(), false); err != nil {
+		t.Fatalf("RegisterSessionIdentity sess-sub-1: %v", err)
+	}
+	if err := st.RegisterSessionIdentity(context.Background(), "sess-sub-2", t.TempDir(), false); err != nil {
+		t.Fatalf("RegisterSessionIdentity sess-sub-2: %v", err)
+	}
 
 	// Unauthenticated POST /api/mcp-leases must fail with 401.
 	unauthCode, _ := doAuthJSON(t, http.MethodPost, ctrlTS.URL+"/api/mcp-leases", "", map[string]any{"sessionId": "sess-sub"})

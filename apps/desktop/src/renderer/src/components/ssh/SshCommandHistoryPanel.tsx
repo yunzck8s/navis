@@ -266,7 +266,7 @@ export function SshCommandHistoryPanel({
                           icon={
                             <Sparkles
                               className="size-3"
-                              style={{ color: isFailed ? "var(--claude)" : undefined }}
+                              style={{ color: isFailed ? "var(--ws-cowork)" : undefined }}
                             />
                           }
                         />

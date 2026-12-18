@@ -1,6 +1,9 @@
 import { Check, Loader2 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import type * as React from "react";
+import { MOTION_SPRING, MOTION_TRANSITION } from "../../lib/motion/presets";
 import { cn } from "../../lib/utils";
+import { NavisIcon } from "./NavisIcon";
 
 export type ButtonVariant =
   | "primary"
@@ -18,7 +21,7 @@ const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   ghost: "cds-ghost-btn",
   danger: "cds-btn-danger font-medium",
   "danger-ghost": "cds-btn-danger-ghost",
-  ai: "cds-btn-ai font-medium",
+  ai: "font-medium border border-[var(--ws-cowork-border)] bg-[var(--ws-cowork-soft)] text-[var(--ws-cowork)] hover:brightness-105 transition-[background-color,border-color,color,filter,transform] duration-120",
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
@@ -47,8 +50,8 @@ export interface ButtonProps
 }
 
 /**
- * Shared Cowork semantic button primitive with built-in loading/success states
- * and CDS press/focus-ring tokens.
+ * Shared Navis semantic button primitive with tactile press detent,
+ * R16 high-contrast solid surfaces, and fixed-slot animated state icons.
  */
 export function Button({
   variant = "secondary",
@@ -67,10 +70,12 @@ export function Button({
   ...rest
 }: ButtonProps) {
   const isDisabled = Boolean(disabled || loading);
-  const leading = loading ? (
-    <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+  const hasLeading = Boolean(loading || success || leftIcon);
+  const leadingKey = loading ? "loading" : success ? "success" : "idle";
+  const leadingNode = loading ? (
+    <NavisIcon icon={Loader2} scale="sm" className="animate-spin" />
   ) : success ? (
-    <Check className="size-3.5 shrink-0" aria-hidden="true" />
+    <NavisIcon icon={Check} scale="sm" />
   ) : (
     leftIcon
   );
@@ -89,14 +94,33 @@ export function Button({
       disabled={isDisabled}
       aria-busy={loading || undefined}
       className={cn(
-        "inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap select-none",
+        "inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap select-none active:not-disabled:scale-[0.97]",
         VARIANT_CLASSES[variant],
         SIZE_CLASSES[size],
         className,
       )}
       {...rest}
     >
-      {leading}
+      {hasLeading && (
+        <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center">
+          <AnimatePresence mode="popLayout" initial={false}>
+            <motion.span
+              key={leadingKey}
+              initial={{ opacity: 0, scale: 0.7 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{
+                opacity: 0,
+                scale: 0.75,
+                transition: MOTION_TRANSITION.exitPopover,
+              }}
+              transition={MOTION_SPRING.tactile}
+              className="inline-flex items-center justify-center"
+            >
+              {leadingNode}
+            </motion.span>
+          </AnimatePresence>
+        </span>
+      )}
       {label}
       {!loading && rightIcon}
     </button>
@@ -104,14 +128,17 @@ export function Button({
 }
 
 export interface IconButtonProps
-  extends Omit<ButtonProps, "children" | "leftIcon" | "rightIcon" | "loadingLabel" | "successLabel"> {
+  extends Omit<
+    ButtonProps,
+    "children" | "leftIcon" | "rightIcon" | "loadingLabel" | "successLabel"
+  > {
   icon: React.ReactNode;
   "aria-label": string;
   active?: boolean;
 }
 
 /**
- * Compact square icon-only button matching CDS toolbar and action density.
+ * Compact square icon-only button matching Navis toolbar density & tactile detent.
  */
 export function IconButton({
   icon,
@@ -127,6 +154,14 @@ export function IconButton({
   ...rest
 }: IconButtonProps) {
   const isDisabled = Boolean(disabled || loading);
+  const iconKey = loading ? "loading" : success ? "success" : "idle";
+  const iconNode = loading ? (
+    <NavisIcon icon={Loader2} scale="sm" className="animate-spin" />
+  ) : success ? (
+    <NavisIcon icon={Check} scale="sm" />
+  ) : (
+    icon
+  );
 
   return (
     <button
@@ -136,20 +171,29 @@ export function IconButton({
       aria-busy={loading || undefined}
       data-active={active ? "true" : undefined}
       className={cn(
-        "inline-flex shrink-0 cursor-pointer items-center justify-center select-none",
+        "inline-flex shrink-0 cursor-pointer items-center justify-center select-none active:not-disabled:scale-[0.96]",
         VARIANT_CLASSES[variant],
         ICON_SIZE_CLASSES[size],
         className,
       )}
       {...rest}
     >
-      {loading ? (
-        <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-      ) : success ? (
-        <Check className="size-3.5" aria-hidden="true" />
-      ) : (
-        icon
-      )}
+      <AnimatePresence mode="popLayout" initial={false}>
+        <motion.span
+          key={iconKey}
+          initial={{ opacity: 0, scale: 0.7 }}
+          animate={{ opacity: 1, scale: 1 }}
+          exit={{
+            opacity: 0,
+            scale: 0.75,
+            transition: MOTION_TRANSITION.exitPopover,
+          }}
+          transition={MOTION_SPRING.tactile}
+          className="inline-flex items-center justify-center"
+        >
+          {iconNode}
+        </motion.span>
+      </AnimatePresence>
     </button>
   );
 }

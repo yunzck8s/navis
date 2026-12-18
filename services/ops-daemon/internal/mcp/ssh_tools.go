@@ -82,23 +82,32 @@ func (s *Server) sshRunner() sshmonitor.ProbeRunner {
 	return nil
 }
 
-func (s *Server) lookupSSHHostMeta(ctx context.Context, hostID string) (title string, isProd bool) {
-	title = hostID
+func (s *Server) classifySSHHostProd(ctx context.Context, hostID string) (bool, error) {
+	_, isProd, err := s.lookupSSHHostMeta(ctx, hostID)
+	return isProd, err
+}
+
+func (s *Server) lookupSSHHostMeta(ctx context.Context, hostID string) (title string, isProd bool, lookupErr error) {
+	hid := strings.TrimSpace(hostID)
+	title = hid
 	st := s.store
 	if s.ssh != nil && s.ssh.Store != nil {
 		st = s.ssh.Store
 	}
-	if st == nil || strings.TrimSpace(hostID) == "" {
-		return title, false
+	if hid == "" {
+		return title, false, errors.New("mcp: ssh hostId is empty")
 	}
-	rec, err := st.GetSSHHost(ctx, hostID)
+	if st == nil {
+		return title, false, errors.New("mcp: ssh metadata store unavailable")
+	}
+	rec, err := st.GetSSHHost(ctx, hid)
 	if err != nil {
-		return title, false
+		return title, false, fmt.Errorf("mcp: ssh host metadata lookup failed: %w", err)
 	}
 	if strings.TrimSpace(rec.Title) != "" {
 		title = rec.Title
 	}
-	return title, IsProdSSHHost(rec.EnvTag, rec.Title, rec.Host)
+	return title, IsProdSSHHost(rec.EnvTag, rec.Title, rec.Host), nil
 }
 
 func (s *Server) registerSSHReadOnlyTools(srv *sdk.Server) {
@@ -397,11 +406,14 @@ func (s *Server) registerSSHReadOnlyTools(srv *sdk.Server) {
 		if strings.TrimSpace(in.HostID) == "" || strings.TrimSpace(in.Path) == "" {
 			return nil, out, errors.New("hostId and path are required")
 		}
-		hostTitle, isProd := s.lookupSSHHostMeta(ctx, in.HostID)
+		hostTitle, isProd, metaErr := s.lookupSSHHostMeta(ctx, in.HostID)
 		meta := policy.ApprovalMeta{
-			Title:     fmt.Sprintf("Read remote file %s on %s", in.Path, hostTitle),
-			Summary:   fmt.Sprintf("Read %s on host %s", in.Path, hostTitle),
-			ClusterID: in.HostID,
+			Title:         fmt.Sprintf("Read remote file %s on %s", in.Path, hostTitle),
+			Summary:       fmt.Sprintf("Read %s on host %s", in.Path, hostTitle),
+			ClusterID:     in.HostID,
+			TargetScope:   "ssh:" + strings.TrimSpace(in.HostID),
+			IsProdTarget:  isProd,
+			EnvUnverified: metaErr != nil,
 		}
 		if IsSensitiveRemotePath(in.Path) {
 			meta.Title = fmt.Sprintf("Read SENSITIVE file %s on %s", in.Path, hostTitle)
@@ -453,12 +465,15 @@ func (s *Server) registerSSHReadOnlyTools(srv *sdk.Server) {
 		if strings.TrimSpace(in.HostID) == "" || strings.TrimSpace(in.Command) == "" {
 			return nil, out, errors.New("hostId and command are required")
 		}
-		hostTitle, isProd := s.lookupSSHHostMeta(ctx, in.HostID)
+		hostTitle, isProd, metaErr := s.lookupSSHHostMeta(ctx, in.HostID)
 		meta := policy.ApprovalMeta{
-			Title:       fmt.Sprintf("Read-only command on %s", hostTitle),
-			Summary:     fmt.Sprintf("Execute %q on %s", in.Command, hostTitle),
-			DiffPreview: in.Command,
-			ClusterID:   in.HostID,
+			Title:         fmt.Sprintf("Read-only command on %s", hostTitle),
+			Summary:       fmt.Sprintf("Execute %q on %s", in.Command, hostTitle),
+			DiffPreview:   in.Command,
+			ClusterID:     in.HostID,
+			TargetScope:   "ssh:" + strings.TrimSpace(in.HostID),
+			IsProdTarget:  isProd,
+			EnvUnverified: metaErr != nil,
 		}
 		if ok, reason := ValidateReadonlyShellCommand(in.Command); !ok {
 			meta.Title = fmt.Sprintf("Escalated command on %s (%s)", hostTitle, reason)

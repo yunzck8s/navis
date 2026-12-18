@@ -278,6 +278,13 @@ func (m *Plan9Manager) AddPlan9Share(
 	validatePath func(path string, mode vmproto.MountMode) (string, error),
 ) (Plan9Transition, error) {
 	shareName = strings.TrimSpace(shareName)
+	// The guest uses this both as a path component and a 9p aname option.
+	if strings.ContainsAny(shareName, "/\\,\x00") || shareName == "." || shareName == ".." {
+		return Plan9Transition{}, &vmproto.RPCError{
+			Code:    vmproto.ErrCodeInvalidParams,
+			Message: "invalid Plan9 shareName",
+		}
+	}
 	if shareName == "" {
 		return Plan9Transition{}, &vmproto.RPCError{
 			Code:    vmproto.ErrCodeInvalidParams,

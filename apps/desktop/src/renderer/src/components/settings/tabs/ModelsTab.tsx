@@ -370,7 +370,7 @@ export function ModelsTab({
           className={`space-y-3 rounded-xl transition-colors ${highlightedAnchor === "enabled-models" ? "cds-anchor-washed -m-2 p-2" : ""}`}
         >
           <p className="text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
-            仅以下已添加并启用的供应商与模型会出现在对话模型选择器中，可随时同步模型或编辑上下文窗口。
+            对话中仅显示已启用的模型。
           </p>
 
           {configuredProfiles.length === 0 ? (

@@ -9,8 +9,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { navisToast } from "../../../lib/feedback/toast";
 import { getDetailCacheKey, useK8sStore } from "../../../store/useK8sStore";
-import { useToastStore } from "../../../store/useToastStore";
 import { ResourceDetailDrawer } from "../ResourceDetailDrawer";
 
 const BASE_CLUSTER: K8sClusterSummary = {
@@ -159,7 +159,7 @@ describe("ResourceDetailDrawer Phase 2 per-Kind views", () => {
 
   beforeEach(() => {
     origNavis = (window as unknown as { navis?: unknown }).navis;
-    useToastStore.getState().clear();
+    navisToast.dismiss();
     useK8sStore.setState({
       clusters: [BASE_CLUSTER],
       capabilitiesByCluster: {
@@ -181,7 +181,7 @@ describe("ResourceDetailDrawer Phase 2 per-Kind views", () => {
   afterEach(() => {
     cleanup();
     (window as unknown as { navis?: unknown }).navis = origNavis;
-    useToastStore.getState().clear();
+    navisToast.dismiss();
     vi.restoreAllMocks();
   });
 

@@ -2,29 +2,43 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
-import { createBuiltinTools } from "../src/workers/agent/builtinTools.js";
-import type { ExecutionBackend } from "../src/workers/agent/types.js";
-import { ensureKubectlScript } from "../src/workers/agent/vmKubectl.js";
+import type { NavisOperationsBundle } from "../src/workers/pi/executionCore.js";
+import { createNavisTier1Tools } from "../src/workers/pi/navisToolsFactory.js";
+import { ensureKubectlScript } from "../src/workers/pi/vmKubectl.js";
+
+const dummyCtx = {} as ExtensionToolContext;
 
 it("keeps setup out of local and read-only shells and rejects compound commands", async () => {
-  const execBash = vi.fn();
-  for (const [mode, readOnlyOnly, suffix] of [
+  const exec = vi.fn();
+  for (const [mode, readOnlySession, suffix] of [
     ["local", false, ""],
     ["vm", true, ""],
     ["vm", false, " && echo unexpected"],
     ["vm", false, "/other"],
   ] as const) {
-    const { Bash } = createBuiltinTools({
-      backend: { mode, execBash } as unknown as ExecutionBackend,
-      readOnlyOnly,
+    const tools = createNavisTier1Tools({
+      operations: {
+        mode,
+        rootDir: "/sessions/test",
+        bashOps: { exec },
+        validateRawInputPath: () => undefined,
+      } as unknown as NavisOperationsBundle,
+      readOnlySession,
     });
-    await expect(Bash.execute!(
-      { command: "navis-ensure-kubectl v1.35.5" + suffix },
-      { toolCallId: "setup", messages: [], context: undefined },
-    )).rejects.toThrow(/Micro-VM|standalone/);
+    const bash = tools.find((t) => t.name === "bash")!;
+    await expect(
+      bash.execute(
+        "setup",
+        { command: "navis-ensure-kubectl v1.35.5" + suffix },
+        undefined,
+        undefined,
+        dummyCtx,
+      ),
+    ).rejects.toThrow(/Micro-VM|standalone/);
   }
-  expect(execBash).not.toHaveBeenCalled();
+  expect(exec).not.toHaveBeenCalled();
 });
 
 const sh = process.platform === "win32" ? "C:/Program Files/Git/bin/sh.exe" : "/bin/sh";
@@ -33,7 +47,12 @@ it.skipIf(!fs.existsSync(sh) || process.platform === "darwin")(
   () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "navis-kubectl-"));
     try {
-      const run = (bad = false) => spawnSync(sh, ["-c", `
+      const run = (bad = false) =>
+        spawnSync(
+          sh,
+          [
+            "-c",
+            `
         uname() { echo x86_64; }
         payload() { printf '%s\\n' '#!/bin/sh' 'echo client-ok'; }
         curl() {
@@ -48,7 +67,13 @@ it.skipIf(!fs.existsSync(sh) || process.platform === "darwin")(
           esac
         }
         ${ensureKubectlScript.replace("/sessions/.navis", "./cache")}
-      `, "setup", "v1.35.5", "."], { cwd: root, encoding: "utf8" });
+      `,
+            "setup",
+            "v1.35.5",
+            ".",
+          ],
+          { cwd: root, encoding: "utf8" },
+        );
       for (let i = 0; i < 2; i++) {
         const result = run();
         expect(result.status, result.stderr).toBe(0);

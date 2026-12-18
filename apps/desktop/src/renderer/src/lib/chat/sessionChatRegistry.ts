@@ -1,19 +1,46 @@
 import { Chat } from "@ai-sdk/react";
-import type { CoworkSession, PendingApproval } from "@navis/ipc-contract";
+import type {
+  CoworkSession,
+  PendingApproval,
+  SessionTreeNode,
+  SessionTreeSnapshot,
+} from "@navis/ipc-contract";
 import { ElectronIpcChatTransport } from "./electronIpcChatTransport";
 import type { NavisMessageMetadata, NavisUIMessage } from "./navisUIMessage";
 import { timelineToUIMessages } from "./timelineToUIMessages";
 
 const chatInstances = new Map<string, Chat<NavisUIMessage>>();
+const deniedToolCalls = new Map<string, Set<string>>();
+const lastSyncedFingerprint = new Map<string, string>();
+const liveStreamedChats = new Set<string>();
+const pendingDispatches = new Map<string, () => void>();
+
+// A Worker snapshot can arrive before the SDK has drained the previous stream.
+// Keep only the latest offer and consume it once, after the SDK releases the turn.
+export function scheduleQueueDispatch(sessionId: string, dispatch?: () => void): void {
+  if (!dispatch) {
+    pendingDispatches.delete(sessionId);
+    return;
+  }
+  pendingDispatches.set(sessionId, dispatch);
+  queueMicrotask(() => flushQueueDispatch(sessionId));
+}
+
+function flushQueueDispatch(sessionId: string): void {
+  if (chatInstances.get(sessionId)?.status !== "ready") return;
+  const dispatch = pendingDispatches.get(sessionId);
+  pendingDispatches.delete(sessionId);
+  dispatch?.();
+}
+
 export function getSessionChat(sessionId: string) {
   return chatInstances.get(sessionId);
 }
-const branchStore = new Map<string, Map<string, NavisUIMessage[]>>();
-const activeBranchIdx = new Map<string, Map<string, number>>();
-const deniedToolCalls = new Map<string, Set<string>>();
-const branchListeners = new Set<() => void>();
 
-export function markToolCallDenied(sessionId: string, toolCallId: string): void {
+export function markToolCallDenied(
+  sessionId: string,
+  toolCallId: string,
+): void {
   if (!sessionId || !toolCallId) return;
   let set = deniedToolCalls.get(sessionId);
   if (!set) {
@@ -23,21 +50,11 @@ export function markToolCallDenied(sessionId: string, toolCallId: string): void 
   set.add(toolCallId);
 }
 
-export function isToolCallDenied(sessionId: string, toolCallId: string): boolean {
+export function isToolCallDenied(
+  sessionId: string,
+  toolCallId: string,
+): boolean {
   return deniedToolCalls.get(sessionId)?.has(toolCallId) ?? false;
-}
-
-function notifyBranchChange(): void {
-  for (const l of branchListeners) {
-    l();
-  }
-}
-
-export function subscribeBranchStore(listener: () => void): () => void {
-  branchListeners.add(listener);
-  return () => {
-    branchListeners.delete(listener);
-  };
 }
 
 function timelineFingerprint(
@@ -48,11 +65,8 @@ function timelineFingerprint(
   const pendingCount = (pendingApprovals ?? []).filter(
     (a) => a.sessionId === session.id,
   ).length;
-  return `${session.timeline.length}:${tail?.id ?? ""}:${tail?.kind ?? ""}:${session.status}:${pendingCount}`;
+  return `${session.timeline.length}:${tail?.id ?? ""}:${tail?.kind ?? ""}:${session.status}:${pendingCount}:${session.activeLeafId ?? ""}`;
 }
-
-const lastSyncedFingerprint = new Map<string, string>();
-const liveStreamedChats = new Set<string>();
 
 /**
  * Returns or creates the singleton `Chat<NavisUIMessage>` instance for a session.
@@ -75,6 +89,7 @@ export function getOrCreateSessionChat(
       onFinish: () => {
         liveStreamedChats.add(session.id);
         lastSyncedFingerprint.set(session.id, fp);
+        queueMicrotask(() => flushQueueDispatch(session.id));
       },
     });
     chatInstances.set(session.id, chat);
@@ -106,6 +121,7 @@ export function forceSyncSessionChat(
 }
 
 export function disposeSessionChat(sessionId: string): void {
+  pendingDispatches.delete(sessionId);
   const chat = chatInstances.get(sessionId);
   if (chat) {
     void chat.stop().catch(() => undefined);
@@ -113,78 +129,80 @@ export function disposeSessionChat(sessionId: string): void {
   }
   lastSyncedFingerprint.delete(sessionId);
   liveStreamedChats.delete(sessionId);
-  branchStore.delete(sessionId);
-  activeBranchIdx.delete(sessionId);
   deniedToolCalls.delete(sessionId);
 }
 
 export function resetAllSessionChats(): void {
+  pendingDispatches.clear();
   for (const chat of chatInstances.values()) {
     void chat.stop().catch(() => undefined);
   }
   chatInstances.clear();
   lastSyncedFingerprint.clear();
   liveStreamedChats.clear();
-  branchStore.clear();
-  activeBranchIdx.clear();
   deniedToolCalls.clear();
 }
 
-export function recordAssistantBranchBeforeRegenerate(
-  sessionId: string,
-  userMessageId: string,
-  assistantMessage: NavisUIMessage,
-): void {
-  let sessionBranches = branchStore.get(sessionId);
-  if (!sessionBranches) {
-    sessionBranches = new Map();
-    branchStore.set(sessionId, sessionBranches);
-  }
-  const existing = sessionBranches.get(userMessageId) ?? [];
-  const cloned = structuredClone(assistantMessage);
-  if (!existing.some((m) => m.id === cloned.id)) {
-    sessionBranches.set(userMessageId, [...existing, cloned]);
-  }
-  let idxMap = activeBranchIdx.get(sessionId);
-  if (!idxMap) {
-    idxMap = new Map();
-    activeBranchIdx.set(sessionId, idxMap);
-  }
-  // New regenerated response will become index = existing.length (latest)
-  idxMap.set(userMessageId, existing.length + 1);
-  notifyBranchChange();
+export interface TreeSiblingBranchInfo {
+  node: SessionTreeNode;
+  siblings: SessionTreeNode[];
+  activeIndex: number;
+  total: number;
+  prevTargetId: string | null;
+  nextTargetId: string | null;
 }
 
-export function getAssistantBranches(
-  sessionId: string,
-  userMessageId: string,
-  liveAssistantMessage: NavisUIMessage,
-): { branches: NavisUIMessage[]; activeIndex: number } {
-  const stored = branchStore.get(sessionId)?.get(userMessageId) ?? [];
-  if (stored.length === 0) {
-    return { branches: [liveAssistantMessage], activeIndex: 0 };
-  }
-  const combined = stored.some((m) => m.id === liveAssistantMessage.id)
-    ? stored
-    : [...stored, liveAssistantMessage];
-  const rawIdx =
-    activeBranchIdx.get(sessionId)?.get(userMessageId) ?? combined.length - 1;
-  const clamped = Math.max(0, Math.min(rawIdx, combined.length - 1));
-  return { branches: combined, activeIndex: clamped };
-}
+/**
+ * Resolves real Pi JSONL sibling branches for a given message/entry ID from a
+ * `SessionTreeSnapshot` (persisted in `pi-session.jsonl`, replacing RAM-only branchStore).
+ */
+export function resolveTreeSiblingBranches(
+  tree: SessionTreeSnapshot | undefined,
+  entryId: string | undefined,
+  role?: "user" | "assistant",
+): TreeSiblingBranchInfo | null {
+  if (!tree || tree.nodes.length === 0 || !entryId) return null;
 
-export function setAssistantBranchIndex(
-  sessionId: string,
-  userMessageId: string,
-  index: number,
-): void {
-  let idxMap = activeBranchIdx.get(sessionId);
-  if (!idxMap) {
-    idxMap = new Map();
-    activeBranchIdx.set(sessionId, idxMap);
+  const byId = new Map(tree.nodes.map((n) => [n.id, n] as const));
+  let target = byId.get(entryId);
+
+  // Assistant UIMessage IDs may be prefixed with `asst-` or paired with a user node.
+  if (!target && entryId.startsWith("asst-")) {
+    target = byId.get(entryId.slice(5));
   }
-  idxMap.set(userMessageId, index);
-  notifyBranchChange();
+  if (role === "assistant" && (!target || target.role === "user")) {
+    const parentId = target?.id ?? entryId;
+    const childAssistants = tree.nodes.filter(
+      (n) => n.parentId === parentId && n.role === "assistant",
+    );
+    target =
+      childAssistants.find((n) => n.isActiveBranch) ??
+      childAssistants[childAssistants.length - 1];
+  }
+  if (!target) return null;
+
+  const targetRole = role ?? target.role;
+  const siblings = tree.nodes.filter(
+    (n) =>
+      n.parentId === target.parentId &&
+      (!targetRole || !n.role || n.role === targetRole),
+  );
+  if (siblings.length <= 1) return null;
+
+  const activeIdx = Math.max(
+    0,
+    siblings.findIndex((n) => n.id === target.id),
+  );
+
+  return {
+    node: target,
+    siblings,
+    activeIndex: activeIdx,
+    total: siblings.length,
+    prevTargetId: activeIdx > 0 ? siblings[activeIdx - 1].id : null,
+    nextTargetId:
+      activeIdx < siblings.length - 1 ? siblings[activeIdx + 1].id : null,
+  };
 }
 
 export function extractMessageText(message: NavisUIMessage): string {

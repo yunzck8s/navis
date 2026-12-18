@@ -1,9 +1,9 @@
 import type { SshSftpEntry } from "@navis/ipc-contract";
 import { ShieldAlert, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { navisToast } from "../../lib/feedback/toast";
 import { getNavisApi } from "../../lib/navisClient";
 import { parseSshError } from "../../lib/sshError";
-import { useToastStore } from "../../store/useToastStore";
 import { ConfirmDialog, FormDialog } from "../ui";
 import {
   formatOctalMode,
@@ -148,9 +148,8 @@ export function SshChmodChownDialog({
         recursive,
         useSudo,
       });
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已更新远端权限与属主",
+      navisToast.success("已更新远端权限与属主", {
+        id: `navis:sftp:chmod:${hostId}:${entry.path}`,
         description: entry.path,
       });
       onSaved?.();

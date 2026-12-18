@@ -19,9 +19,9 @@ export {
   useTrailingHold,
 } from "./turnStatus/hooks";
 export {
-  ClaudeStarburst,
   DisclosureCaret,
   ElapsedCounter,
+  NavisBearingMark,
   RowLabel,
   StatusMark,
 } from "./turnStatus/TurnStatusPrimitives";

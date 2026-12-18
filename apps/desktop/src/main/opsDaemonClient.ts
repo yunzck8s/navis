@@ -102,8 +102,57 @@ import {
 
 const opsDaemonClientDir = path.dirname(fileURLToPath(import.meta.url));
 
+export type McpApprovalTerminalOutcome =
+  | "approved"
+  | "rejected"
+  | "cancelled"
+  | "timed_out";
+
+export interface McpApprovalDecidedEvent {
+  approvalId: string;
+  sessionId: string;
+  outcome: McpApprovalTerminalOutcome;
+  invocationId?: string;
+  toolCallId?: string;
+  taskScope?: string;
+  reason?: string;
+  timestamp: string;
+}
+
+export interface RegisterSessionIdentityRequest {
+  id: string;
+  workspaceDir: string;
+  readOnly?: boolean;
+}
+
+export interface RegisterSessionIdentityResult {
+  id: string;
+  workspaceDir: string;
+  readOnly: boolean;
+}
+
+export interface LeaseScopeOptions {
+  taskScope?: string;
+  readOnly?: boolean;
+}
+
+export interface CancelApprovalByInvocationRequest {
+  taskScope: string;
+  invocationId: string;
+  token?: string;
+  reason?: string;
+}
+
+export interface CancelApprovalByInvocationResult {
+  cancelled: boolean;
+  approvalId?: string;
+  status?: string;
+  error?: string;
+}
+
 export interface OpsDaemonCallbacks {
   onMcpApprovalRequested?: (approval: PendingApproval) => void;
+  onMcpApprovalDecided?: (event: McpApprovalDecidedEvent) => void;
   onScheduleFired?: (scheduleId: string) => void;
   onK8sStateEvent?: (event: K8sClusterStateEvent) => void;
   onSshStateEvent?: (event: SshHostStateEvent) => void;
@@ -296,6 +345,125 @@ function mapRiskLevel(raw: unknown): PendingApproval["riskLevel"] {
   return "high";
 }
 
+function normalizeMcpApprovalOutcome(
+  raw: unknown,
+): McpApprovalTerminalOutcome | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  switch (raw.trim().toLowerCase()) {
+    case "approved":
+    case "allow":
+    case "allow_always":
+      return "approved";
+    case "rejected":
+    case "deny":
+    case "denied":
+    case "denied_readonly":
+      return "rejected";
+    case "cancelled":
+    case "canceled":
+      return "cancelled";
+    case "timed_out":
+    case "timeout":
+      return "timed_out";
+    default:
+      return null;
+  }
+}
+
+function readOptionalString(
+  obj: Record<string, unknown>,
+  ...keys: string[]
+): string | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed.length > 0) {
+        return trimmed;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function normalizeMcpApprovalDecidedEvent(
+  rawEnvelope: {
+    sessionId?: string;
+    approval?: unknown;
+    payload?: unknown;
+  },
+  eventTimestamp: string,
+): McpApprovalDecidedEvent | null {
+  const candidate =
+    rawEnvelope.payload &&
+    typeof rawEnvelope.payload === "object" &&
+    !Array.isArray(rawEnvelope.payload)
+      ? (rawEnvelope.payload as Record<string, unknown>)
+      : rawEnvelope.approval &&
+          typeof rawEnvelope.approval === "object" &&
+          !Array.isArray(rawEnvelope.approval)
+        ? (rawEnvelope.approval as Record<string, unknown>)
+        : null;
+  if (!candidate) {
+    return null;
+  }
+
+  const approvalId = readOptionalString(
+    candidate,
+    "approvalId",
+    "approval_id",
+    "id",
+  );
+  if (!approvalId) {
+    return null;
+  }
+
+  const outcome =
+    normalizeMcpApprovalOutcome(candidate.outcome) ??
+    normalizeMcpApprovalOutcome(candidate.decision) ??
+    normalizeMcpApprovalOutcome(candidate.status);
+  if (!outcome) {
+    return null;
+  }
+
+  const sessionId =
+    readOptionalString(candidate, "sessionId", "session_id") ??
+    (typeof rawEnvelope.sessionId === "string"
+      ? rawEnvelope.sessionId.trim()
+      : "");
+  const invocationId = readOptionalString(
+    candidate,
+    "invocationId",
+    "invocation_id",
+  );
+  const toolCallId = readOptionalString(
+    candidate,
+    "toolCallId",
+    "tool_call_id",
+  );
+  const taskScope = readOptionalString(candidate, "taskScope", "task_scope");
+  const reason = readOptionalString(
+    candidate,
+    "reason",
+    "decisionNote",
+    "decision_note",
+    "note",
+  );
+
+  return {
+    approvalId,
+    sessionId,
+    outcome,
+    ...(invocationId ? { invocationId } : {}),
+    ...(toolCallId ? { toolCallId } : {}),
+    ...(taskScope ? { taskScope } : {}),
+    ...(reason ? { reason } : {}),
+    timestamp: eventTimestamp,
+  };
+}
+
 function localizeRemoteTestMessage(
   ok: boolean,
   statusCode: number | undefined,
@@ -383,6 +551,9 @@ export class OpsDaemonClient {
   >();
   private readonly sshStateListeners = new Set<
     (event: SshHostStateEvent) => void
+  >();
+  private readonly approvalDecidedListeners = new Set<
+    (event: McpApprovalDecidedEvent) => void
   >();
   private readonly k8sClient = new K8sDaemonClient({
     isConnected: () => Boolean(this.connected && this.addr),
@@ -508,6 +679,15 @@ export class OpsDaemonClient {
     this.sshStateListeners.add(listener);
     return () => {
       this.sshStateListeners.delete(listener);
+    };
+  }
+
+  onMcpApprovalDecided(
+    listener: (event: McpApprovalDecidedEvent) => void,
+  ): () => void {
+    this.approvalDecidedListeners.add(listener);
+    return () => {
+      this.approvalDecidedListeners.delete(listener);
     };
   }
 
@@ -1263,6 +1443,62 @@ export class OpsDaemonClient {
   }
 
   /**
+   * R03: Non-destructively registers root session identity (`id`, `workspaceDir`,
+   * `readOnly`) with `ops-daemon` via `POST /api/sessions/identity` before issuing
+   * model or MCP leases, preserving existing session metadata columns.
+   */
+  async registerSessionIdentity(
+    req: RegisterSessionIdentityRequest,
+  ): Promise<RegisterSessionIdentityResult | null> {
+    const id = req.id.trim();
+    const workspaceDir = req.workspaceDir.trim();
+    if (!id || !workspaceDir) {
+      throw new Error(
+        "registerSessionIdentity requires non-empty id and workspaceDir",
+      );
+    }
+    if (!this.connected || !this.addr) {
+      return null;
+    }
+    try {
+      const res = await this.requestJson<{
+        id?: string;
+        workspaceDir?: string;
+        readOnly?: boolean;
+      }>("POST", "/api/sessions/identity", {
+        id,
+        workspaceDir,
+        readOnly: Boolean(req.readOnly),
+      });
+      return {
+        id: typeof res?.id === "string" && res.id.trim() ? res.id.trim() : id,
+        workspaceDir:
+          typeof res?.workspaceDir === "string" && res.workspaceDir.trim()
+            ? res.workspaceDir.trim()
+            : workspaceDir,
+        readOnly:
+          typeof res?.readOnly === "boolean"
+            ? res.readOnly
+            : Boolean(req.readOnly),
+      };
+    } catch (err) {
+      const causeMsg =
+        err instanceof Error &&
+        err.cause &&
+        typeof err.cause === "object" &&
+        "message" in err.cause
+          ? String((err.cause as { message?: unknown }).message ?? "")
+          : "";
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      const detail =
+        causeMsg && !baseMsg.includes(causeMsg)
+          ? `${baseMsg} (${causeMsg})`
+          : baseMsg;
+      throw new Error(`根会话身份登记失败（${id}）：${detail}`, { cause: err });
+    }
+  }
+
+  /**
    * Issues an ephemeral 256-bit proxy lease from `ops-daemon` so real API keys
    * never touch child CLI processes or the VM.
    */
@@ -1270,17 +1506,25 @@ export class OpsDaemonClient {
     sessionId: string,
     profileId: string,
     executionMode: ExecutionMode,
+    options?: LeaseScopeOptions,
   ): Promise<ProxyLease | null> {
     if (!this.connected || !this.addr) {
       return null;
     }
     try {
+      const body: Record<string, unknown> = { sessionId, profileId };
+      if (options?.taskScope && options.taskScope.trim().length > 0) {
+        body.taskScope = options.taskScope.trim();
+      }
+      if (typeof options?.readOnly === "boolean") {
+        body.readOnly = options.readOnly;
+      }
       const res = await this.requestJson<{
         token?: string;
         leaseToken?: string;
         proxyPath?: string;
         proxyUrl?: string;
-      }>("POST", "/api/leases", { sessionId, profileId });
+      }>("POST", "/api/leases", body);
       const leaseToken = res.leaseToken || res.token;
       if (!leaseToken) return null;
 
@@ -1307,6 +1551,24 @@ export class OpsDaemonClient {
   }
 
   /**
+   * Phase 0 alias for `createProxyLease` with explicit optional R03 `taskScope`
+   * & `readOnly` claims.
+   */
+  async issueLease(
+    sessionId: string,
+    profileId: string,
+    executionMode: ExecutionMode = "local",
+    options?: LeaseScopeOptions,
+  ): Promise<ProxyLease | null> {
+    return await this.createProxyLease(
+      sessionId,
+      profileId,
+      executionMode,
+      options,
+    );
+  }
+
+  /**
    * Issues an ephemeral 256-bit MCP-only lease from `ops-daemon` so sessions
    * running keyless local endpoints (e.g. Ollama) can mount `/mcp` without ever
    * receiving the master daemon token.
@@ -1314,15 +1576,23 @@ export class OpsDaemonClient {
   async createMcpLease(
     sessionId: string,
     executionMode: ExecutionMode = "local",
+    options?: LeaseScopeOptions,
   ): Promise<{ url: string; token: string } | null> {
     if (!this.connected || !this.addr) {
       return null;
     }
     try {
+      const body: Record<string, unknown> = { sessionId };
+      if (options?.taskScope && options.taskScope.trim().length > 0) {
+        body.taskScope = options.taskScope.trim();
+      }
+      if (typeof options?.readOnly === "boolean") {
+        body.readOnly = options.readOnly;
+      }
       const res = await this.requestJson<{
         token?: string;
         sessionId?: string;
-      }>("POST", "/api/mcp-leases", { sessionId });
+      }>("POST", "/api/mcp-leases", body);
       const token = typeof res?.token === "string" ? res.token.trim() : "";
       if (!token) return null;
       return {
@@ -1331,6 +1601,63 @@ export class OpsDaemonClient {
       };
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Phase 0 alias for `createMcpLease` with explicit optional R03 `taskScope`
+   * & `readOnly` claims.
+   */
+  async issueMcpLease(
+    sessionId: string,
+    executionMode: ExecutionMode = "local",
+    options?: LeaseScopeOptions,
+  ): Promise<{ url: string; token: string } | null> {
+    return await this.createMcpLease(sessionId, executionMode, options);
+  }
+
+  /**
+   * R07: Explicitly cancels a pending Channel A MCP approval waiter scoped to
+   * `(taskScope, invocationId)` via `POST /api/approvals/cancel-by-invocation`.
+   */
+  async cancelApprovalByInvocation(
+    req: CancelApprovalByInvocationRequest,
+  ): Promise<CancelApprovalByInvocationResult> {
+    const taskScope = req.taskScope.trim();
+    const invocationId = req.invocationId.trim();
+    if (!this.connected || !this.addr || !taskScope || !invocationId) {
+      return { cancelled: false };
+    }
+    const body: Record<string, unknown> = {
+      taskScope,
+      invocationId,
+    };
+    if (req.token && req.token.trim().length > 0) {
+      body.token = req.token.trim();
+    }
+    if (req.reason && req.reason.trim().length > 0) {
+      body.reason = req.reason.trim();
+    }
+    try {
+      const res = await this.requestJson<{
+        cancelled?: boolean;
+        ok?: boolean;
+        approvalId?: string;
+        id?: string;
+        status?: string;
+      }>("POST", "/api/approvals/cancel-by-invocation", body);
+      return {
+        cancelled: Boolean(res?.cancelled ?? res?.ok),
+        ...(typeof (res?.approvalId ?? res?.id) === "string"
+          ? { approvalId: String(res?.approvalId ?? res?.id) }
+          : {}),
+        ...(typeof res?.status === "string" ? { status: res.status } : {}),
+      };
+    } catch (err) {
+      return {
+        cancelled: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
@@ -1940,6 +2267,14 @@ export class OpsDaemonClient {
                     : new Date().toISOString(),
               });
             }
+          } else if (eventType === "approval.decided") {
+            const decided = normalizeMcpApprovalDecidedEvent(
+              parsed,
+              eventTimestamp,
+            );
+            if (decided) {
+              this.emitMcpApprovalDecided(decided);
+            }
           } else if (eventType === "schedule.fired") {
             const payloadObj =
               parsed.payload && !Array.isArray(parsed.payload)
@@ -2029,6 +2364,17 @@ export class OpsDaemonClient {
   private emitSshStateEvent(event: SshHostStateEvent): void {
     this.callbacks.onSshStateEvent?.(event);
     for (const listener of this.sshStateListeners) {
+      try {
+        listener(event);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  private emitMcpApprovalDecided(event: McpApprovalDecidedEvent): void {
+    this.callbacks.onMcpApprovalDecided?.(event);
+    for (const listener of this.approvalDecidedListeners) {
       try {
         listener(event);
       } catch {

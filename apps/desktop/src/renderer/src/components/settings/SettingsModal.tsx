@@ -1,6 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Plus, RefreshCw, Search, X } from "lucide-react";
+import { AnimatePresence, LayoutGroup, motion } from "motion/react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { MOTION_EASE, MOTION_SPRING } from "../../lib/motion/presets";
+import {
+  backdropVariants,
+  dialogPanelVariants,
+} from "../../lib/motion/variants";
 import { useAppStore } from "../../store/useAppStore";
+import { NavisIcon } from "../ui/NavisIcon";
 import { DeviceStorageDialog } from "./DeviceStorageDialog";
 import { StorageRelocateDialog } from "./StorageRelocateDialog";
 import { SETTINGS_NAV, SETTINGS_SEARCH_CATALOG } from "./searchCatalog";
@@ -20,6 +27,10 @@ import { SshTab } from "./tabs/SshTab";
 import { UsageTab } from "./tabs/UsageTab";
 
 const GROUPS: Array<0 | 1 | 2 | 3> = [0, 1, 2, 3];
+
+const supportsExitPresence =
+  typeof Element !== "undefined" &&
+  typeof Element.prototype.animate === "function";
 
 export function SettingsModal() {
   const initialized = useAppStore((s) => s.initialized);
@@ -109,7 +120,7 @@ export function SettingsModal() {
     );
   }, [settingsSearch]);
 
-  if (!open) return null;
+  if (!supportsExitPresence && !open) return null;
 
   const jumpToItem = (item: (typeof SETTINGS_SEARCH_CATALOG)[number]) => {
     setSettingsTab(item.tab);
@@ -152,31 +163,42 @@ export function SettingsModal() {
 
   const waitingColdSettle = !initialized && profiles.length === 0;
 
-  return (
-    <div
+  const modalNode = open ? (
+    <motion.div
+      key="settings-modal-backdrop"
       data-testid="settings-modal"
-      className="cds-dialog-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
+      variants={backdropVariants}
+      initial="initial"
+      animate="animate"
+      exit="exit"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{
+        backgroundColor: "var(--bg-scrim)",
+        backdropFilter: "blur(3px)",
+      }}
       onClick={closeSettings}
     >
-      <div
+      <motion.div
         role="dialog"
         aria-modal="true"
         aria-label="设置"
-        className="cds-dialog-panel grid h-[min(800px,calc(100dvh-2.5rem))] w-[calc(100vw-2rem)] max-w-[1024px] grid-cols-[220px_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-2xl border"
+        variants={dialogPanelVariants}
+        initial="initial"
+        animate="animate"
+        exit="exit"
+        className="grid h-[min(800px,calc(100dvh-2.5rem))] w-[calc(100vw-2rem)] max-w-[1024px] grid-cols-[212px_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-2xl border border-[var(--border-default)]"
         style={{
           backgroundColor: "var(--bg-canvas)",
-          borderColor: "var(--border-machined)",
-          boxShadow: "var(--shadow-popover)",
+          boxShadow: "var(--shadow-lg), var(--specular-popover)",
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 1:1 Claude Desktop Spanning Top Header */}
+        {/* Spanning Top Header */}
         <div
           data-testid="settings-top-row"
-          className="col-span-full row-start-1 flex min-h-12 items-center justify-between border-b pr-3 pl-5"
+          className="col-span-full row-start-1 flex min-h-12 items-center justify-between border-b border-[var(--border-subtle)] pr-3 pl-5"
           style={{
             backgroundColor: "var(--bg-sidebar)",
-            borderColor: "var(--border-hairline)",
           }}
         >
           <div className="flex items-center gap-3">
@@ -196,24 +218,26 @@ export function SettingsModal() {
             style={{ color: "var(--text-muted)" }}
             aria-label="关闭设置"
           >
-            <X className="size-4" />
+            <NavisIcon icon={X} scale="md" />
           </button>
         </div>
 
-        {/* Left 220px Navigation Sidebar with Search + 4 Untitled Groups */}
+        {/* Left 212px Navigation Sidebar with Search + 4 Hairline-Separated Groups */}
         <nav
-          className="row-start-2 flex min-h-0 w-[220px] flex-col border-r"
+          data-testid="settings-sidebar"
+          className="row-start-2 flex min-h-0 w-[212px] flex-col border-r border-[var(--border-subtle)]"
           style={{
             backgroundColor: "var(--bg-sidebar)",
-            borderColor: "var(--border-hairline)",
           }}
           aria-label="设置分类"
         >
           {/* Search Input (Ctrl+F) */}
-          <div className="px-3.5 pt-3.5 pb-2">
+          <div className="px-3 pt-3.5 pb-2">
             <div className="relative">
-              <Search
-                className="pointer-events-none absolute top-2.5 left-2.5 size-3.5"
+              <NavisIcon
+                icon={Search}
+                scale="sm"
+                className="pointer-events-none absolute top-2.5 left-2.5"
                 style={{ color: "var(--text-muted)" }}
               />
               <input
@@ -224,62 +248,82 @@ export function SettingsModal() {
                 onChange={(e) => setSettingsSearch(e.target.value)}
                 placeholder="搜索设置 (Ctrl+F)"
                 aria-label="搜索设置项"
-                className="h-8 w-full rounded-lg pr-2 pl-8 text-[12.5px] outline-none"
+                className="h-8 w-full rounded-lg border border-[var(--border-subtle)] pr-2 pl-8 text-[12.5px] outline-none focus:border-[var(--border-focus)]"
                 style={{
                   backgroundColor: "var(--bg-elevated)",
-                  boxShadow: "inset 0 0 0 1px var(--border-hairline)",
                   color: "var(--text-primary)",
                 }}
               />
             </div>
           </div>
 
-          {/* Grouped Navigation List */}
-          <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3.5 pt-1 pb-4">
-            {GROUPS.map((groupId, gIdx) => {
-              const items = SETTINGS_NAV.filter((n) => n.group === groupId);
-              return (
-                <div key={groupId}>
-                  {gIdx > 0 && (
-                    <div
-                      className="mx-1.5 mb-2.5 border-t"
-                      style={{ borderColor: "var(--border-hairline)" }}
-                    />
-                  )}
-                  <div className="space-y-0.5">
-                    {items.map((item) => {
-                      const Icon = item.icon;
-                      const active = settingsTab === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            setSettingsTab(item.id);
-                            setSettingsSearch("");
-                          }}
-                          data-testid={`settings-tab-${item.id}`}
-                          className="cds-ghost-btn flex min-h-8 w-full items-center gap-2.5 rounded-lg px-2 py-1 text-[13.5px]"
-                          style={
-                            active
-                              ? {
+          {/* Grouped Navigation List with shared layoutId indicator */}
+          <LayoutGroup id="settings-nav">
+            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 pt-1 pb-4">
+              {GROUPS.map((groupId, gIdx) => {
+                const items = SETTINGS_NAV.filter((n) => n.group === groupId);
+                return (
+                  <div key={groupId} data-settings-nav-group={groupId}>
+                    {gIdx > 0 && (
+                      <div
+                        data-testid={`settings-group-divider-${groupId}`}
+                        className="mx-1.5 mb-2.5 border-t border-[var(--border-subtle)]"
+                      />
+                    )}
+                    <div className="space-y-0.5">
+                      {items.map((item) => {
+                        const active = settingsTab === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => {
+                              setSettingsTab(item.id);
+                              setSettingsSearch("");
+                            }}
+                            data-testid={`settings-tab-${item.id}`}
+                            data-active={active ? "true" : undefined}
+                            className="cds-ghost-btn relative flex min-h-8 w-full items-center gap-2.5 rounded-lg px-2 py-1 text-[13px]"
+                            style={{
+                              color: active
+                                ? "var(--text-primary)"
+                                : "var(--text-secondary)",
+                              fontWeight: active ? 500 : 400,
+                            }}
+                          >
+                            {active && (
+                              <motion.span
+                                layoutId="settings-nav-active"
+                                transition={MOTION_SPRING.snappy}
+                                aria-hidden="true"
+                                className="pointer-events-none absolute inset-0 rounded-lg"
+                                style={{
                                   backgroundColor: "var(--bg-active)",
-                                  color: "var(--text-primary)",
-                                  fontWeight: 500,
-                                }
-                              : { color: "var(--text-secondary)" }
-                          }
-                        >
-                          <Icon className="size-4 shrink-0" />
-                          <span className="truncate">{item.label}</span>
-                        </button>
-                      );
-                    })}
+                                }}
+                              >
+                                <span
+                                  className="absolute top-1.5 bottom-1.5 left-0 w-[2.5px] rounded-r-full"
+                                  style={{ backgroundColor: "var(--accent)" }}
+                                />
+                              </motion.span>
+                            )}
+                            <NavisIcon
+                              icon={item.icon}
+                              scale="md"
+                              className="relative z-10"
+                            />
+                            <span className="relative z-10 truncate">
+                              {item.label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          </LayoutGroup>
         </nav>
 
         {/* Right Scrollable Content Pane */}
@@ -288,23 +332,19 @@ export function SettingsModal() {
           style={{ backgroundColor: "var(--bg-canvas)" }}
         >
           {/* Contextual Sub-header */}
-          <div
-            className="flex min-h-12 shrink-0 items-center justify-between border-b px-6"
-            style={{ borderColor: "var(--border-hairline)" }}
-          >
+          <div className="flex min-h-12 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-6">
             <div className="flex items-center gap-2.5">
               {settingsTab === "models" && showAddProvider && (
                 <button
                   type="button"
                   data-testid="back-to-providers-btn"
                   onClick={() => setShowAddProvider(false)}
-                  className="cds-ghost-btn flex items-center gap-1 rounded-lg px-2 py-1 text-[12px]"
+                  className="cds-ghost-btn flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[12px]"
                   style={{
-                    boxShadow: "inset 0 0 0 1px var(--border-hairline)",
                     color: "var(--text-secondary)",
                   }}
                 >
-                  <ArrowLeft className="size-3.5" />
+                  <NavisIcon icon={ArrowLeft} scale="sm" />
                   <span>返回</span>
                 </button>
               )}
@@ -322,14 +362,15 @@ export function SettingsModal() {
                   type="button"
                   onClick={() => void handleRefreshModels()}
                   disabled={refreshingModels}
-                  className="cds-ghost-btn flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] whitespace-nowrap"
+                  className="cds-ghost-btn flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[12px] whitespace-nowrap"
                   style={{
-                    boxShadow: "inset 0 0 0 1px var(--border-hairline)",
                     color: "var(--text-secondary)",
                   }}
                 >
-                  <RefreshCw
-                    className={`size-3.5 ${refreshingModels ? "animate-spin" : ""}`}
+                  <NavisIcon
+                    icon={RefreshCw}
+                    scale="sm"
+                    className={refreshingModels ? "animate-spin" : undefined}
                   />
                   <span>{refreshingModels ? "刷新中…" : "刷新状态"}</span>
                 </button>
@@ -339,7 +380,7 @@ export function SettingsModal() {
                   onClick={() => setShowAddProvider(true)}
                   className="navis-accent-btn flex items-center gap-1 rounded-lg px-3 py-1 text-[12px] font-medium whitespace-nowrap"
                 >
-                  <Plus className="size-3.5" />
+                  <NavisIcon icon={Plus} scale="sm" />
                   <span>添加供应商</span>
                 </button>
               </div>
@@ -350,10 +391,9 @@ export function SettingsModal() {
           {settingsSearch.trim() && (
             <div
               data-testid="settings-search-results"
-              className="max-h-48 space-y-1 overflow-y-auto border-b px-5 py-2"
+              className="max-h-48 space-y-1 overflow-y-auto border-b border-[var(--border-subtle)] px-5 py-2"
               style={{
                 backgroundColor: "var(--bg-sidebar)",
-                borderColor: "var(--border-hairline)",
               }}
             >
               {searchMatches.length === 0 ? (
@@ -386,10 +426,13 @@ export function SettingsModal() {
           )}
 
           {/* Tab Body */}
-          <div
+          <motion.div
             ref={bodyScrollRef}
             key={settingsTab}
-            className="cds-arrive min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]"
+            initial={{ opacity: 0.35, y: 3 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.14, ease: MOTION_EASE.outQuint }}
+            className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]"
           >
             {waitingColdSettle ? (
               settleTimedOut ? (
@@ -460,9 +503,9 @@ export function SettingsModal() {
                 )}
               </>
             )}
-          </div>
+          </motion.div>
         </div>
-      </div>
+      </motion.div>
 
       {/* Sub-Dialogs */}
       <DeviceStorageDialog
@@ -473,6 +516,12 @@ export function SettingsModal() {
         open={relocateDialogOpen}
         onClose={() => setRelocateDialogOpen(false)}
       />
-    </div>
+    </motion.div>
+  ) : null;
+
+  return supportsExitPresence ? (
+    <AnimatePresence>{modalNode}</AnimatePresence>
+  ) : (
+    modalNode
   );
 }

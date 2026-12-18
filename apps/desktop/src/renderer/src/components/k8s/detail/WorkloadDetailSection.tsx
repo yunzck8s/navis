@@ -311,7 +311,7 @@ export function WorkloadDetailSection({
                 style={{ backgroundColor: "var(--bg-active)" }}
               >
                 <div
-                  className="h-full rounded-full transition-all"
+                  className="h-full rounded-full transition-[width]"
                   style={{
                     width: `${readyRatio}%`,
                     backgroundColor:

@@ -193,7 +193,7 @@ export function DeviceStorageDialog({
                   <div
                     style={{
                       width: `${Math.max(runtimeBytes > 0 ? 3 : 0, runtimePct)}%`,
-                      backgroundColor: "var(--claude, #d97757)",
+                      backgroundColor: "var(--ws-cowork)",
                     }}
                     title={`运行环境与镜像: ${formatBytes(runtimeBytes)}`}
                   />
@@ -222,7 +222,7 @@ export function DeviceStorageDialog({
               <span className="inline-flex items-center gap-1.5">
                 <span
                   className="size-2 rounded-full"
-                  style={{ backgroundColor: "var(--claude, #d97757)" }}
+                  style={{ backgroundColor: "var(--ws-cowork)" }}
                 />
                 运行环境 ({formatBytes(runtimeBytes)})
               </span>

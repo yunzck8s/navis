@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import type { SshHostSummary } from "@navis/ipc-contract";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { navisToast } from "../lib/feedback/toast";
 import { sshWsClient } from "../lib/sshWsClient";
 import { useAppStore } from "./useAppStore";
 import {
@@ -8,7 +9,6 @@ import {
   resetSshStoreForTests,
   useSshStore,
 } from "./useSshStore";
-import { useToastStore } from "./useToastStore";
 
 function makeHost(overrides: Partial<SshHostSummary> = {}): SshHostSummary {
   return {
@@ -89,17 +89,20 @@ describe("useSshStore", () => {
   beforeEach(() => {
     origNavis = (window as unknown as { navis?: unknown }).navis;
     window.localStorage.clear();
-    useToastStore.getState().clear();
+    navisToast.dismiss();
     resetSshStoreForTests();
   });
 
   afterEach(() => {
+    navisToast.dismiss();
     resetSshStoreForTests();
     (window as unknown as { navis?: unknown }).navis = origNavis;
     vi.restoreAllMocks();
   });
 
   it("performs host CRUD and surfaces structured parseSshError toasts on failures", async () => {
+    const successSpy = vi.spyOn(navisToast, "success");
+    const errorSpy = vi.spyOn(navisToast, "error");
     const createdHost = makeHost({ id: "host-new", title: "staging-web" });
     const saveHost = vi
       .fn()
@@ -133,7 +136,12 @@ describe("useSshStore", () => {
     });
     expect(okRes.ok).toBe(true);
     expect(useSshStore.getState().hosts).toHaveLength(1);
-    expect(useToastStore.getState().toasts.at(-1)?.tone).toBe("success");
+    expect(successSpy).toHaveBeenCalledWith(
+      "已新增 SSH 主机",
+      expect.objectContaining({
+        id: "navis:ssh:host:save:host-new",
+      }),
+    );
 
     // Failed mutation must emit semantic error toast parsed via parseSshError.
     const errRes = await useSshStore.getState().saveHost({
@@ -146,9 +154,13 @@ describe("useSshStore", () => {
     });
     expect(errRes.ok).toBe(false);
     expect(errRes.parsedError?.code).toBe("VAULT_LOCKED");
-    const errToast = useToastStore.getState().toasts.at(-1);
-    expect(errToast?.tone).toBe("error");
-    expect(errToast?.description).toContain("DEK not unlocked");
+    expect(errorSpy).toHaveBeenCalledWith(
+      "保存主机失败",
+      expect.objectContaining({
+        id: "navis:ssh:host:save:new",
+        description: expect.stringContaining("DEK not unlocked"),
+      }),
+    );
 
     const delRes = await useSshStore.getState().deleteHost("host-new");
     expect(delRes.ok).toBe(true);

@@ -1,3 +1,4 @@
+import { readWorkspaceDiff } from "./workspaceDiff";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,16 +7,19 @@ import {
   AddMcpServerRequestSchema,
   AgentModelConfigSchema,
   AnswerDialogRequestSchema,
-  ApprovalDecideRequestSchema,
   AppSettingsPatchSchema,
   CompactSessionRequestSchema,
   CreateScheduleRequestSchema,
   CreateSessionRequestSchema,
+  DecideApprovalRequestSchema,
   DeleteModelProfileRequestSchema,
+  DispatchNextQueuedRequestSchema,
+  EnqueueFollowUpRequestSchema,
   EditAndResendRequestSchema,
   EIPC_CHANNELS,
   ExportOutputRequestSchema,
   FetchProfileModelsRequestSchema,
+  ForkSessionRequestSchema,
   K8sActionRequestSchema,
   K8sActiveContextSchema,
   K8sAddHelmRepoRequestSchema,
@@ -46,27 +50,34 @@ import {
   K8sSsaDiffRequestSchema,
   K8sStartPortForwardRequestSchema,
   K8sStopPortForwardRequestSchema,
+  NavigateBranchRequestSchema,
   OpenConfigFileRequestSchema,
   OpenExternalUrlRequestSchema,
   OpenPathRequestSchema,
   type PlatformInfo,
+  PromoteQueuedToSteerRequestSchema,
   PruneInactiveSessionsRequestSchema,
   ReadOutputPreviewRequestSchema,
   RegenerateTurnRequestSchema,
   ReloadMcpServerRequestSchema,
   RemoveMcpServerRequestSchema,
+  RemoveQueuedRequestSchema,
   RemoveUploadedFileRequestSchema,
+  ReorderQueueRequestSchema,
+  ResumeQueueRequestSchema,
   SaveModelProfileRequestSchema,
   ScheduleIdRequestSchema,
   SelectFilesRequestSchema,
   SelectFolderRequestSchema,
   SendMessageRequestSchema,
+  WorkspaceDiffRequestSchema,
   SessionIdRequestSchema,
   SetExecutionModeRequestSchema,
   SetPermissionModeRequestSchema,
   SetSessionModelRequestSchema,
   SetThinkingConfigRequestSchema,
   SteerMessageRequestSchema,
+  ListBackgroundTasksRequestSchema,
   StopSubagentRequestSchema,
   SshActiveContextSchema,
   SshBookmarkIdRequestSchema,
@@ -123,6 +134,7 @@ import {
   ToggleSkillRequestSchema,
   TranscriptSearchRequestSchema,
   UpdateFolderMountModeRequestSchema,
+  UpdateQueuedRequestSchema,
   UploadFilesRequestSchema,
   UploadPastedFileRequestSchema,
   VmConfigureRequestSchema,
@@ -343,6 +355,13 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     return cowork.getSession(req.sessionId);
   });
 
+  registerHandler(EIPC_CHANNELS.cowork.renameSession, (_evt, raw) => {
+    const req = SessionIdRequestSchema.extend({
+      title: CreateSessionRequestSchema.shape.title.unwrap().trim().min(1),
+    }).parse(raw);
+    return cowork.renameSession(req.sessionId, req.title);
+  });
+
   registerHandler(EIPC_CHANNELS.cowork.deleteSession, (_evt, raw) => {
     const req = SessionIdRequestSchema.parse(raw);
     return cowork.deleteSession(req.sessionId);
@@ -413,9 +432,20 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     return cowork.steerMessage(req);
   });
 
+  registerHandler(EIPC_CHANNELS.cowork.listBackgroundTasks, (_evt, raw) =>
+    cowork.listBackgroundTasks(ListBackgroundTasksRequestSchema.parse(raw).sessionId),
+  );
+  registerHandler(EIPC_CHANNELS.cowork.stopBackgroundTask, (_evt, raw) =>
+    cowork.stopBackgroundTask(StopSubagentRequestSchema.parse(raw)),
+  );
   registerHandler(EIPC_CHANNELS.cowork.stopSubagent, (_evt, raw) => {
     const req = StopSubagentRequestSchema.parse(raw);
     return cowork.stopSubagent(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.workspaceDiff, (_evt, raw) => {
+    const req = WorkspaceDiffRequestSchema.parse(raw);
+    return readWorkspaceDiff(cowork.getSession(req.sessionId), req);
   });
 
   registerHandler(EIPC_CHANNELS.cowork.listOutputs, (_evt, raw) => {
@@ -461,7 +491,60 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
 
   registerHandler(EIPC_CHANNELS.cowork.compactSession, (_evt, raw) => {
     const req = CompactSessionRequestSchema.parse(raw);
-    return cowork.compactSession(req.sessionId);
+    return cowork.compactSession(req.sessionId, req.customInstructions);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.enqueueFollowUp, (_evt, raw) =>
+    cowork.enqueueFollowUp(EnqueueFollowUpRequestSchema.parse(raw)),
+  );
+  registerHandler(EIPC_CHANNELS.cowork.dispatchNextQueued, (_evt, raw) => {
+    const req = DispatchNextQueuedRequestSchema.parse(raw);
+    return cowork.dispatchNextQueued(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.reorderQueue, (_evt, raw) => {
+    const req = ReorderQueueRequestSchema.parse(raw);
+    return cowork.reorderQueue(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.updateQueued, (_evt, raw) => {
+    const req = UpdateQueuedRequestSchema.parse(raw);
+    return cowork.updateQueued(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.promoteQueuedToSteer, (_evt, raw) => {
+    const req = PromoteQueuedToSteerRequestSchema.parse(raw);
+    return cowork.promoteQueuedToSteer(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.resumeQueue, (_evt, raw) => {
+    const req = ResumeQueueRequestSchema.parse(raw);
+    return cowork.resumeQueue(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.removeQueued, (_evt, raw) => {
+    const req = RemoveQueuedRequestSchema.parse(raw);
+    return cowork.removeQueued(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.getContextSnapshot, (_evt, raw) => {
+    const req = SessionIdRequestSchema.parse(raw);
+    return cowork.getContextSnapshot(req.sessionId);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.getSessionTree, (_evt, raw) => {
+    const req = SessionIdRequestSchema.parse(raw);
+    return cowork.getSessionTree(req.sessionId);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.navigateBranch, (_evt, raw) => {
+    const req = NavigateBranchRequestSchema.parse(raw);
+    return cowork.navigateBranch(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.forkSession, (_evt, raw) => {
+    const req = ForkSessionRequestSchema.parse(raw);
+    return cowork.forkSession(req);
   });
 
   /* ------------------------------------------------------------------------ */
@@ -473,8 +556,20 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   );
 
   registerHandler(EIPC_CHANNELS.approval.decide, (_evt, raw) => {
-    const req = ApprovalDecideRequestSchema.parse(raw);
-    return cowork.decideApproval(req);
+    const parsed = DecideApprovalRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const message = issue
+        ? `${issue.path.join(".") || "payload"}: ${issue.message}`
+        : "审批决策载荷校验失败，已拒绝执行。";
+      return {
+        ok: false,
+        error: message,
+        code: "validation_error",
+        retained: true,
+      };
+    }
+    return cowork.decideApproval(parsed.data);
   });
 
   registerHandler(EIPC_CHANNELS.approval.answerDialog, (_evt, raw) => {

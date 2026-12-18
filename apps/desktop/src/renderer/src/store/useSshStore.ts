@@ -26,6 +26,7 @@ import type {
   SshTunnel,
 } from "@navis/ipc-contract";
 import { create } from "zustand";
+import { navisToast } from "../lib/feedback/toast";
 import { getNavisApi } from "../lib/navisClient";
 import { type ParsedSshError, parseSshError } from "../lib/sshError";
 import {
@@ -35,7 +36,6 @@ import {
   sshWsClient,
 } from "../lib/sshWsClient";
 import { useAppStore } from "./useAppStore";
-import { useToastStore } from "./useToastStore";
 
 export type SshQuickView = "all" | "favorites" | "recent" | "frequent";
 export type SshSearchScope = "group" | "global";
@@ -241,13 +241,18 @@ function deriveHostStateMap(
   return map;
 }
 
-function pushErrorToast(title: string, err: unknown, meta?: string): ParsedSshError {
+function pushErrorToast(
+  title: string,
+  err: unknown,
+  opts?: { id?: string; meta?: string },
+): ParsedSshError {
   const parsed = parseSshError(err);
-  useToastStore.getState().push({
-    tone: "error",
-    title: title || parsed.title,
-    description: parsed.message,
-    meta,
+  const desc = opts?.meta
+    ? `${parsed.message} · ${opts.meta}`
+    : parsed.message;
+  navisToast.error(title || parsed.title, {
+    id: opts?.id,
+    description: desc,
   });
   return parsed;
 }
@@ -539,6 +544,7 @@ export const useSshStore = create<SshState>((set, get) => ({
   applyHostStateEvent: (event) => {
     switch (event.type) {
       case "host.status": {
+        const prevStatus = get().hostStateById[event.host.id];
         set((s) => ({
           hosts: s.hosts.some((h) => h.id === event.host.id)
             ? s.hosts.map((h) => (h.id === event.host.id ? event.host : h))
@@ -548,6 +554,34 @@ export const useSshStore = create<SshState>((set, get) => ({
             [event.host.id]: event.host.status,
           },
         }));
+        const hasOpenTab = get().openTabs.some(
+          (t) => t.hostId === event.host.id,
+        );
+        if (hasOpenTab && prevStatus && prevStatus !== event.host.status) {
+          const toastId = `navis:ssh:conn:${event.host.id}`;
+          if (event.host.status === "connected") {
+            navisToast.success(`SSH 已连接（${event.host.title}）`, {
+              id: toastId,
+              duration: 3000,
+            });
+          } else if (
+            prevStatus === "connected" &&
+            (event.host.status === "disconnected" ||
+              event.host.status === "unreachable" ||
+              event.host.status === "auth_failed")
+          ) {
+            navisToast.warning(`SSH 连接已断开（${event.host.title}）`, {
+              id: toastId,
+              duration: 6000,
+              action: {
+                label: "重新连接",
+                onClick: () => {
+                  get().openHostTerminal(event.host.id);
+                },
+              },
+            });
+          }
+        }
         break;
       }
       case "hosts.reloaded": {
@@ -745,9 +779,8 @@ export const useSshStore = create<SshState>((set, get) => ({
           lastMutatedHostId: saved.id,
         };
       });
-      useToastStore.getState().push({
-        tone: "success",
-        title: isUpdate ? "主机配置已更新" : "已新增 SSH 主机",
+      navisToast.success(isUpdate ? "主机配置已更新" : "已新增 SSH 主机", {
+        id: `navis:ssh:host:save:${saved.id}`,
         description: `${saved.title} (${saved.username}@${saved.host}:${saved.port})`,
       });
       return { ok: true, data: saved };
@@ -755,7 +788,7 @@ export const useSshStore = create<SshState>((set, get) => ({
       const parsed = pushErrorToast(
         isUpdate ? "更新主机失败" : "保存主机失败",
         err,
-        input.title,
+        { id: `navis:ssh:host:save:${input.id ?? "new"}`, meta: input.title },
       );
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
@@ -777,14 +810,16 @@ export const useSshStore = create<SshState>((set, get) => ({
           lastMutatedHostId: hostId,
         };
       });
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已删除 SSH 主机",
+      navisToast.success("已删除 SSH 主机", {
+        id: `navis:ssh:host:delete:${hostId}`,
         description: target?.title ?? hostId,
       });
       return { ok: true };
     } catch (err) {
-      const parsed = pushErrorToast("删除主机失败", err, target?.title);
+      const parsed = pushErrorToast("删除主机失败", err, {
+        id: `navis:ssh:host:delete:${hostId}`,
+        meta: target?.title,
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -820,6 +855,7 @@ export const useSshStore = create<SshState>((set, get) => ({
       const parsed = pushErrorToast(
         `批量删除部分失败 (${deletedIds.length}/${uniqueIds.length})`,
         lastErr,
+        { id: "navis:ssh:host:batch-delete" },
       );
       return {
         ok: false,
@@ -829,9 +865,8 @@ export const useSshStore = create<SshState>((set, get) => ({
       };
     }
 
-    useToastStore.getState().push({
-      tone: "success",
-      title: `已删除 ${deletedIds.length} 台 SSH 主机`,
+    navisToast.success(`已删除 ${deletedIds.length} 台 SSH 主机`, {
+      id: "navis:ssh:host:batch-delete",
     });
     return { ok: true, data: { deletedCount: deletedIds.length, failedIds: [] } };
   },
@@ -844,14 +879,15 @@ export const useSshStore = create<SshState>((set, get) => ({
         hostStateById: { ...s.hostStateById, [cloned.id]: cloned.status },
         lastMutatedHostId: cloned.id,
       }));
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已复制主机副本",
+      navisToast.success("已复制主机副本", {
+        id: `navis:ssh:host:dup:${hostId}`,
         description: cloned.title,
       });
       return { ok: true, data: cloned };
     } catch (err) {
-      const parsed = pushErrorToast("复制主机失败", err);
+      const parsed = pushErrorToast("复制主机失败", err, {
+        id: `navis:ssh:host:dup:${hostId}`,
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -888,19 +924,22 @@ export const useSshStore = create<SshState>((set, get) => ({
         hosts: s.hosts.map((h) => (h.id === updated.id ? updated : h)),
         lastMutatedHostId: updated.id,
       }));
-      useToastStore.getState().push({
-        tone: "info",
-        title: updated.favorite ? "已加入收藏" : "已取消收藏",
+      navisToast.info(updated.favorite ? "已加入收藏" : "已取消收藏", {
+        id: `navis:ssh:host:fav:${hostId}`,
         description: updated.title,
       });
       return { ok: true, data: updated };
     } catch (err) {
-      const parsed = pushErrorToast("更新收藏状态失败", err, existing.title);
+      const parsed = pushErrorToast("更新收藏状态失败", err, {
+        id: `navis:ssh:host:fav:${hostId}`,
+        meta: existing.title,
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
 
   testConnection: async (req) => {
+    const toastId = `navis:ssh:conn:test:${req.hostId ?? req.host ?? "draft"}`;
     try {
       // The HTTP probe can immediately trigger a host key or 2FA prompt over WS.
       await sshWsClient.ensureConnected();
@@ -908,14 +947,14 @@ export const useSshStore = create<SshState>((set, get) => ({
         const parsedError = pushErrorToast(
           "连接测试失败",
           { code: "DAEMON_DISCONNECTED", message: "SSH 验证通道未连接，请重试" },
+          { id: toastId },
         );
         return { ok: false, parsedError };
       }
       const res = await getNavisApi().ssh.testConnection(req);
       if (res.ok) {
-        useToastStore.getState().push({
-          tone: "success",
-          title: "SSH 连接测试通过",
+        navisToast.success("SSH 连接测试通过", {
+          id: toastId,
           description:
             res.latencyMs !== undefined
               ? `延迟 ${Math.round(res.latencyMs)} ms${res.serverVersion ? ` · ${res.serverVersion}` : ""}`
@@ -924,14 +963,13 @@ export const useSshStore = create<SshState>((set, get) => ({
         return res;
       }
       const parsed = parseSshError(res.error ?? "连接测试失败");
-      useToastStore.getState().push({
-        tone: "error",
-        title: parsed.title,
+      navisToast.error(parsed.title, {
+        id: toastId,
         description: parsed.message,
       });
       return { ...res, parsedError: parsed };
     } catch (err) {
-      const parsed = pushErrorToast("连接测试失败", err);
+      const parsed = pushErrorToast("连接测试失败", err, { id: toastId });
       return { ok: false, parsedError: parsed };
     }
   },
@@ -959,7 +997,7 @@ export const useSshStore = create<SshState>((set, get) => ({
       });
       return res.results;
     } catch (err) {
-      pushErrorToast("主机延迟探测失败", err);
+      pushErrorToast("主机延迟探测失败", err, { id: "navis:ssh:ping" });
       return [];
     }
   },
@@ -968,9 +1006,8 @@ export const useSshStore = create<SshState>((set, get) => ({
     const parsed = parseQuickConnectExpr(expr);
     if (!parsed) {
       const msg = "无效的速连地址，请输入如 ssh root@10.0.1.10 或 ssh -p 2222 user@host";
-      useToastStore.getState().push({
-        tone: "warning",
-        title: "速连表达式无效",
+      navisToast.warning("速连表达式无效", {
+        id: "navis:ssh:quick-connect",
         description: msg,
       });
       return { ok: false, error: msg };
@@ -1022,6 +1059,7 @@ export const useSshStore = create<SshState>((set, get) => ({
 
   disconnectHost: async (hostId) => {
     const target = get().hosts.find((h) => h.id === hostId);
+    const toastId = `navis:ssh:conn:${hostId}`;
     try {
       await getNavisApi().ssh.disconnectHost({ hostId });
       set((s) => ({
@@ -1033,14 +1071,16 @@ export const useSshStore = create<SshState>((set, get) => ({
           t.hostId === hostId ? { ...t, status: "disconnected" } : t,
         ),
       }));
-      useToastStore.getState().push({
-        tone: "info",
-        title: "已断开 SSH 连接",
+      navisToast.info("已断开 SSH 连接", {
+        id: toastId,
         description: target?.title ?? hostId,
       });
       return { ok: true };
     } catch (err) {
-      const parsed = pushErrorToast("断开连接失败", err, target?.title);
+      const parsed = pushErrorToast("断开连接失败", err, {
+        id: toastId,
+        meta: target?.title,
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1053,14 +1093,16 @@ export const useSshStore = create<SshState>((set, get) => ({
           ? s.groups.map((g) => (g.id === saved.id ? saved : g))
           : [...s.groups, saved],
       }));
-      useToastStore.getState().push({
-        tone: "success",
-        title: input.id ? "分组已更新" : "已新建分组",
+      navisToast.success(input.id ? "分组已更新" : "已新建分组", {
+        id: `navis:ssh:group:save:${saved.id}`,
         description: saved.name,
       });
       return { ok: true, data: saved };
     } catch (err) {
-      const parsed = pushErrorToast("保存分组失败", err, input.name);
+      const parsed = pushErrorToast("保存分组失败", err, {
+        id: `navis:ssh:group:save:${input.id ?? "new"}`,
+        meta: input.name,
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1073,13 +1115,14 @@ export const useSshStore = create<SshState>((set, get) => ({
         selectedGroupId:
           s.selectedGroupId === groupId ? null : s.selectedGroupId,
       }));
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已删除分组",
+      navisToast.success("已删除分组", {
+        id: `navis:ssh:group:delete:${groupId}`,
       });
       return { ok: true };
     } catch (err) {
-      const parsed = pushErrorToast("删除分组失败", err);
+      const parsed = pushErrorToast("删除分组失败", err, {
+        id: `navis:ssh:group:delete:${groupId}`,
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1090,7 +1133,9 @@ export const useSshStore = create<SshState>((set, get) => ({
       set({ groups });
       return { ok: true, data: groups };
     } catch (err) {
-      const parsed = pushErrorToast("分组排序保存失败", err);
+      const parsed = pushErrorToast("分组排序保存失败", err, {
+        id: "navis:ssh:group:reorder",
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1103,14 +1148,16 @@ export const useSshStore = create<SshState>((set, get) => ({
           ? s.identities.map((i) => (i.id === saved.id ? saved : i))
           : [...s.identities, saved],
       }));
-      useToastStore.getState().push({
-        tone: "success",
-        title: input.id ? "凭据已更新" : "已新增 SSH 凭据",
+      navisToast.success(input.id ? "凭据已更新" : "已新增 SSH 凭据", {
+        id: `navis:ssh:identity:save:${saved.id}`,
         description: saved.name,
       });
       return { ok: true, data: saved };
     } catch (err) {
-      const parsed = pushErrorToast("保存凭据失败", err, input.name);
+      const parsed = pushErrorToast("保存凭据失败", err, {
+        id: `navis:ssh:identity:save:${input.id ?? "new"}`,
+        meta: input.name,
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1121,13 +1168,14 @@ export const useSshStore = create<SshState>((set, get) => ({
       set((s) => ({
         identities: s.identities.filter((i) => i.id !== identityId),
       }));
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已删除 SSH 凭据",
+      navisToast.success("已删除 SSH 凭据", {
+        id: `navis:ssh:identity:delete:${identityId}`,
       });
       return { ok: true };
     } catch (err) {
-      const parsed = pushErrorToast("删除凭据失败", err);
+      const parsed = pushErrorToast("删除凭据失败", err, {
+        id: `navis:ssh:identity:delete:${identityId}`,
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1138,14 +1186,16 @@ export const useSshStore = create<SshState>((set, get) => ({
       set((s) => ({
         identities: [...s.identities, res.identity],
       }));
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已生成 SSH 密钥对并加密入库",
+      navisToast.success("已生成 SSH 密钥对并加密入库", {
+        id: `navis:ssh:keypair:${res.identity.id}`,
         description: `${res.identity.name} (${res.algorithm})`,
       });
       return { ok: true, data: res };
     } catch (err) {
-      const parsed = pushErrorToast("生成 SSH 密钥失败", err, req.name);
+      const parsed = pushErrorToast("生成 SSH 密钥失败", err, {
+        id: "navis:ssh:keypair",
+        meta: req.name,
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1156,14 +1206,16 @@ export const useSshStore = create<SshState>((set, get) => ({
       set((s) => ({
         knownHosts: s.knownHosts.filter((k) => k.hostPort !== hostPort),
       }));
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已移除信任主机指纹",
+      navisToast.success("已移除信任主机指纹", {
+        id: `navis:ssh:known-host:${hostPort}`,
         description: hostPort,
       });
       return { ok: true };
     } catch (err) {
-      const parsed = pushErrorToast("移除主机指纹失败", err, hostPort);
+      const parsed = pushErrorToast("移除主机指纹失败", err, {
+        id: `navis:ssh:known-host:${hostPort}`,
+        meta: hostPort,
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1179,14 +1231,15 @@ export const useSshStore = create<SshState>((set, get) => ({
         configSources: sources,
         hostStateById: deriveHostStateMap(hosts),
       });
-      useToastStore.getState().push({
-        tone: "success",
-        title: "已重新扫描 ~/.ssh/config",
+      navisToast.success("已重新扫描 ~/.ssh/config", {
+        id: "navis:ssh:config:rescan",
         description: `共发现 ${hosts.length} 台主机`,
       });
       return { ok: true, data: hosts };
     } catch (err) {
-      const parsed = pushErrorToast("扫描 ~/.ssh/config 失败", err);
+      const parsed = pushErrorToast("扫描 ~/.ssh/config 失败", err, {
+        id: "navis:ssh:config:rescan",
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1195,15 +1248,16 @@ export const useSshStore = create<SshState>((set, get) => ({
     try {
       const res = await getNavisApi().ssh.importHosts(req);
       await get().refreshHosts();
-      useToastStore.getState().push({
-        tone: "success",
-        title: `已导入 ${res.imported.length} 台 SSH 主机`,
+      navisToast.success(`已导入 ${res.imported.length} 台 SSH 主机`, {
+        id: "navis:ssh:hosts:import",
         description:
           res.skipped > 0 ? `已跳过 ${res.skipped} 条重复项` : undefined,
       });
       return { ok: true, data: res };
     } catch (err) {
-      const parsed = pushErrorToast("导入 SSH 主机失败", err);
+      const parsed = pushErrorToast("导入 SSH 主机失败", err, {
+        id: "navis:ssh:hosts:import",
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1211,13 +1265,14 @@ export const useSshStore = create<SshState>((set, get) => ({
   exportHosts: async (req) => {
     try {
       const res = await getNavisApi().ssh.exportHosts(req);
-      useToastStore.getState().push({
-        tone: "success",
-        title: `已导出 ${res.hostCount} 台主机配置（已自动脱敏凭据）`,
+      navisToast.success(`已导出 ${res.hostCount} 台主机配置（已自动脱敏凭据）`, {
+        id: "navis:ssh:hosts:export",
       });
       return { ok: true, data: res };
     } catch (err) {
-      const parsed = pushErrorToast("导出 SSH 主机失败", err);
+      const parsed = pushErrorToast("导出 SSH 主机失败", err, {
+        id: "navis:ssh:hosts:export",
+      });
       return { ok: false, error: parsed.message, parsedError: parsed };
     }
   },
@@ -1245,13 +1300,12 @@ export const useSshStore = create<SshState>((set, get) => ({
   },
 
   sendToCoworkDiagnosis: async (req) => {
-    const toast = useToastStore.getState();
     const host = get().hosts.find((h) => h.id === req.hostId);
     const alias = req.hostAlias ?? host?.title ?? req.hostId;
-    const toastId = toast.push({
-      tone: "loading",
-      title: "正在发送至 Cowork AI 诊断…",
-      meta: alias,
+    const toastId = `navis:ssh:diagnose:${req.hostId}`;
+    navisToast.loading("正在发送至 Cowork AI 诊断…", {
+      id: toastId,
+      description: alias,
     });
     const appStore = useAppStore.getState();
     const mode = req.mode ?? "new_session";
@@ -1287,28 +1341,23 @@ export const useSshStore = create<SshState>((set, get) => ({
         });
         appStore.setActiveView("cowork");
         await appStore.selectSession(result.sessionId);
-        toast.update(toastId, {
-          tone: "success",
-          title: "已发送至 Cowork AI 诊断",
+        navisToast.success("已发送至 Cowork AI 诊断", {
+          id: toastId,
           description: alias,
         });
         return result;
       }
       const parsed = parseSshError(result.error || "发起诊断失败");
-      toast.update(toastId, {
-        tone: "error",
-        title: "发起诊断失败",
+      navisToast.error("发起诊断失败", {
+        id: toastId,
         description: result.error || parsed.message,
-        meta: alias,
       });
       return { ...result, parsedError: parsed };
     } catch (err) {
       const parsed = parseSshError(err);
-      toast.update(toastId, {
-        tone: "error",
-        title: parsed.title,
+      navisToast.error(parsed.title, {
+        id: toastId,
         description: parsed.message,
-        meta: alias,
       });
       return {
         ok: false,

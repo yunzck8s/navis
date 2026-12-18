@@ -6,15 +6,17 @@ import {
   KeyRound,
   LayoutGrid,
   ScrollText,
-  Terminal,
+  SquareTerminal,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getEnvTag, resolveOpsAccent } from "../../lib/opsTheme";
 import { cn } from "../../lib/utils";
 import { useAppStore } from "../../store/useAppStore";
 import { useSshStore } from "../../store/useSshStore";
-import { ApprovalCard } from "../ApprovalCard";
+import { ApprovalCard, useApprovalArbiter } from "../ApprovalCard";
 import { Popover, Tooltip } from "../ui";
+import { NavisIcon } from "../ui/NavisIcon";
 import {
   openConcurrentWorkspace,
   openCredentialsDialog,
@@ -101,9 +103,10 @@ export function SshTitleBarLeft() {
         }}
         title="SSH 连接中心"
       >
-        <Terminal
-          className="size-3.5 shrink-0"
-          style={{ color: "var(--text-secondary)" }}
+        <NavisIcon
+          icon={SquareTerminal}
+          scale="sm"
+          style={{ color: "var(--ws-ssh)" }}
         />
         <span className="font-semibold">SSH 连接中心</span>
       </button>
@@ -302,20 +305,35 @@ export function SshTitleBarRight() {
 
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
   const decideApproval = useAppStore((s) => s.decideApproval);
+  const activeView = useAppStore((s) => s.activeView);
+  const arbiter = useApprovalArbiter();
 
   const [approvalsOpen, setApprovalsOpen] = useState(false);
   const approvalsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const prevActiveViewRef = useRef(activeView);
 
   useEffect(() => {
-    if (pendingApprovals.length === 0) {
+    const leftSsh = prevActiveViewRef.current === "ssh" && activeView !== "ssh";
+    prevActiveViewRef.current = activeView;
+    if (leftSsh || pendingApprovals.length === 0) {
       setApprovalsOpen(false);
     }
-  }, [pendingApprovals.length]);
+  }, [activeView, pendingApprovals.length]);
 
   const activeHostId =
     openTabs.find((t) => t.tabId === activeTabId)?.hostId ??
     openTabs[0]?.hostId;
   const isApprovalsOpen = pendingApprovals.length > 0 && approvalsOpen;
+  const hasDestructiveApproval = pendingApprovals.some(
+    (a) => a.riskLevel === "destructive" || a.riskLevel === "high",
+  );
+
+  useEffect(() => {
+    arbiter?.setApprovalDrawerOpen("ssh", isApprovalsOpen);
+    return () => {
+      arbiter?.setApprovalDrawerOpen("ssh", false);
+    };
+  }, [arbiter, isApprovalsOpen]);
 
   return (
     <>
@@ -329,21 +347,37 @@ export function SshTitleBarRight() {
             aria-expanded={isApprovalsOpen}
             aria-haspopup="dialog"
             className="cds-icon-press flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-opacity hover:opacity-90"
-            style={{
-              backgroundColor: "var(--claude-soft)",
-              borderColor: "color-mix(in srgb, var(--claude) 30%, transparent)",
-              color: "var(--claude)",
-            }}
+            style={
+              hasDestructiveApproval
+                ? {
+                    backgroundColor: "var(--sem-danger-soft)",
+                    borderColor: "var(--sem-danger-border)",
+                    color: "var(--sem-danger)",
+                  }
+                : {
+                    backgroundColor: "var(--sem-warning-soft)",
+                    borderColor: "var(--sem-warning-border)",
+                    color: "var(--sem-warning)",
+                  }
+            }
             title="查看并处理待审批的 AI SSH MCP 操作"
           >
             <span className="relative inline-flex size-2 items-center justify-center">
               <span
                 className="cds-working-halo absolute size-2.5 rounded-full"
-                style={{ backgroundColor: "var(--claude)" }}
+                style={{
+                  backgroundColor: hasDestructiveApproval
+                    ? "var(--sem-danger)"
+                    : "var(--sem-warning)",
+                }}
               />
               <span
                 className="size-1.5 rounded-full"
-                style={{ backgroundColor: "var(--claude)" }}
+                style={{
+                  backgroundColor: hasDestructiveApproval
+                    ? "var(--sem-danger)"
+                    : "var(--sem-warning)",
+                }}
               />
             </span>
             <span>待审批 ({pendingApprovals.length})</span>
@@ -355,31 +389,59 @@ export function SshTitleBarRight() {
             anchorRef={approvalsTriggerRef}
             align="end"
             side="bottom"
+            isApprovalDrawer
+            shouldCloseOnEscape={() =>
+              arbiter
+                ? arbiter.resolveActiveApprovalIdNow() === null &&
+                  arbiter.editingApprovalInputId === null
+                : true
+            }
             ariaLabel="待审批 SSH MCP 操作"
-            className="max-h-[70vh] w-[440px] max-w-[440px] overflow-y-auto p-3"
+            className="max-h-[70vh] w-[520px] max-w-[520px] overflow-y-auto p-3"
           >
-            <div className="mb-2 flex items-center justify-between px-0.5">
+            <div
+              data-drawer-chrome="header"
+              className="mb-2 flex items-center justify-between gap-2 px-0.5"
+            >
               <span
                 className="text-[12px] font-semibold"
-                style={{ color: "var(--text-primary)" }}
+                style={{ color: "var(--ink-primary)" }}
               >
                 待审批操作 ({pendingApprovals.length})
               </span>
-              <span
-                className="text-[11px]"
-                style={{ color: "var(--text-muted)" }}
-              >
-                可直接批准或拒绝
-              </span>
+              <div className="flex items-center gap-2">
+                <span
+                  className="text-[11px]"
+                  style={{ color: "var(--ink-tertiary)" }}
+                >
+                  可直接批准或拒绝
+                </span>
+                <button
+                  type="button"
+                  data-drawer-chrome="close"
+                  data-testid="ssh-approval-drawer-close-btn"
+                  onClick={() => setApprovalsOpen(false)}
+                  aria-label="关闭审批抽屉"
+                  className="cds-ghost-btn flex size-6 cursor-pointer items-center justify-center rounded-md"
+                  style={{ color: "var(--ink-tertiary)" }}
+                >
+                  <NavisIcon icon={X} scale="sm" />
+                </button>
+              </div>
             </div>
-            <div className="space-y-2.5">
-              {pendingApprovals.map((approval, idx) => (
+            <div
+              data-approval-drawer-body="true"
+              tabIndex={-1}
+              className="space-y-2.5 outline-none"
+            >
+              {pendingApprovals.map((approval) => (
                 <ApprovalCard
                   key={approval.id}
                   approval={approval}
-                  isPrimary={isApprovalsOpen && idx === 0}
-                  onDecide={(id, decision, reason) =>
-                    void decideApproval(id, decision, reason)
+                  onDecide={(id, decision, reason, updatedInput) =>
+                    updatedInput !== undefined
+                      ? void decideApproval(id, decision, reason, updatedInput)
+                      : void decideApproval(id, decision, reason)
                   }
                 />
               ))}

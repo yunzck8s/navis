@@ -6,10 +6,18 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/yunzck8s/navis/services/pkg/vmproto"
 )
+
+func TestHeadlessKernelCommandLine(t *testing.T) {
+	cfg := (VMConfig{}).ResolveArtifactPaths()
+	if strings.Contains(cfg.KernelCmdLine, "console=hvc0") {
+		t.Fatal("headless VM has no hvc0 console")
+	}
+}
 
 func TestBuildHCSConfigJSON(t *testing.T) {
 	cfg := VMConfig{

@@ -11,13 +11,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
 var (
-	ErrNotFound = errors.New("store: record not found")
+	ErrNotFound               = errors.New("store: record not found")
+	ErrInvalidSessionIdentity = errors.New("store: session id and workspaceDir are required")
 )
 
 // Track values for Model Profiles.
@@ -80,6 +82,7 @@ type Session struct {
 	PermissionMode string          `json:"permissionMode"` // ask | auto | bypass
 	Status         string          `json:"status"`         // idle | running | waiting_approval | completed | error
 	MountsJSON     json.RawMessage `json:"mounts,omitempty"`
+	ReadOnly       bool            `json:"readOnly"`
 	CreatedAt      time.Time       `json:"createdAt"`
 	UpdatedAt      time.Time       `json:"updatedAt"`
 }
@@ -97,19 +100,25 @@ type Message struct {
 
 // Approval represents an HITL approval record.
 type Approval struct {
-	ID           string          `json:"id"`
-	SessionID    string          `json:"sessionId"`
-	ToolName     string          `json:"toolName"`
-	RiskLevel    string          `json:"riskLevel"` // read_only | mutating | destructive
-	Title        string          `json:"title,omitempty"`
-	Summary      string          `json:"summary"`
-	InputJSON    json.RawMessage `json:"input,omitempty"`
-	DiffPreview  string          `json:"diffPreview,omitempty"`
-	ClusterID    string          `json:"clusterId,omitempty"`
-	Status       string          `json:"status"` // pending | allow | allow_always | deny | timeout
-	DecisionNote string          `json:"decisionNote,omitempty"`
-	CreatedAt    time.Time       `json:"createdAt"`
-	DecidedAt    *time.Time      `json:"decidedAt,omitempty"`
+	ID            string          `json:"id"`
+	SessionID     string          `json:"sessionId"`
+	TaskScope     string          `json:"taskScope,omitempty"`
+	ToolName      string          `json:"toolName"`
+	RiskLevel     string          `json:"riskLevel"` // read_only | mutating | destructive
+	Title         string          `json:"title,omitempty"`
+	Summary       string          `json:"summary"`
+	InputJSON     json.RawMessage `json:"input,omitempty"`
+	DiffPreview   string          `json:"diffPreview,omitempty"`
+	ClusterID     string          `json:"clusterId,omitempty"`
+	TargetScope   string          `json:"targetScope,omitempty"`
+	IsProdTarget  bool            `json:"isProdTarget,omitempty"`
+	EnvUnverified bool            `json:"envUnverified,omitempty"`
+	InvocationID  string          `json:"invocationId,omitempty"`
+	ToolCallID    string          `json:"toolCallId,omitempty"`
+	Status        string          `json:"status"` // pending | allow | allow_always | deny | timeout | cancelled
+	DecisionNote  string          `json:"decisionNote,omitempty"`
+	CreatedAt     time.Time       `json:"createdAt"`
+	DecidedAt     *time.Time      `json:"decidedAt,omitempty"`
 }
 
 // AuditLog records every policy-gated MCP tool invocation.
@@ -266,6 +275,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	permission_mode TEXT NOT NULL DEFAULT 'ask',
 	status TEXT NOT NULL DEFAULT 'idle',
 	mounts_json TEXT NOT NULL DEFAULT '[]',
+	read_only INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -285,6 +295,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_
 CREATE TABLE IF NOT EXISTS approvals (
 	id TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL,
+	task_scope TEXT NOT NULL DEFAULT '',
 	tool_name TEXT NOT NULL,
 	risk_level TEXT NOT NULL,
 	title TEXT NOT NULL DEFAULT '',
@@ -292,6 +303,11 @@ CREATE TABLE IF NOT EXISTS approvals (
 	input_json TEXT NOT NULL DEFAULT '{}',
 	diff_preview TEXT NOT NULL DEFAULT '',
 	cluster_id TEXT NOT NULL DEFAULT '',
+	target_scope TEXT NOT NULL DEFAULT '',
+	is_prod_target INTEGER NOT NULL DEFAULT 0,
+	env_unverified INTEGER NOT NULL DEFAULT 0,
+	invocation_id TEXT NOT NULL DEFAULT '',
+	tool_call_id TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'pending',
 	decision_note TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
@@ -389,6 +405,9 @@ CREATE TABLE IF NOT EXISTS schedules (
 	if err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
 	}
+	if err := s.ensureSessionColumns(); err != nil {
+		return fmt.Errorf("store: migrate sessions: %w", err)
+	}
 	if err := s.ensureApprovalColumns(); err != nil {
 		return fmt.Errorf("store: migrate approvals: %w", err)
 	}
@@ -414,6 +433,41 @@ WHERE (id IN ('claude-subscription', 'chatgpt-codex-subscription')
 		TrackSubscription, ProtocolNativeCLI,
 	)
 	return err
+}
+
+func (s *Store) ensureSessionColumns() error {
+	rows, err := s.db.Query("PRAGMA table_info(sessions);")
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if !existing["read_only"] {
+		if _, err := s.db.Exec("ALTER TABLE sessions ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) ensureApprovalColumns() error {
@@ -450,6 +504,12 @@ func (s *Store) ensureApprovalColumns() error {
 		{"title", "ALTER TABLE approvals ADD COLUMN title TEXT NOT NULL DEFAULT '';"},
 		{"diff_preview", "ALTER TABLE approvals ADD COLUMN diff_preview TEXT NOT NULL DEFAULT '';"},
 		{"cluster_id", "ALTER TABLE approvals ADD COLUMN cluster_id TEXT NOT NULL DEFAULT '';"},
+		{"task_scope", "ALTER TABLE approvals ADD COLUMN task_scope TEXT NOT NULL DEFAULT '';"},
+		{"target_scope", "ALTER TABLE approvals ADD COLUMN target_scope TEXT NOT NULL DEFAULT '';"},
+		{"is_prod_target", "ALTER TABLE approvals ADD COLUMN is_prod_target INTEGER NOT NULL DEFAULT 0;"},
+		{"env_unverified", "ALTER TABLE approvals ADD COLUMN env_unverified INTEGER NOT NULL DEFAULT 0;"},
+		{"invocation_id", "ALTER TABLE approvals ADD COLUMN invocation_id TEXT NOT NULL DEFAULT '';"},
+		{"tool_call_id", "ALTER TABLE approvals ADD COLUMN tool_call_id TEXT NOT NULL DEFAULT '';"},
 	}
 	for _, add := range additions {
 		if existing[add.col] {
@@ -648,8 +708,8 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO sessions (
 	id, title, harness, profile_id, model, workspace_dir, sandbox_mode,
-	permission_mode, status, mounts_json, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	permission_mode, status, mounts_json, read_only, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	title=excluded.title,
 	harness=excluded.harness,
@@ -660,19 +720,43 @@ ON CONFLICT(id) DO UPDATE SET
 	permission_mode=excluded.permission_mode,
 	status=excluded.status,
 	mounts_json=excluded.mounts_json,
+	read_only=excluded.read_only,
 	updated_at=excluded.updated_at
 `,
 		sess.ID, sess.Title, sess.Harness, sess.ProfileID, sess.Model, sess.WorkspaceDir,
-		sess.SandboxMode, sess.PermissionMode, sess.Status, mounts,
+		sess.SandboxMode, sess.PermissionMode, sess.Status, mounts, boolToInt(sess.ReadOnly),
 		formatTime(sess.CreatedAt), formatTime(sess.UpdatedAt),
 	)
+	return err
+}
+
+// RegisterSessionIdentity non-destructively registers or updates a root session's
+// trusted identity columns (id, workspace_dir, read_only, updated_at) while preserving
+// any existing title, harness, profile_id, model, sandbox_mode, permission_mode, status,
+// mounts_json, and created_at metadata.
+func (s *Store) RegisterSessionIdentity(ctx context.Context, id, workspaceDir string, readOnly bool) error {
+	id = strings.TrimSpace(id)
+	workspaceDir = strings.TrimSpace(workspaceDir)
+	if id == "" || workspaceDir == "" {
+		return ErrInvalidSessionIdentity
+	}
+	now := formatTime(time.Now().UTC())
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO sessions (
+	id, title, harness, workspace_dir, read_only, status, created_at, updated_at
+) VALUES (?, '', 'cowork', ?, ?, 'active', ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	workspace_dir = excluded.workspace_dir,
+	read_only = excluded.read_only,
+	updated_at = excluded.updated_at
+`, id, workspaceDir, boolToInt(readOnly), now, now)
 	return err
 }
 
 func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id, title, harness, profile_id, model, workspace_dir, sandbox_mode,
-       permission_mode, status, mounts_json, created_at, updated_at
+       permission_mode, status, mounts_json, read_only, created_at, updated_at
 FROM sessions WHERE id = ?`, id)
 	return scanSession(row)
 }
@@ -680,7 +764,7 @@ FROM sessions WHERE id = ?`, id)
 func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, title, harness, profile_id, model, workspace_dir, sandbox_mode,
-       permission_mode, status, mounts_json, created_at, updated_at
+       permission_mode, status, mounts_json, read_only, created_at, updated_at
 FROM sessions ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
@@ -712,10 +796,11 @@ func (s *Store) DeleteSession(ctx context.Context, id string) error {
 func scanSession(sc scanner) (Session, error) {
 	var sess Session
 	var mountsStr, createdStr, updatedStr string
+	var readOnly int
 	err := sc.Scan(
 		&sess.ID, &sess.Title, &sess.Harness, &sess.ProfileID, &sess.Model,
 		&sess.WorkspaceDir, &sess.SandboxMode, &sess.PermissionMode, &sess.Status,
-		&mountsStr, &createdStr, &updatedStr,
+		&mountsStr, &readOnly, &createdStr, &updatedStr,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrNotFound
@@ -724,6 +809,7 @@ func scanSession(sc scanner) (Session, error) {
 		return Session{}, err
 	}
 	sess.MountsJSON = json.RawMessage(mountsStr)
+	sess.ReadOnly = readOnly != 0
 	sess.CreatedAt = parseTime(createdStr)
 	sess.UpdatedAt = parseTime(updatedStr)
 	return sess, nil
@@ -787,11 +873,13 @@ func (s *Store) CreateApproval(ctx context.Context, a Approval) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO approvals (
-	id, session_id, tool_name, risk_level, title, summary, input_json,
-	diff_preview, cluster_id, status, decision_note, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ID, a.SessionID, a.ToolName, a.RiskLevel, a.Title, a.Summary, inp,
-		a.DiffPreview, a.ClusterID, a.Status, a.DecisionNote, formatTime(a.CreatedAt),
+	id, session_id, task_scope, tool_name, risk_level, title, summary, input_json,
+	diff_preview, cluster_id, target_scope, is_prod_target, env_unverified,
+	invocation_id, tool_call_id, status, decision_note, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.SessionID, a.TaskScope, a.ToolName, a.RiskLevel, a.Title, a.Summary, inp,
+		a.DiffPreview, a.ClusterID, a.TargetScope, boolToInt(a.IsProdTarget), boolToInt(a.EnvUnverified),
+		a.InvocationID, a.ToolCallID, a.Status, a.DecisionNote, formatTime(a.CreatedAt),
 	)
 	return err
 }
@@ -812,10 +900,30 @@ UPDATE approvals SET status = ?, decision_note = ?, decided_at = ? WHERE id = ?`
 	return nil
 }
 
+// UpdateApprovalDecisionIfPending atomically transitions a pending approval to a
+// terminal status using SQLite conditional UPDATE (WHERE id = ? AND status = 'pending').
+// Returns (true, nil) only if this call won the single terminal transition.
+func (s *Store) UpdateApprovalDecisionIfPending(ctx context.Context, id, status, note string) (bool, error) {
+	now := formatTime(time.Now().UTC())
+	res, err := s.db.ExecContext(ctx, `
+UPDATE approvals SET status = ?, decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'`,
+		status, note, now, id,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+const approvalSelectCols = `
+id, session_id, task_scope, tool_name, risk_level, title, summary, input_json,
+diff_preview, cluster_id, target_scope, is_prod_target, env_unverified,
+invocation_id, tool_call_id, status, decision_note, created_at, decided_at`
+
 func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT id, session_id, tool_name, risk_level, title, summary, input_json,
-       diff_preview, cluster_id, status, decision_note, created_at, decided_at
+SELECT `+approvalSelectCols+`
 FROM approvals WHERE id = ?`, id)
 	return scanApproval(row)
 }
@@ -825,13 +933,11 @@ func (s *Store) ListApprovals(ctx context.Context, statusFilter string) ([]Appro
 	var err error
 	if statusFilter != "" {
 		rows, err = s.db.QueryContext(ctx, `
-SELECT id, session_id, tool_name, risk_level, title, summary, input_json,
-       diff_preview, cluster_id, status, decision_note, created_at, decided_at
+SELECT `+approvalSelectCols+`
 FROM approvals WHERE status = ? ORDER BY created_at DESC`, statusFilter)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
-SELECT id, session_id, tool_name, risk_level, title, summary, input_json,
-       diff_preview, cluster_id, status, decision_note, created_at, decided_at
+SELECT `+approvalSelectCols+`
 FROM approvals ORDER BY created_at DESC LIMIT 200`)
 	}
 	if err != nil {
@@ -852,10 +958,12 @@ FROM approvals ORDER BY created_at DESC LIMIT 200`)
 func scanApproval(sc scanner) (Approval, error) {
 	var a Approval
 	var inp, created string
+	var isProd, envUnverified int
 	var decided sql.NullString
 	err := sc.Scan(
-		&a.ID, &a.SessionID, &a.ToolName, &a.RiskLevel, &a.Title, &a.Summary, &inp,
-		&a.DiffPreview, &a.ClusterID, &a.Status, &a.DecisionNote, &created, &decided,
+		&a.ID, &a.SessionID, &a.TaskScope, &a.ToolName, &a.RiskLevel, &a.Title, &a.Summary, &inp,
+		&a.DiffPreview, &a.ClusterID, &a.TargetScope, &isProd, &envUnverified,
+		&a.InvocationID, &a.ToolCallID, &a.Status, &a.DecisionNote, &created, &decided,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Approval{}, ErrNotFound
@@ -863,6 +971,8 @@ func scanApproval(sc scanner) (Approval, error) {
 	if err != nil {
 		return Approval{}, err
 	}
+	a.IsProdTarget = isProd != 0
+	a.EnvUnverified = envUnverified != 0
 	a.InputJSON = json.RawMessage(inp)
 	a.CreatedAt = parseTime(created)
 	if decided.Valid && decided.String != "" {

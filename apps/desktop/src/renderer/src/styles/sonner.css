@@ -1,0 +1,129 @@
+/* ========================================================================== */
+/*  Navis Sonner Toast Craft Styles (sonner@2.0.8 · OKLCH Glass + R15 Safe)   */
+/* ========================================================================== */
+
+[data-sonner-toaster] {
+  --width: 360px;
+  --border-radius: var(--radius-xl, 12px);
+  --normal-bg: var(--bg-glass);
+  --normal-border: var(--border-subtle);
+  --normal-text: var(--ink-primary);
+  font-family: var(--font-interface);
+  z-index: 80;
+}
+
+/* 明暗双主题玻璃态表面：直接消费 styles/tokens.css 的 --bg-glass 与 --backdrop-blur-glass（降透自动退化为实色 --bg-elevated + none，对齐 R15） */
+.navis-sonner-toast {
+  position: relative;
+  overflow: hidden;
+  padding: 11px 12px 11px 14px !important;
+  background: var(--bg-glass) !important;
+  border: 1px solid var(--border-subtle) !important;
+  box-shadow: var(--shadow-md), var(--specular-popover) !important;
+  backdrop-filter: var(--backdrop-blur-glass);
+  -webkit-backdrop-filter: var(--backdrop-blur-glass);
+  color: var(--ink-primary) !important;
+  align-items: flex-start !important;
+  gap: 10px !important;
+}
+
+/* 左侧 2.5px 语义矿石色指示条 */
+.navis-sonner-toast::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2.5px;
+  background: var(--accent);
+}
+.navis-sonner-toast[data-type="success"]::before {
+  background: var(--sem-success);
+}
+.navis-sonner-toast[data-type="warning"]::before {
+  background: var(--sem-warning);
+}
+.navis-sonner-toast[data-type="error"]::before {
+  background: var(--sem-danger);
+}
+.navis-sonner-toast[data-type="info"]::before {
+  background: var(--accent);
+}
+.navis-sonner-toast[data-type="loading"]::before {
+  background: var(--accent);
+}
+
+.navis-sonner-title {
+  font-size: 12.5px !important;
+  font-weight: 550 !important;
+  line-height: 1.38 !important;
+  color: var(--ink-primary) !important;
+}
+
+.navis-sonner-desc {
+  margin-top: 2px !important;
+  font-size: 11.5px !important;
+  line-height: 1.42 !important;
+  color: var(--ink-secondary) !important;
+  word-break: break-word;
+}
+
+.navis-sonner-icon {
+  margin-top: 1px !important;
+}
+
+/* Action & Cancel 按钮复用 Navis 触觉按压工艺 */
+.navis-sonner-action {
+  height: 24px !important;
+  padding: 0 9px !important;
+  border-radius: var(--radius-sm, 6px) !important;
+  font-size: 11.5px !important;
+  font-weight: 500 !important;
+  background: var(--bg-elevated) !important;
+  color: var(--ink-primary) !important;
+  border: 1px solid var(--border-default) !important;
+  box-shadow: var(--specular-top) !important;
+  transition:
+    background-color 100ms var(--motion-ease-out),
+    transform 100ms var(--motion-ease-out) !important;
+}
+.navis-sonner-action:hover {
+  background: var(--bg-surface-1) !important;
+}
+.navis-sonner-action:active {
+  transform: scale(0.97) !important;
+}
+
+/* AI 诊断等高优动作采用 Cowork 赤铜语义令牌 */
+.navis-sonner-toast[data-type="error"] .navis-sonner-action {
+  background: var(--ws-cowork-soft) !important;
+  color: var(--ws-cowork) !important;
+  border-color: var(--ws-cowork-border) !important;
+}
+
+.navis-sonner-cancel {
+  height: 24px !important;
+  padding: 0 8px !important;
+  border-radius: var(--radius-sm, 6px) !important;
+  font-size: 11.5px !important;
+  background: transparent !important;
+  color: var(--ink-secondary) !important;
+}
+.navis-sonner-cancel:hover {
+  background: var(--bg-hover) !important;
+  color: var(--ink-primary) !important;
+}
+
+/* 关闭按钮仅在 hover / focus-within 或 error 态显现，保持默认极简 */
+.navis-sonner-close {
+  opacity: 0;
+  background: var(--bg-elevated) !important;
+  border-color: var(--border-default) !important;
+  color: var(--ink-tertiary) !important;
+  transition:
+    opacity 120ms var(--motion-ease-out),
+    color 100ms var(--motion-ease-out) !important;
+}
+.navis-sonner-toast:hover .navis-sonner-close,
+.navis-sonner-toast:focus-within .navis-sonner-close,
+.navis-sonner-toast[data-type="error"] .navis-sonner-close {
+  opacity: 1;
+}

@@ -31,6 +31,7 @@ import {
   Table2,
   X,
 } from "lucide-react";
+import { isProdCluster } from "../../lib/k8sTheme";
 import { cn } from "../../lib/utils";
 import { useAppStore } from "../../store/useAppStore";
 import {
@@ -39,6 +40,7 @@ import {
   useK8sStore,
 } from "../../store/useK8sStore";
 import { Button, ConfirmDialog } from "../ui";
+import { NavisIcon } from "../ui/NavisIcon";
 import { ClusterCatalog } from "./ClusterCatalog";
 import { ClusterOverview } from "./ClusterOverview";
 import { ClusterSelector } from "./ClusterSelector";
@@ -71,18 +73,18 @@ const K8sPanelActionsContext = createContext<
 function getMainTabIcon(tab: K8sMainTab) {
   switch (tab.type) {
     case "catalog":
-      return <FolderCog className="size-3.5 shrink-0" />;
+      return <NavisIcon icon={FolderCog} scale="sm" />;
     case "overview":
-      return <LayoutDashboard className="size-3.5 shrink-0" />;
+      return <NavisIcon icon={LayoutDashboard} scale="sm" />;
     case "resources":
-      return <Table2 className="size-3.5 shrink-0" />;
+      return <NavisIcon icon={Table2} scale="sm" />;
     case "port-forwards":
-      return <Network className="size-3.5 shrink-0" />;
+      return <NavisIcon icon={Network} scale="sm" />;
     case "helm-releases":
     case "helm-charts":
-      return <Package className="size-3.5 shrink-0" />;
+      return <NavisIcon icon={Package} scale="sm" />;
     case "custom-resources":
-      return <Blocks className="size-3.5 shrink-0" />;
+      return <NavisIcon icon={Blocks} scale="sm" />;
     case "dock-tab":
       return null;
   }
@@ -92,6 +94,12 @@ function K8sPanelTab({ api, params }: IDockviewPanelHeaderProps<K8sPanelParams>)
   const tab = useK8sStore((s) =>
     s.mainTabs.find((t) => t.id === params.tabId),
   );
+  const tabCluster = useK8sStore((s) =>
+    tab?.clusterId
+      ? s.clusters.find((c) => c.id === tab.clusterId)
+      : undefined,
+  );
+  const isProdTab = isProdCluster(tabCluster);
   const dockTab = useK8sStore((s) =>
     tab?.dockTabId
       ? s.dockTabs.find((d) => d.id === tab.dockTabId)
@@ -152,8 +160,10 @@ function K8sPanelTab({ api, params }: IDockviewPanelHeaderProps<K8sPanelParams>)
     >
       {isActive && (
         <span
-          className="absolute right-0 bottom-0 left-0 h-[1.5px]"
-          style={{ backgroundColor: "var(--text-secondary)" }}
+          className="absolute right-0 bottom-0 left-0 h-[2px]"
+          style={{
+            backgroundColor: isProdTab ? "var(--sem-danger)" : "var(--ws-k8s)",
+          }}
         />
       )}
 
@@ -176,7 +186,7 @@ function K8sPanelTab({ api, params }: IDockviewPanelHeaderProps<K8sPanelParams>)
         <span
           data-testid={`main-dock-tab-dirty-${dockTab.id}`}
           className="size-1.5 shrink-0 rounded-full"
-          style={{ backgroundColor: "var(--warning)" }}
+          style={{ backgroundColor: "var(--sem-warning)" }}
           title="存在未保存修改"
           aria-label="存在未保存修改"
         />
@@ -193,7 +203,7 @@ function K8sPanelTab({ api, params }: IDockviewPanelHeaderProps<K8sPanelParams>)
           title="Dock to Bottom"
           aria-label={`Dock ${title} to Bottom`}
         >
-          <ArrowDownLeft className="size-3" />
+          <NavisIcon icon={ArrowDownLeft} scale="xs" />
         </button>
       )}
 
@@ -204,7 +214,7 @@ function K8sPanelTab({ api, params }: IDockviewPanelHeaderProps<K8sPanelParams>)
         title="关闭标签"
         aria-label={`关闭 ${title}`}
       >
-        <X className="size-3" />
+        <NavisIcon icon={X} scale="xs" />
       </button>
     </div>
   );
@@ -263,7 +273,7 @@ function K8sGroupHeaderActions({
         title="向右分屏 (Ctrl/Cmd+\)"
         aria-label="向右分屏"
       >
-        <Columns2 className="size-3.5" />
+        <NavisIcon icon={Columns2} scale="sm" />
       </button>
     </div>
   );
@@ -460,6 +470,8 @@ export function K8sWorkspace({ className }: K8sWorkspaceProps) {
   const theme = useAppStore((s) => s.theme);
   const activeView = useAppStore((s) => s.activeView);
   const activeRailView = useK8sStore((s) => s.activeRailView);
+  const clusters = useK8sStore((s) => s.clusters);
+  const activeClusterId = useK8sStore((s) => s.activeClusterId);
   const mainTabs = useK8sStore((s) => s.mainTabs);
   const activeMainTabId = useK8sStore((s) => s.activeMainTabId);
   const bootstrapK8s = useK8sStore((s) => s.bootstrapK8s);
@@ -676,8 +688,18 @@ export function K8sWorkspace({ className }: K8sWorkspaceProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeView, activeRailView, requestClosePanel]);
 
+  const activeCluster = useMemo(
+    () => clusters.find((c) => c.id === activeClusterId) ?? null,
+    [clusters, activeClusterId],
+  );
+  const isActiveProdCluster =
+    activeRailView === "cluster" && isProdCluster(activeCluster);
+
   return (
     <div
+      data-testid="k8s-workspace"
+      data-density="compact"
+      data-prod-cluster={isActiveProdCluster ? "true" : undefined}
       data-keyboard-shortcut-scope="k8s-main-view"
       className={cn(
         "flex h-full min-h-0 flex-1 flex-col overflow-hidden outline-none",
@@ -685,24 +707,34 @@ export function K8sWorkspace({ className }: K8sWorkspaceProps) {
       )}
       style={{
         backgroundColor: "var(--bg-canvas)",
-        // Override dockview variables to match Navis solid tokens (zero backdrop-filter)
+        // Override dockview variables to match Navis solid mineral tokens (opaque surface, no glass blur)
         ["--dv-background-color" as string]: "var(--bg-canvas)",
         ["--dv-group-view-background-color" as string]: "var(--bg-canvas)",
+        ["--dv-tabs-and-actions-container-height" as string]: "32px",
         ["--dv-tabs-and-actions-container-background-color" as string]:
-          "var(--bg-elevated)",
+          "var(--bg-surface-1)",
         ["--dv-activegroup-visiblepanel-tab-background-color" as string]:
           "var(--bg-canvas)",
         ["--dv-activegroup-hiddenpanel-tab-background-color" as string]:
-          "var(--bg-elevated)",
+          "var(--bg-surface-1)",
         ["--dv-inactivegroup-visiblepanel-tab-background-color" as string]:
           "var(--bg-canvas)",
         ["--dv-inactivegroup-hiddenpanel-tab-background-color" as string]:
-          "var(--bg-elevated)",
-        ["--dv-tab-divider-color" as string]: "var(--border-subtle)",
-        ["--dv-separator-border" as string]: "var(--border-subtle)",
+          "var(--bg-surface-1)",
+        ["--dv-tab-divider-color" as string]: "var(--border-hairline)",
+        ["--dv-separator-border" as string]: "var(--border-hairline)",
         ["--dv-active-sash-color" as string]: "var(--accent)",
       }}
     >
+      {/* PROD cluster 2px safety danger hairline indicator */}
+      {isActiveProdCluster && (
+        <div
+          data-testid="k8s-prod-hairline"
+          aria-hidden="true"
+          className="h-[2px] w-full shrink-0"
+          style={{ backgroundColor: "var(--sem-danger)" }}
+        />
+      )}
       {activeRailView === "home" && (
         <ClusterCatalog className="min-h-0 flex-1" />
       )}

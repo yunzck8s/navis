@@ -115,16 +115,16 @@ export const MODEL_CATALOG: Record<string, CatalogEntry> = {
   "MiniMax-M4": {
     displayName: "MiniMax M4",
     maxContextSize: 1_000_000,
-    supportedEfforts: ["off", "low", "med", "high"],
+    supportedEfforts: ["low", "med", "high"],
     defaultEffort: "med",
     capabilities: ["thinking", "tools", "vision", "coding"],
   },
   "MiniMax-M4-highspeed": {
     displayName: "MiniMax M4 Highspeed",
     maxContextSize: 1_000_000,
-    supportedEfforts: ["off", "low", "med"],
+    supportedEfforts: ["low", "med"],
     defaultEffort: "low",
-    capabilities: ["tools", "fast", "coding"],
+    capabilities: ["thinking", "tools", "fast", "coding"],
   },
   "MiniMax-M3.1-Flash": {
     displayName: "MiniMax M3.1 Flash",
