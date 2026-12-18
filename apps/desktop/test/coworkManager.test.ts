@@ -101,6 +101,19 @@ describe("CoworkManager session lifecycle, agentRuntimeWorker bridge, host RPCs 
       expect(uploaded).toHaveLength(1);
       expect(uploaded[0].name).toBe("notes.txt");
 
+      const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      const image = { sessionId: session.id, name: "image.png", mimeType: "image/png", dataBase64: png };
+      await mgr.uploadPastedFile(image);
+      expect((await mgr.uploadPastedFile(image)).name).toBe("image-2.png");
+      expect(mgr.readUploadedImage(session.id, "image.png").data.toString("base64")).toBe(png);
+      for (const name of ["../image.png", "notes.txt", ".context/file.png", "unknown.png"]) {
+        expect(() => mgr.readUploadedImage(session.id, name)).toThrow();
+      }
+      await expect(mgr.uploadPastedFile({ ...image, dataBase64: "dGV4dA==" })).rejects.toThrow(/格式/);
+      await mgr.removeUploadedFile({ sessionId: session.id, filename: "image.png" });
+      await mgr.removeUploadedFile({ sessionId: session.id, filename: "image-2.png" });
+      expect(() => mgr.readUploadedImage(session.id, "image.png")).toThrow();
+
       const removal = { sessionId: session.id, filename: "notes.txt" };
       const target = path.join(session.workspaceDir, "uploads", removal.filename);
       await expect(

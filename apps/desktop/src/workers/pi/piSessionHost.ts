@@ -1,3 +1,5 @@
+import { imageMimeType, MAX_IMAGE_BYTES } from "../../shared/imageAttachments.js";
+import { detectMagicImageMimeType } from "../../shared/imageSignature.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -111,14 +113,6 @@ import type { WebFetchTransportGet } from "./webFetch.js";
 const MAX_MULTIMODAL_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_AGENTS_FILE_BYTES = 32 * 1024;
 const AGENTS_CANDIDATE_FILENAMES = ["AGENTS.md", "CLAUDE.md"] as const;
-
-const IMAGE_MEDIA_TYPES: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-};
 
 interface ManagedSessionState {
   sessionId: string;
@@ -400,6 +394,7 @@ export class PiManagedSession {
   private sessionInitEmitted = false;
   private unsubscribeSessionEvents: (() => void) | null = null;
   private readyChain: Promise<void> = Promise.resolve();
+  private pendingModelEndpoint?: LeasedModelEndpoint;
 
   constructor(hostOpts: PiSessionHostOptions) {
     this.hostOpts = hostOpts;
@@ -452,11 +447,14 @@ export class PiManagedSession {
     return next;
   }
 
-  private async waitForReady(signal?: AbortSignal): Promise<void> {
-    while (!signal?.aborted) {
+  private async waitForReady(requireModel = false): Promise<void> {
+    while (true) {
       const pending = this.readyChain;
       await pending;
-      if (this.readyChain === pending) break;
+      if (this.readyChain !== pending) continue;
+      // A failed switch must not silently send a new prompt to the old model.
+      if (!requireModel || !this.pendingModelEndpoint) return;
+      await this.updateModel(this.pendingModelEndpoint);
     }
   }
 
@@ -1055,7 +1053,10 @@ export class PiManagedSession {
         }
         this.emit(ev as CoworkEvent);
       },
-      resolveQueuedAttachments: (attachments) => this.prepareUserAttachments(attachments),
+      resolveQueuedAttachments: async (attachments) => {
+        await this.waitForReady(true);
+        return this.prepareUserAttachments(attachments);
+      },
     });
   }
 
@@ -1168,8 +1169,7 @@ export class PiManagedSession {
         this.operations.updateMounts(this.state.mounts, this.state.hideGlobs);
       }
       if (this.modelManager && this.session) {
-        const model = await this.resolveModelForEndpoint(this.state.endpoint);
-        await this.session.setModel(model);
+        await this.applyModelEndpoint(msg.endpoint);
         this.session.setThinkingLevel(
           mapNavisThinkingEffortToPiLevel(
             this.state.thinkingEnabled,
@@ -1203,7 +1203,10 @@ export class PiManagedSession {
     });
   }
 
-  private async prepareUserAttachments(attachments?: string[]): Promise<{
+  private async prepareUserAttachments(
+    attachments?: string[],
+    endpoint = this.state.endpoint,
+  ): Promise<{
     note: string;
     images?: ImageContent[];
   }> {
@@ -1217,28 +1220,25 @@ export class PiManagedSession {
     for (const name of attachments) {
       const baseName = path.basename(name);
       const ext = path.extname(baseName).toLowerCase();
-      const imageMime = IMAGE_MEDIA_TYPES[ext];
+      const imageMime = imageMimeType(baseName);
       const isPdf = ext === ".pdf";
 
       if (imageMime && !/[/\\:]/.test(name)) {
-        try {
-          const buf = native.readSafeFile(
-            this.state.workspaceDir,
-            path.join("uploads", baseName),
-            MAX_MULTIMODAL_ATTACHMENT_BYTES,
-          );
-          if (buf.byteLength > 0) {
-            images.push({
-              type: "image",
-              data: buf.toString("base64"),
-              mimeType: imageMime,
-            });
-            textNotes.push(`${baseName} (image attached)`);
-            continue;
-          }
-        } catch {
-          // Fall through to text note
+        const caps = endpoint.modelSpec?.capabilities;
+        if (caps && !caps.includes("vision")) {
+          throw new Error("当前模型不支持图片，请切换到视觉模型。");
         }
+        const buf = native.readSafeFile(
+          this.state.workspaceDir,
+          path.join("uploads", baseName),
+          MAX_IMAGE_BYTES,
+        );
+        if (detectMagicImageMimeType(buf) !== imageMime) {
+          throw new Error(`图片无法读取或格式不匹配：${baseName}`);
+        }
+        images.push({ type: "image", data: buf.toString("base64"), mimeType: imageMime });
+        textNotes.push(`${baseName} (image attached)`);
+        continue;
       } else if (isPdf && !/[/\\:]/.test(name)) {
         try {
           const buf = native.readSafeFile(
@@ -1379,7 +1379,7 @@ export class PiManagedSession {
     if (this.running) {
       await this.interrupt();
     }
-    await this.waitForReady();
+    await this.waitForReady(true);
     if (!this.session || !this.state) {
       throw new Error(
         `PiManagedSession for ${msg.sessionId} received send_message before initialization`,
@@ -1478,7 +1478,7 @@ export class PiManagedSession {
   async regenerateTurn(
     msg: Extract<AgentWorkerInboundMessage, { type: "regenerate_turn" }>,
   ): Promise<void> {
-    await this.waitForReady();
+    await this.waitForReady(true);
     if (!this.session || !this.state || this.running) {
       throw new Error("Session unavailable for regenerate_turn");
     }
@@ -1490,17 +1490,8 @@ export class PiManagedSession {
 
     const promptText =
       msg.history.at(-1)?.text ?? this.extractUserEntryText(targetUserEntryId);
-    const { note, images } = await this.prepareUserAttachments(
-      msg.history.at(-1)?.attachments,
-    );
-
-    const prevModel = this.session.model;
-    const prevThinking = this.session.thinkingLevel;
-    let appliedOverride = false;
-
-    if (msg.profileId || msg.model || msg.effort || msg.thinkingEffort !== undefined) {
-      if (msg.profileId || msg.model) {
-        const tempEndpoint = await this.bridge.acquireModelLease(
+    const tempEndpoint = msg.profileId || msg.model
+      ? await this.bridge.acquireModelLease(
           this.state.sessionId,
           msg.profileId ?? this.state.endpoint.profileId,
           {
@@ -1508,7 +1499,19 @@ export class PiManagedSession {
             taskScope: this.state.sessionId,
             readOnly: this.state.readOnlySession,
           },
-        );
+        )
+      : undefined;
+    const { note, images } = await this.prepareUserAttachments(
+      msg.history.at(-1)?.attachments,
+      tempEndpoint,
+    );
+
+    const prevModel = this.session.model;
+    const prevThinking = this.session.thinkingLevel;
+    let appliedOverride = false;
+
+    if (tempEndpoint || msg.effort || msg.thinkingEffort !== undefined) {
+      if (tempEndpoint) {
         const tempModel = await this.resolveModelForEndpoint(tempEndpoint);
         await this.session.setModel(tempModel);
         appliedOverride = true;
@@ -1587,7 +1590,7 @@ export class PiManagedSession {
   async editAndResend(
     msg: Extract<AgentWorkerInboundMessage, { type: "edit_and_resend" }>,
   ): Promise<void> {
-    await this.waitForReady();
+    await this.waitForReady(true);
     if (!this.session || !this.state || this.running) {
       throw new Error("Session unavailable for edit_and_resend");
     }
@@ -1669,7 +1672,7 @@ export class PiManagedSession {
   async steerMessage(
     msg: Extract<AgentWorkerInboundMessage, { type: "steer_message" }>,
   ): Promise<{ delivered: boolean }> {
-    await this.waitForReady();
+    await this.waitForReady(true);
     if (!this.session || !this.running) {
       return { delivered: false };
     }
@@ -1708,12 +1711,15 @@ export class PiManagedSession {
 
   async updateModel(endpoint: LeasedModelEndpoint): Promise<void> {
     if (!this.state) return;
+    return this.enqueueReady(() => this.applyModelEndpoint(endpoint));
+  }
+
+  private async applyModelEndpoint(endpoint: LeasedModelEndpoint): Promise<void> {
+    this.pendingModelEndpoint = endpoint;
+    const model = await this.resolveModelForEndpoint(endpoint);
+    await this.session.setModel(model);
     this.state.endpoint = { ...endpoint };
-    await this.waitForReady();
-    if (this.modelManager && this.session) {
-      const model = await this.resolveModelForEndpoint(endpoint);
-      await this.session.setModel(model);
-    }
+    this.pendingModelEndpoint = undefined;
   }
 
   updatePermissionMode(mode: PermissionMode): void {
@@ -2303,6 +2309,9 @@ export class PiSessionHost {
           sessionId: msg.sessionId,
           ok: res.ok,
           ...(res.errorCode ? { code: res.errorCode } : {}),
+          ...(res.errorCode === "STEER_FAILED"
+            ? { error: "引导未送达，消息已保留在队列中，请检查附件或模型后重试。" }
+            : {}),
           items: qc.getSnapshot().followUp,
         });
         return;

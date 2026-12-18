@@ -1,3 +1,4 @@
+import { enabledModelIds, resolveDefaultModel } from "../../../../../shared/modelSelection";
 import { useMemo, useState } from "react";
 import {
   Activity,
@@ -149,6 +150,14 @@ export function ModelsTab({
     );
   };
 
+  const updateSpecs = (specs: ModelCapabilitySpec[], template = false) => {
+    const ids = enabledModelIds(specs);
+    const setSpecs = template ? setTplFetchedSpecs : setEditSpecs;
+    const setModel = template ? setTplModel : setEditModel;
+    setSpecs(specs);
+    setModel((current) => resolveDefaultModel(ids, current));
+  };
+
   const openEditForm = (p: ModelProfile) => {
     setEditingId(p.id);
     setEditBaseUrl(p.baseUrl);
@@ -163,9 +172,7 @@ export function ModelsTab({
     setSavingId(p.id);
     try {
       const nextSpecs = editSpecs ?? p.modelSpecs;
-      const enabledIds = nextSpecs
-        ?.filter((s) => s.enabled !== false)
-        .map((s) => s.id);
+      const enabledIds = nextSpecs && enabledModelIds(nextSpecs);
       const nextModel = editModel.trim() || p.model;
       const nextAuthHeader = resolveAuthHeaderForProtocol(
         editProtocol,
@@ -233,10 +240,7 @@ export function ModelsTab({
       setFetchResults((prev) => ({ ...prev, [p.id]: res }));
       if (res.ok && res.models.length > 0) {
         if (editingId === p.id) {
-          setEditSpecs(res.models);
-          if (!res.models.some((m) => m.id === editModel)) {
-            setEditModel(res.models[0].id);
-          }
+          updateSpecs(res.models);
         } else {
           setExpandedSpecsId(p.id);
         }
@@ -280,10 +284,7 @@ export function ModelsTab({
       });
       setTplFetchResult(res);
       if (res.ok && res.models.length > 0) {
-        setTplFetchedSpecs(res.models);
-        if (!res.models.some((m) => m.id === tplModel)) {
-          setTplModel(res.models[0].id);
-        }
+        updateSpecs(res.models, true);
       }
     } finally {
       setTplFetching(false);
@@ -296,9 +297,7 @@ export function ModelsTab({
     setTplSaving(true);
     try {
       const specs = tplFetchedSpecs ?? selectedTemplate.modelSpecs;
-      const enabledIds = specs
-        ?.filter((s) => s.enabled !== false)
-        .map((s) => s.id);
+      const enabledIds = specs && enabledModelIds(specs);
       await saveModelProfile({
         id: selectedTemplate.id,
         name: selectedTemplate.name,
@@ -606,9 +605,7 @@ export function ModelsTab({
                           specs={specsList}
                           defaultModel={p.model}
                           onChangeSpecs={(nextSpecs) => {
-                            const enabledIds = nextSpecs
-                              .filter((s) => s.enabled !== false)
-                              .map((s) => s.id);
+                            const enabledIds = enabledModelIds(nextSpecs);
                             void saveModelProfile({
                               id: p.id,
                               name: p.name,
@@ -616,11 +613,8 @@ export function ModelsTab({
                               provider: p.provider,
                               protocol: p.protocol,
                               baseUrl: p.baseUrl,
-                              model: p.model,
-                              availableModels:
-                                enabledIds.length > 0
-                                  ? enabledIds
-                                  : p.availableModels,
+                              model: resolveDefaultModel(enabledIds, p.model),
+                              availableModels: enabledIds,
                               modelSpecs: nextSpecs,
                               authHeader: p.authHeader,
                               description: p.description,
@@ -795,7 +789,7 @@ export function ModelsTab({
                           <ModelSpecsTable
                             specs={editSpecs}
                             defaultModel={editModel}
-                            onChangeSpecs={setEditSpecs}
+                            onChangeSpecs={(specs) => updateSpecs(specs)}
                             onChangeDefaultModel={(id) => setEditModel(id)}
                           />
                         )}
@@ -1168,7 +1162,7 @@ export function ModelsTab({
                 <ModelSpecsTable
                   specs={tplFetchedSpecs}
                   defaultModel={tplModel}
-                  onChangeSpecs={setTplFetchedSpecs}
+                  onChangeSpecs={(specs) => updateSpecs(specs, true)}
                   onChangeDefaultModel={(id) => setTplModel(id)}
                 />
               )}

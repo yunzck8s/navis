@@ -181,6 +181,61 @@ describe("SshWsClient", () => {
     client.disconnect();
   });
 
+  it.each(["closing", "idle through renewal"])(
+    "isolates fresh hosts when the shared socket is %s after PTY exit",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const client = new SshWsClient();
+      try {
+        const open = (hostId: string, onExit = vi.fn(), onOut = vi.fn()) =>
+          client.openPty({ hostId, cols: 80, rows: 24 }, { onOut, onExit });
+        const first = open("a");
+        await vi.advanceTimersByTimeAsync(0);
+        const old = MockWebSocket.instances[0];
+        old.triggerOpen();
+        old.triggerMessage({ op: "pty.exit", reqId: first.reqId, exitCode: 0 });
+        await vi.advanceTimersByTimeAsync(0);
+        if (scenario === "closing") {
+          old.readyState = MockWebSocket.CLOSING;
+        } else {
+          // No subscribers when the five-minute lease reaches its renewal time.
+          await vi.advanceTimersByTimeAsync(241_000);
+        }
+
+        const onExitB = vi.fn();
+        const onExitC = vi.fn();
+        const onOutC = vi.fn();
+        const b = open("b", onExitB);
+        const c = open("c", onExitC, onOutC);
+        if (scenario === "idle through renewal") {
+          await vi.advanceTimersByTimeAsync(59_000);
+        }
+        old.close();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(onExitB).not.toHaveBeenCalled();
+        expect(onExitC).not.toHaveBeenCalled();
+        const next = MockWebSocket.instances[1];
+        next.triggerOpen();
+        expect(next.sentFrames.map((raw) => JSON.parse(raw).reqId)).toEqual([
+          b.reqId,
+          c.reqId,
+        ]);
+        next.triggerMessage({ op: "pty.exit", reqId: b.reqId, exitCode: 0 });
+        expect(onExitB).toHaveBeenCalledTimes(1);
+        expect(onExitC).not.toHaveBeenCalled();
+        next.triggerMessage({
+          op: "pty.out",
+          reqId: c.reqId,
+          dataBase64: "bHMK",
+        });
+        expect(onOutC).toHaveBeenCalledWith("bHMK");
+      } finally {
+        client.disconnect();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("proactively renews stream lease in-band via auth.refresh without dropping PTY", async () => {
     vi.useFakeTimers();
     try {

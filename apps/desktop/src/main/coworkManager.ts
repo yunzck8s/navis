@@ -1,3 +1,6 @@
+import { resolveProfileModel } from "../shared/modelSelection.js";
+import { imageMimeType, uniqueImageName, MAX_IMAGE_BYTES, IMAGE_SIZE_ERROR } from "../shared/imageAttachments.js";
+import { detectMagicImageMimeType } from "../shared/imageSignature.js";
 import { fallbackTitle, isPlaceholderTitle } from "../shared/sessionTitle.js";
 import { validateAndNormalizeChannelBDecisionAtIpcBoundary } from "../shared/channelBApprovalValidation.js";
 import { findPendingApprovalForResolution } from "../shared/approvalResolution.js";
@@ -76,6 +79,7 @@ import {
   type ModelLeaseClientLike,
 } from "./modelPresets.js";
 import { getNativeBridge } from "./nativeBridge.js";
+import { enrichModelSpec } from "./modelCatalog.js";
 import type {
   LeaseScopeOptions,
   McpApprovalDecidedEvent,
@@ -263,11 +267,6 @@ const MIME_BY_EXT: Record<string, string> = {
   ".sh": "text/x-shellscript",
   ".sql": "text/x-sql",
   ".log": "text/plain",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
   ".svg": "image/svg+xml",
   ".pdf": "application/pdf",
   ".docx":
@@ -276,9 +275,18 @@ const MIME_BY_EXT: Record<string, string> = {
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 };
 
+function validateUploadedImage(name: string, content: Buffer) {
+  const type = imageMimeType(name);
+  if (!type) return;
+  if (content.byteLength > MAX_IMAGE_BYTES) throw new Error(IMAGE_SIZE_ERROR);
+  if (detectMagicImageMimeType(content) !== type) {
+    throw new Error("图片内容与文件格式不匹配，请检查文件");
+  }
+}
+
 function guessMimeType(fileName: string): string {
   const ext = path.extname(fileName).toLowerCase();
-  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+  return imageMimeType(fileName) ?? MIME_BY_EXT[ext] ?? "application/octet-stream";
 }
 
 function isTextMime(mime: string): boolean {
@@ -313,7 +321,7 @@ export class CoworkManager {
   private readonly readOnlySessions = new Set<string>();
   private readonly activeAgentSessions = new Map<
     string,
-    { executionMode: ExecutionMode; profileId: string }
+    { executionMode: ExecutionMode; profileId: string; vision?: boolean }
   >();
   private readonly issuingChildLeases = new Map<string, Set<Promise<unknown>>>();
   /** R21: Issuer-owned registry of every issued model & MCP lease token keyed by `taskScope`. */
@@ -986,7 +994,7 @@ export class CoworkManager {
     const priorTimeline = session.timeline.slice();
     const now = new Date().toISOString();
     const autoTitle = !priorTimeline.some((entry) => entry.kind === "user") && isPlaceholderTitle(session.title);
-    if (autoTitle) session.title = fallbackTitle(req.text);
+    if (autoTitle) session.title = fallbackTitle(req.text, req.attachments);
 
     const userEntry: TimelineEntry = {
       id: req.entryId ?? `msg-${randomUUID().slice(0, 8)}`,
@@ -1067,6 +1075,13 @@ export class CoworkManager {
       session.status = "idle";
       this.persistSession(session);
       return { ok: false, error: NO_CONFIGURED_MODEL_MESSAGE };
+    }
+
+    const model = resolveProfileModel(profile, session.model);
+    const active = this.activeAgentSessions.get(session.id);
+    const vision = profile.modelSpecs?.find((s) => s.id === model)?.capabilities?.includes("vision");
+    if (model && (model !== session.model || (active && vision !== undefined && active.vision !== vision))) {
+      await this.setModel({ sessionId: session.id, profileId: profile.id, model });
     }
 
     if (!this.deps.agentWorker || this.agentExited) {
@@ -1168,6 +1183,23 @@ export class CoworkManager {
       : session.timeline.findIndex((e) => e.id === entryId);
     const target = session.timeline[targetIdx];
     if (target?.kind !== "user") throw new Error("未找到指定的用户消息");
+
+    // Check the actual retry model and files before replacing the original reply.
+    const attachments = "text" in req ? req.attachments : target.attachments;
+    const images = attachments?.filter(imageMimeType);
+    if (images?.length) {
+      const override = "text" in req ? undefined : req;
+      const profiles = await this.deps.opsDaemon.listProfiles();
+      const profile = profiles.find((p) => p.id === (override?.profileId || session.profileId));
+      if (!profile) throw new Error("未找到重试模型配置");
+      const model = override?.model?.trim() ||
+        resolveProfileModel(profile, override?.profileId ? undefined : session.model);
+      const spec = profile.modelSpecs?.find((s) => s.id === model) ?? enrichModelSpec(model);
+      if (spec.capabilities && !spec.capabilities.includes("vision")) {
+        throw new Error("当前模型不支持图片，请切换到视觉模型。");
+      }
+      for (const name of images) this.readUploadedImage(session.id, name);
+    }
 
     const { thinkingEnabled, thinkingEffort, thinkingChanged } =
       this.applyTurnThinking(session, req);
@@ -1833,6 +1865,20 @@ export class CoworkManager {
         : source.timeline
     ).map((entry) => JSON.parse(JSON.stringify(entry)) as TimelineEntry);
 
+    const imageNames = new Set(forkedTimeline.flatMap((entry) =>
+      entry.kind === "user" ? entry.attachments?.filter(imageMimeType) ?? [] : [],
+    ));
+    const forkedUploads = source.uploads.filter((file) => imageNames.has(file.relativePath));
+    try {
+      for (const file of forkedUploads) {
+        const { data } = this.readUploadedImage(source.id, file.relativePath);
+        this.native.writeSafeFile(path.join(targetWorkspaceDir, "uploads"), file.relativePath, data, true);
+      }
+    } catch (err) {
+      cleanupTargetDir();
+      return { ok: false, code: "FORK_FAILED", error: err instanceof Error ? err.message : String(err) };
+    }
+
     const forkedMounts: FolderMount[] = source.mounts.map((mount) => ({
       ...mount,
       vmPath: buildVmMountPath(targetSessionId, mount.name),
@@ -1857,7 +1903,7 @@ export class CoworkManager {
       mountCount: forkedMounts.filter((m) => m.mode !== "off").length,
       outputCount: 0,
       workspaceDir: targetWorkspaceDir,
-      uploads: [],
+      uploads: forkedUploads.map((file) => ({ ...file })),
       mounts: forkedMounts,
       outputs: [],
       timeline: forkedTimeline,
@@ -1942,6 +1988,7 @@ export class CoworkManager {
             );
           }
           active.profileId = profile.id;
+          active.vision = acquired.endpoint.modelSpec?.capabilities?.includes("vision");
           this.deps.agentWorker.postMessage({
             type: "update_model",
             sessionId: session.id,
@@ -2230,8 +2277,12 @@ export class CoworkManager {
       if (!fs.existsSync(srcPath) || !fs.statSync(srcPath).isFile()) {
         continue;
       }
-      const baseName = path.basename(srcPath).replace(/[<>:"/\\|?*]/g, "_");
+      const baseName = uniqueImageName(path.basename(srcPath).replace(/[<>:"/\\|?*]/g, "_"), session.uploads);
+      if (imageMimeType(baseName) && fs.statSync(srcPath).size > MAX_IMAGE_BYTES) {
+        throw new Error(IMAGE_SIZE_ERROR);
+      }
       const content = fs.readFileSync(srcPath);
+      validateUploadedImage(baseName, content);
       this.native.writeSafeFile(uploadsDir, baseName, content, true);
 
       const mimeType = guessMimeType(baseName);
@@ -2284,10 +2335,12 @@ export class CoworkManager {
     const session = this.sessions.get(req.sessionId);
     if (!session) throw new Error(`未找到会话：${req.sessionId}`);
 
-    const cleanBase =
+    const cleanBase = uniqueImageName(
       path.basename(req.name).replace(/[<>:"/\\|?*]/g, "_").trim() ||
-      `paste-${Date.now()}.png`;
+      `paste-${Date.now()}.png`, session.uploads,
+    );
     const buf = Buffer.from(req.dataBase64, "base64");
+    validateUploadedImage(cleanBase, buf);
     const MAX_PASTE_BYTES = 20 * 1024 * 1024;
     if (buf.byteLength === 0 || buf.byteLength > MAX_PASTE_BYTES) {
       throw new Error("粘贴文件大小超出允许范围（最大 20 MiB）");
@@ -2328,6 +2381,20 @@ export class CoworkManager {
       session.outputCount = outputs.length;
     }
     return outputs;
+  }
+
+  readUploadedImage(sessionId: string, name: string) {
+    const session = this.sessions.get(sessionId);
+    const mimeType = imageMimeType(name);
+    if (!session || !mimeType || /[/\\:\0]/.test(name) ||
+        !session.uploads.some((file) => file.relativePath === name)) {
+      throw new Error("不可访问该图片");
+    }
+    const data = this.native.readSafeFile(
+      session.workspaceDir, path.join("uploads", name), MAX_IMAGE_BYTES,
+    );
+    validateUploadedImage(name, data);
+    return { data, mimeType };
   }
 
   resolveSafeOutputFilePath(sessionId: string, relativePath: string): string {
@@ -4335,6 +4402,7 @@ export class CoworkManager {
       this.activeAgentSessions.set(session.id, {
         executionMode,
         profileId: acquired.profile.id,
+        vision: acquired.endpoint.modelSpec?.capabilities?.includes("vision"),
       });
       return { ok: true };
     } catch (err) {

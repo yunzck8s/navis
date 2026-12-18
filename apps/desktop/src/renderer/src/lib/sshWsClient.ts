@@ -9,6 +9,8 @@ import type {
 } from "@navis/ipc-contract";
 import { getNavisApi } from "./navisClient";
 
+const LEASE_REFRESH_LEAD_MS = 60_000;
+
 export type SshWsConnectionState =
   | "disconnected"
   | "connecting"
@@ -276,6 +278,26 @@ export class SshWsClient {
     return Boolean(scopedId && scopedId !== hostId);
   }
 
+  // Retire a closing socket before registering new PTYs. Otherwise a late
+  // onclose can clear their queued pty.open frames while we await a new lease.
+  private retireStaleSocket(): void {
+    const socket = this.ws;
+    if (!socket || this.connectionState !== "connected") return;
+    // The renewal timer skips sockets that were idle when it fired.
+    const idleNearExpiry =
+      !this.hasActiveSubscriptions() &&
+      this.currentLease &&
+      Date.parse(this.currentLease.expiresAt) <=
+        Date.now() + LEASE_REFRESH_LEAD_MS;
+    if (socket.readyState === WebSocket.OPEN && !idleNearExpiry) return;
+
+    this.ws = null;
+    this.clearLeaseRefreshTimer();
+    this.clearPendingAuthRefreshes(false);
+    this.detachAndCloseSocket(socket, 1000, "retire_stale_socket");
+    this.notifyAndClearPtySessions("SSH 数据通道已断开");
+  }
+
   private detachAndCloseSocket(
     socket: WebSocket | null,
     code: number,
@@ -316,6 +338,7 @@ export class SshWsClient {
   }
 
   async ensureConnected(hostId?: string): Promise<void> {
+    this.retireStaleSocket();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       if (!this.needsScopeUpgrade(hostId)) {
         return;
@@ -428,7 +451,10 @@ export class SshWsClient {
     const expiresMs = Date.parse(lease.expiresAt);
     if (!Number.isFinite(expiresMs)) return;
     // Proactively renew 60s prior to expiry (minimum 5s).
-    const delayMs = Math.max(5_000, expiresMs - Date.now() - 60_000);
+    const delayMs = Math.max(
+      5_000,
+      expiresMs - Date.now() - LEASE_REFRESH_LEAD_MS,
+    );
     this.leaseRefreshTimer = setTimeout(() => {
       void this.refreshLeaseConnection();
     }, delayMs);
@@ -489,7 +515,11 @@ export class SshWsClient {
       }
     }
 
-    if (this.intentionallyClosed || !this.hasActiveSubscriptions()) {
+    if (
+      this.ws !== activeWs ||
+      this.intentionallyClosed ||
+      !this.hasActiveSubscriptions()
+    ) {
       return;
     }
 
@@ -826,6 +856,7 @@ export class SshWsClient {
   }
 
   openPty(options: SshPtyOpenOptions, handlers: SshPtyHandlers): SshPtyHandle {
+    this.retireStaleSocket();
     const reqId = this.nextReqId("pty");
     this.ptySessions.set(reqId, { reqId, options, handlers });
 
@@ -881,6 +912,7 @@ export class SshWsClient {
     options: SshMonitorSubscribeOptions,
     handlers: SshMonitorHandlers,
   ): SshSubscriptionHandle {
+    this.retireStaleSocket();
     const reqId = this.nextReqId("mon");
     this.monitorSubs.set(reqId, { reqId, options, handlers });
 
@@ -923,6 +955,7 @@ export class SshWsClient {
     hostId: string | undefined,
     handlers: SshTransferHandlers,
   ): SshSubscriptionHandle {
+    this.retireStaleSocket();
     const reqId = this.nextReqId("tx");
     this.transferSubs.set(reqId, { reqId, hostId, handlers });
 

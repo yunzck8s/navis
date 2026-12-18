@@ -100,6 +100,7 @@ export function ModelSpecsTable({
   const [newModelId, setNewModelId] = useState("");
   const [newCtxText, setNewCtxText] = useState("256K");
 
+  const enabledCount = specs.filter((spec) => spec.enabled !== false).length;
   const handleToggleEnabled = (id: string) => {
     if (readOnly || !onChangeSpecs) return;
     onChangeSpecs(
@@ -294,6 +295,7 @@ export function ModelSpecsTable({
           <tbody>
             {specs.map((spec) => {
               const isEnabled = spec.enabled !== false;
+              const lastEnabled = isEnabled && enabledCount === 1;
               const isDefault = spec.id === defaultModel;
               const efforts = spec.supportedEfforts ?? ["off", "low", "med", "high"];
               const caps = spec.capabilities ?? ["tools"];
@@ -312,7 +314,8 @@ export function ModelSpecsTable({
                     <input
                       type="checkbox"
                       checked={isEnabled}
-                      disabled={readOnly}
+                      disabled={readOnly || lastEnabled}
+                      title={lastEnabled ? "至少保留一个启用的模型" : undefined}
                       onChange={() => handleToggleEnabled(spec.id)}
                       aria-label={`启用 ${spec.id}`}
                       className="size-3.5 cursor-pointer accent-[var(--accent)]"
@@ -381,7 +384,7 @@ export function ModelSpecsTable({
 
                   <td className="py-2.5 pr-3 align-middle whitespace-nowrap">
                     <div className="flex items-center gap-1">
-                      {caps.map((cap) => (
+                      {caps.filter((cap) => readOnly || cap !== "vision").map((cap) => (
                         <span
                           key={cap}
                           className="rounded px-1.5 py-0.5 text-[10.5px]"
@@ -393,6 +396,25 @@ export function ModelSpecsTable({
                           {CAPABILITY_LABELS_ZH[cap] ?? cap}
                         </span>
                       ))}
+                      {!readOnly && onChangeSpecs && (
+                        <button
+                          type="button"
+                          aria-label={`${spec.id} 视觉`}
+                          aria-pressed={caps.includes("vision")}
+                          title="切换图片输入支持，请确认模型具备视觉能力"
+                          className="rounded border border-dashed px-1.5 py-0.5 text-[10.5px] aria-pressed:border-solid aria-pressed:text-[var(--accent)]"
+                          onClick={() => onChangeSpecs(specs.map((item) =>
+                            item.id !== spec.id ? item : {
+                              ...item,
+                              capabilities: caps.includes("vision")
+                                ? caps.filter((cap) => cap !== "vision")
+                                : [...caps, "vision"],
+                            },
+                          ))}
+                        >
+                          {caps.includes("vision") ? "视觉 ✓" : "+ 视觉"}
+                        </button>
+                      )}
                     </div>
                   </td>
 
@@ -400,7 +422,7 @@ export function ModelSpecsTable({
                     <div className="inline-flex items-center gap-1">
                       <button
                         type="button"
-                        disabled={!onChangeDefaultModel}
+                        disabled={!onChangeDefaultModel || !isEnabled}
                         onClick={() => onChangeDefaultModel?.(spec.id)}
                         title={isDefault ? "当前默认模型" : "设为默认模型"}
                         aria-label={`设 ${spec.id} 为默认模型`}
@@ -418,7 +440,8 @@ export function ModelSpecsTable({
                         <button
                           type="button"
                           onClick={() => handleDeleteRow(spec.id)}
-                          title="删除该模型行"
+                          disabled={lastEnabled}
+                          title={lastEnabled ? "至少保留一个启用的模型" : "删除该模型行"}
                           aria-label={`删除 ${spec.id}`}
                           className="rounded p-1 transition-colors hover:bg-red-500/10"
                           style={{ color: "var(--text-muted)" }}

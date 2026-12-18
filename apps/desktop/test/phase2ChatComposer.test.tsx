@@ -18,7 +18,13 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
+import { SendMessageRequestSchema } from "@navis/ipc-contract";
+import { ModelsTab } from "../src/renderer/src/components/settings/tabs/ModelsTab";
+import { getEnabledModelsForProfile } from "../src/renderer/src/lib/modelConfig";
+import { CoworkWorkspace } from "../src/renderer/src/components/CoworkWorkspace";
+import { navisToast } from "../src/renderer/src/lib/feedback/toast";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   AssistantMessageItem,
@@ -952,6 +958,87 @@ describe("Phase 2 Chat UX: Tree Branching, SessionTreePopover, DiagnosticContext
     );
     fireEvent.click(screen.getByTestId("error-compact-retry-btn"));
     expect(onCompactAndRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["删除", "启用"])("switches defaults when using the %s control on the current model", (action) => {
+    const profile = createSampleProfiles()[0];
+    const [first, second] = profile.availableModels;
+    const save = vi.fn(async () => profile);
+    const previous = useAppStore.getState().saveModelProfile;
+    useAppStore.setState({ profiles: [profile], saveModelProfile: save });
+    try {
+      render(<ModelsTab showAddProvider={false} setShowAddProvider={vi.fn()} highlightedAnchor={null} />);
+      fireEvent.click(screen.getByText("能力表 (2)"));
+      fireEvent.click(screen.getByLabelText(`${action} ${first}`));
+      expect(save).toHaveBeenCalledWith(expect.objectContaining({
+        model: second, availableModels: [second],
+      }));
+      expect(getEnabledModelsForProfile({
+        ...profile, modelSpecs: [{ id: first, enabled: false }, { id: second, enabled: true }],
+      })).toEqual([second]);
+    } finally {
+      useAppStore.setState({ saveModelProfile: previous });
+    }
+  });
+
+  it("allows empty text only with image attachments", () => {
+    const empty = { sessionId: "s", text: "" };
+    expect(SendMessageRequestSchema.safeParse(empty).success).toBe(false);
+    expect(SendMessageRequestSchema.safeParse({ ...empty, attachments: ["notes.txt"] }).success).toBe(false);
+    expect(SendMessageRequestSchema.safeParse({ ...empty, attachments: ["photo.PNG"] }).success).toBe(true);
+  });
+
+  it("keeps the image draft when the selected model does not support vision", async () => {
+    const profile = createSampleProfiles()[0];
+    profile.modelSpecs = [{ id: profile.model, enabled: true, capabilities: ["tools"] }];
+    const api = createMinimalNavisMock();
+    const error = vi.spyOn(navisToast, "error");
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+    const draftSession = useAppStore.getState().draftSession;
+    useAppStore.setState({ profiles: [profile] });
+    const { container } = render(<CoworkWorkspace />);
+    try {
+      fireEvent.change(container.querySelector('input[type="file"]')!, {
+        target: { files: [new File(["photo"], "check.jpg", { type: "image/jpeg" })] },
+      });
+      await screen.findByTestId("attachment-image-thumb-check.jpg");
+      fireEvent.click(screen.getByTestId("cowork-send-btn"));
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("当前模型不支持图片"));
+      expect(api.cowork.createSession).not.toHaveBeenCalled();
+      expect(useAppStore.getState().draftSession.uploads[0].name).toBe("check.jpg");
+    } finally {
+      cleanup();
+      useAppStore.setState({ draftSession });
+    }
+  });
+
+  it("sends two pasted screenshots without requiring text and keeps both file names", async () => {
+    const session = createTestSession({ status: "idle" });
+    const api = createMinimalNavisMock({
+      cowork: {
+        createSession: vi.fn(async () => session),
+        getSession: vi.fn(async () => session),
+        uploadPastedFile: vi.fn(async (file) => {
+          session.uploads.push(file);
+          return file;
+        }),
+      },
+    });
+    (window as unknown as { navis: NavisPreloadApi }).navis = api;
+    useAppStore.setState({ profiles: createSampleProfiles() });
+    const { container } = render(<CoworkWorkspace />);
+    const send = screen.getByTestId("cowork-send-btn");
+    expect(send).toBeDisabled();
+    fireEvent.paste(container.querySelector("textarea")!, {
+      clipboardData: { files: ["a", "b"].map((data) =>
+        new File([data], "image.png", { type: "image/png" })) },
+    });
+    await waitFor(() => expect(send).toBeEnabled());
+    expect(screen.getByTestId("attachment-image-thumb-image-2.png")).toBeInTheDocument();
+    fireEvent.click(send);
+    await waitFor(() => expect(api.cowork.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "", attachments: ["image.png", "image-2.png"] }),
+    ));
   });
 
   it("classifies and renders all 5 structured error recovery cards (auth, quota, network, context_overflow, runtime)", () => {

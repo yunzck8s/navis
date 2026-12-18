@@ -12,6 +12,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { navisToast } from "../../../lib/feedback/toast";
+import { useAppStore } from "../../../store/useAppStore";
 import { useK8sStore } from "../../../store/useK8sStore";
 import { NavisToaster } from "../../ui/NavisToaster";
 import {
@@ -152,6 +153,99 @@ afterEach(() => {
 });
 
 describe("ResourceTable", () => {
+  it.each(["before", "after", "scroll-end", "manual"])("keeps the Secrets viewport in sync across activation (%s)", (timing) => {
+    vi.useFakeTimers();
+    const previousView = useAppStore.getState().activeView;
+    const secrets = makePods(66).map((pod, i) => ({
+      ...pod,
+      uid: `secret-${i}`,
+      name: `secret-${i}`,
+      kind: "Secret",
+      gvr: "v1/secrets",
+      summary: { type: "Opaque", secretRedacted: true },
+    }));
+    const openDetail = vi.fn();
+    useAppStore.setState({ activeView: "k8s" });
+    try {
+      const { container } = render(
+        <ResourceTable
+          clusterId="cls-1"
+          gvr="v1/secrets"
+          tabId="tab-secrets"
+          title="Secrets"
+          items={secrets}
+          onRowClick={openDetail}
+        />,
+      );
+      const viewport = container.querySelector<HTMLDivElement>(".overflow-auto")!;
+      Object.defineProperty(viewport, "scrollHeight", { value: 2013 });
+      viewport.scrollTop = 810;
+      fireEvent.scroll(viewport);
+      fireEvent.click(screen.getByText("secret-40"));
+      expect(openDetail).toHaveBeenCalledWith(secrets[40]);
+      expect(screen.queryByText("secret-0")).not.toBeInTheDocument();
+
+      act(() => useAppStore.getState().setActiveView("ssh"));
+      // Put TanStack's 150 ms scroll-end read between reactivation and paint.
+      if (timing === "scroll-end") act(() => { vi.advanceTimersByTime(146); });
+      // Chromium can reset the scroll position when Dockview moves the panel.
+      if (timing === "before") viewport.scrollTop = 0;
+      act(() => useAppStore.getState().setActiveView("k8s"));
+      if (timing !== "before") viewport.scrollTop = 0;
+      if (timing === "manual") fireEvent.scroll(viewport);
+      expect(screen.getByText("66")).toBeInTheDocument();
+      act(() => { vi.advanceTimersToNextFrame(); });
+      if (timing === "manual") {
+        expect(viewport.scrollTop).toBe(0);
+      } else {
+        expect(viewport.scrollTop).toBe(810);
+        expect(screen.getByText("secret-40").closest("[data-row-uid]"))
+          .toHaveAttribute("data-active-row", "true");
+      }
+
+      viewport.scrollTop = 0;
+      fireEvent.scroll(viewport);
+      expect(screen.getByText("secret-0")).toBeInTheDocument();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+      useAppStore.setState({ activeView: previousView });
+    }
+  });
+
+  it("selects the entire filtered result, including virtualized Pods, from an independent header checkbox", () => {
+    render(
+      <ResourceTable
+        clusterId="cls-1"
+        gvr="v1/pods"
+        tabId="tab-pods"
+        title="Pods"
+        items={makePods(2500)}
+      />,
+    );
+
+    const all = screen.getByRole("checkbox", { name: "全选" });
+    // Chromium suppresses delegated click events inside disabled sort buttons.
+    expect(all.closest("button")).toBeNull();
+    const filter = screen.getByPlaceholderText("过滤名称 / 标签 (Ctrl+F)");
+    fireEvent.change(filter, { target: { value: "production" } });
+    fireEvent.click(all);
+    expect(screen.getByText("已选 1250 项")).toBeInTheDocument();
+    expect(all).toBeChecked();
+    expect(all).not.toBePartiallyChecked();
+    fireEvent.change(filter, { target: { value: "" } });
+    expect(all).toBePartiallyChecked();
+    fireEvent.click(all);
+    expect(screen.getByText("已选 2500 项")).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "选择 web-api-pod-0000" }),
+    ).toBeChecked();
+    fireEvent.click(all);
+    expect(all).not.toBeChecked();
+    expect(all).not.toBePartiallyChecked();
+    expect(screen.queryByText("批量删除")).not.toBeInTheDocument();
+  });
+
   it("virtualizes 2,500 Pods, supports live filtering, and supports bulk selection", () => {
     const pods = makePods(2500);
     const onRowClick = vi.fn();

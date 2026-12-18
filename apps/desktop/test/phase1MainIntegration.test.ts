@@ -802,6 +802,10 @@ describe("Phase 1 Track A (1.3) Main Process Integration", () => {
       protocol: "openai-chat",
       baseUrl: "http://127.0.0.1:11434/v1",
       model: "qwen2.5-coder:32b",
+      modelSpecs: [
+        { id: "qwen2.5-coder:32b", enabled: true, capabilities: ["tools"] },
+        { id: "deepseek-r1:14b", enabled: true, capabilities: ["vision"] },
+      ],
       authHeader: "none",
     });
 
@@ -1095,6 +1099,25 @@ describe("Phase 1 Track A (1.3) Main Process Integration", () => {
           timestamp: new Date().toISOString(),
         },
       });
+      const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      const upload = { sessionId: cronId, name: "screen.png", mimeType: "image/png", dataBase64: png };
+      await mgr.uploadPastedFile(upload);
+      await mgr.uploadPastedFile({ ...upload, name: "unrelated.png" });
+      const edit = { sessionId: cronId, entryId: "q-1", text: "check", attachments: ["screen.png"] };
+      const original = structuredClone(mgr.getSession(cronId)?.timeline);
+      await expect(mgr.editAndResend(edit)).rejects.toThrow("不支持图片");
+      expect(mgr.getSession(cronId)?.timeline).toEqual(original);
+      await mgr.setModel({ sessionId: cronId, profileId: "ollama-local", model: "deepseek-r1:14b" });
+      await expect(mgr.editAndResend({ ...edit, attachments: ["missing.png"] })).rejects.toThrow();
+      expect(mgr.getSession(cronId)?.timeline).toEqual(original);
+      expect((await mgr.editAndResend(edit)).ok).toBe(true);
+      workerListener?.({
+        type: "event",
+        event: { type: "turn.done", sessionId: cronId, timestamp: new Date().toISOString() },
+      });
+      await expect(mgr.regenerateTurn({
+        sessionId: cronId, model: "qwen2.5-coder:32b",
+      })).rejects.toThrow("不支持图片");
       const regenRes = await mgr.regenerateTurn({
         sessionId: cronId,
         profileId: "ollama-local",
@@ -1125,6 +1148,8 @@ describe("Phase 1 Track A (1.3) Main Process Integration", () => {
       expect(forkRes.ok).toBe(true);
       expect(forkRes.session).toBeDefined();
       const forked = forkRes.session!;
+      expect(forked.uploads.map((file) => file.name)).toEqual(["screen.png"]);
+      expect(mgr.readUploadedImage(forked.id, "screen.png").data.toString("base64")).toBe(png);
       expect(forked.id).not.toBe(cronId);
       expect(forked.workspaceDir).not.toBe(mgr.getSession(cronId)?.workspaceDir);
       expect(forked.activeLeafId).toBe("leaf-nav-99");

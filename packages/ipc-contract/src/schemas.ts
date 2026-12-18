@@ -391,11 +391,14 @@ export type SessionIdRequest = z.infer<typeof SessionIdRequestSchema>;
 export const SendMessageRequestSchema = z.object({
   entryId: z.string().min(1).max(128).optional(),
   sessionId: z.string().min(1),
-  text: z.string().min(1),
+  text: z.string(),
   attachments: z.array(z.string()).optional(),
   thinkingEnabled: z.boolean().optional(),
   thinkingEffort: ThinkingEffortLevelSchema.optional(),
-});
+}).refine((message) => Boolean(message.text.trim()) ||
+  message.attachments?.some((name) => /^[^/\\:]+\.(png|jpe?g|webp|gif)$/i.test(name)),
+  "消息需要文字或图片",
+);
 export type SendMessageRequest = z.infer<typeof SendMessageRequestSchema>;
 
 export const SetSessionModelRequestSchema = z.object({

@@ -125,9 +125,19 @@ function registerSafeNavisFileProtocol(cowork: CoworkManager): void {
         .filter(Boolean)
         .map((seg) => decodeURIComponent(seg));
 
-      // Strict containment: ONLY serve `navis-file://<sessionId>/outputs/<relativePath>`
+      if (sessionId && segments.length === 2 && segments[0] === "uploads") {
+        const image = cowork.readUploadedImage(sessionId, segments[1]);
+        return new Response(new Uint8Array(image.data), {
+          headers: {
+            "Content-Type": image.mimeType,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+
       if (!sessionId || segments.length < 2 || segments[0] !== "outputs") {
-        return new Response("Forbidden: only session outputs/ files may be served", {
+        return new Response("Forbidden path", {
           status: 403,
         });
       }

@@ -202,6 +202,34 @@ function getStartMessages(
 }
 
 describe("CoworkManager -> live navis-ops-daemon.exe R03 root session identity & leases", () => {
+  it("repairs a removed default across persistence and an already running worker", async () => {
+    const { opsDaemon, mgr, workerSent } = await bootLiveHarness();
+    const preset = (await opsDaemon.listProfiles()).find((p) => p.id === "deepseek")!;
+    const profile = await opsDaemon.saveProfile({
+      ...preset, apiKey: "test-local", model: "first",
+      modelSpecs: ["first", "second", "third"].map((id) => ({ id, enabled: true })),
+    });
+    const session = await mgr.createSession({ profileId: profile.id });
+    await mgr.sendMessage({ sessionId: session.id, text: "before" });
+    expect(getStartMessages(workerSent, session.id)[0].endpoint.model).toBe("first");
+    const remaining = profile.modelSpecs!.slice(1);
+    const saved = await opsDaemon.saveProfile({ ...profile, modelSpecs: remaining });
+    expect(saved).toMatchObject({ model: "second", availableModels: ["second", "third"] });
+    expect((await opsDaemon.listProfiles()).find((p) => p.id === profile.id)?.model).toBe("second");
+    await mgr.sendMessage({ sessionId: session.id, text: "after" });
+    expect(workerSent).toContainEqual(expect.objectContaining({
+      type: "update_model", sessionId: session.id,
+      endpoint: expect.objectContaining({ model: "second" }),
+    }));
+    const disabled = remaining.map((spec) => ({ ...spec, enabled: spec.id === "third" }));
+    expect(await opsDaemon.saveProfile({ ...saved, modelSpecs: disabled })).toMatchObject({
+      model: "third", availableModels: ["third"],
+    });
+    await expect(opsDaemon.saveProfile({
+      ...saved, modelSpecs: disabled.map((s) => ({ ...s, enabled: false })),
+    })).rejects.toThrow(/至少保留/);
+  });
+
   it("Scenario 1: new session with keyed model registers identity before /api/leases & /api/mcp-leases, starts Worker once, and preserves Go 404 gate", async () => {
     const { opsDaemon, mgr, workerSent } = await bootLiveHarness();
 

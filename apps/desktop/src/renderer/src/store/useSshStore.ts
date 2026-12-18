@@ -633,7 +633,13 @@ export const useSshStore = create<SshState>((set, get) => ({
     if (!host) return null;
 
     if (!opts?.forceNew) {
-      const existing = get().openTabs.find((t) => t.hostId === hostId);
+      // Keep ended tabs for scrollback, but never route Connect to a dead PTY.
+      const existing = get().openTabs.find(
+        (t) =>
+          t.hostId === hostId &&
+          t.status !== "disconnected" &&
+          t.status !== "error",
+      );
       if (existing) {
         set({ activeTabId: existing.tabId, workspaceMode: "workspace" });
         void get().syncCoworkContext({

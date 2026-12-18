@@ -87,7 +87,7 @@ export interface ReorderQueueResult {
 
 export interface PromoteToSteerResult {
   ok: boolean;
-  errorCode?: "NO_ACTIVE_TURN" | "ITEM_NOT_FOUND" | "ITEM_LOCKED";
+  errorCode?: "NO_ACTIVE_TURN" | "ITEM_NOT_FOUND" | "ITEM_LOCKED" | "STEER_FAILED";
 }
 
 /**
@@ -404,15 +404,29 @@ export class NavisQueueCoordinator {
     if (item.status !== "queued") {
       return { ok: false, errorCode: "ITEM_LOCKED" };
     }
-    this.followUp.splice(idx, 1);
+    // Keep the item locked in its queue position until Pi accepts the steer.
+    const turnId = this.activeTurnId;
+    item.status = "starting";
+    try {
+      const files = await this.cfg.resolveQueuedAttachments?.(item.attachments);
+      if (!this.isTurnActive || this.activeTurnId !== turnId) {
+        item.status = "queued";
+        this.emitQueueUpdated();
+        return { ok: false, errorCode: "NO_ACTIVE_TURN" };
+      }
+      await this.cfg.session.steer(item.text + (files?.note ?? ""), files?.images);
+    } catch {
+      item.status = "queued";
+      this.emitQueueUpdated();
+      return { ok: false, errorCode: "STEER_FAILED" };
+    }
+    this.followUp = this.followUp.filter((entry) => entry !== item);
     const steeringItem: QueuedMessageItem = {
       ...item,
       status: "steering",
       steering: true,
     };
     this.steering.push(steeringItem);
-    const files = await this.cfg.resolveQueuedAttachments?.(item.attachments);
-    await this.cfg.session.steer(item.text + (files?.note ?? ""), files?.images);
     this.emitQueueUpdated();
     return { ok: true };
   }

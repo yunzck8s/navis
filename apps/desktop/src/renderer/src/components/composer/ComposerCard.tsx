@@ -1,3 +1,5 @@
+import { resolveProfileModel } from "../../../../shared/modelSelection";
+import { imageMimeType } from "../../../../shared/imageAttachments";
 import {
   type MountMode,
   normalizePermissionMode,
@@ -204,6 +206,7 @@ export function ComposerCard({
     [activeSession?.mounts],
   );
   const effectivePendingUploads = pendingUploads ?? activeSession?.uploads ?? [];
+  const hasContent = Boolean(draft.trim()) || effectivePendingUploads.some((file) => imageMimeType(file.name));
   const effectiveTurnActive =
     isTurnActive ??
     (activeSession?.status === "running" ||
@@ -232,7 +235,7 @@ export function ComposerCard({
     return configuredProfiles[0];
   }, [activeSession?.profileId, configuredProfiles]);
 
-  const activeModelId = activeSession?.model || activeProfile?.model || "";
+  const activeModelId = activeProfile ? resolveProfileModel(activeProfile, activeSession?.model) : "";
   const enabledSkillsCount = useMemo(
     () => skills.filter((s) => s.enabled).length,
     [skills],
@@ -369,7 +372,7 @@ export function ComposerCard({
       }
     }
     if (effectiveTurnActive) {
-      if (trimmed) {
+      if (hasContent) {
         onEnqueueDraft?.();
       }
       return;
@@ -564,7 +567,7 @@ export function ComposerCard({
               e.key === "Enter" &&
               modPressed &&
               !e.nativeEvent.isComposing &&
-              draft.trim() &&
+              hasContent &&
               onSteerDraft
             ) {
               e.preventDefault();
@@ -965,7 +968,7 @@ export function ComposerCard({
 
           {effectiveTurnActive ? (
             <div className="ml-0.5 flex items-center gap-1">
-              {draft.trim().length > 0 && onSteerDraft && (
+              {hasContent && onSteerDraft && (
                 <button
                   type="button"
                   data-testid="cowork-steer-btn"
@@ -982,7 +985,7 @@ export function ComposerCard({
                   <span>引导</span>
                 </button>
               )}
-              {draft.trim().length > 0 && onEnqueueDraft && (
+              {hasContent && onEnqueueDraft && (
                 <button
                   type="button"
                   data-testid="cowork-queue-btn"
@@ -1020,10 +1023,7 @@ export function ComposerCard({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={
-                steeringDraft ||
-                (!draft.trim() && effectivePendingUploads.length === 0)
-              }
+              disabled={steeringDraft || !hasContent || Boolean(editingHistoryNode && !draft.trim())}
               data-testid="cowork-send-btn"
               className="navis-accent-btn ml-0.5 flex size-7 items-center justify-center rounded-xl"
               title="发送（Enter）"

@@ -913,22 +913,7 @@ export function getModelSpecForProfile(
   };
 }
 
-export function getEnabledModelsForProfile(profile: ModelProfile): string[] {
-  if (profile.modelSpecs && profile.modelSpecs.length > 0) {
-    const enabled = profile.modelSpecs
-      .filter((s) => s.enabled !== false)
-      .map((s) => s.id);
-    if (enabled.length > 0) {
-      if (profile.model && !enabled.includes(profile.model)) {
-        return [profile.model, ...enabled];
-      }
-      return enabled;
-    }
-  }
-  return Array.from(
-    new Set([profile.model, ...(profile.availableModels ?? [])].filter(Boolean)),
-  );
-}
+export { getEnabledModelsForProfile, resolveProfileModel } from "../../../shared/modelSelection";
 
 export interface RegionEndpointOption {
   id: string;

@@ -71,6 +71,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -79,6 +80,7 @@ import { navisToast } from "../../lib/feedback/toast";
 import { getGvrCategoryAccentVar, isProdCluster } from "../../lib/k8sTheme";
 import { makeWatchSubKey } from "../../lib/k8sWsClient";
 import { cn, formatShortTime } from "../../lib/utils";
+import { useAppStore } from "../../store/useAppStore";
 import {
   makeResourceMutationKey,
   useK8sStore,
@@ -1043,6 +1045,12 @@ function buildColumnsForGvr(
       <input
         type="checkbox"
         checked={table.getIsAllRowsSelected()}
+        ref={(input) => {
+          if (!input) return;
+          input.indeterminate =
+            !input.checked &&
+            table.getFilteredRowModel().rows.some((row) => row.getIsSelected());
+        }}
         onChange={table.getToggleAllRowsSelectedHandler()}
         aria-label="全选"
         className="accent-[var(--accent)]"
@@ -1517,12 +1525,38 @@ export function ResourceTable({
     overscan: 5,
   });
 
+  const workspaceActive = useAppStore((s) => s.activeView === "k8s");
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    // Capture before the virtualizer's delayed scroll-end callback can read
+    // the detached element's zero offset.
+    const offset = rowVirtualizer.scrollOffset ?? 0;
+    if (!workspaceActive || !viewport || offset <= 0) return;
+    // Reattaching a hidden panel can reset scrollTop without a scroll event.
+    // Restore the viewport to the range the virtualizer is still rendering.
+    const restoreViewport = () => {
+      if (viewport.scrollTop !== 0) return;
+      viewport.scrollTop = offset;
+      if (viewport.scrollTop > 0 && rowVirtualizer.scrollOffset !== viewport.scrollTop) {
+        viewport.dispatchEvent(new Event("scroll"));
+      }
+    };
+    restoreViewport();
+    // Dockview may finish moving the panel after React's layout effects.
+    const frame = requestAnimationFrame(() => {
+      viewport.removeEventListener("scroll", cancelRestore);
+      restoreViewport();
+    });
+    const cancelRestore = () => cancelAnimationFrame(frame);
+    viewport.addEventListener("scroll", cancelRestore, { once: true });
+    return () => {
+      cancelRestore();
+      viewport.removeEventListener("scroll", cancelRestore);
+    };
+  }, [workspaceActive, rowVirtualizer]);
+
   const selectedRows = useMemo(
-    () =>
-      Object.keys(rowSelection)
-        .filter((uid) => rowSelection[uid])
-        .map((uid) => filteredData.find((item) => item.uid === uid))
-        .filter((item): item is K8sCompactItem => Boolean(item)),
+    () => filteredData.filter((item) => rowSelection[item.uid] === true),
     [rowSelection, filteredData],
   );
 
@@ -2643,6 +2677,12 @@ export function ResourceTable({
 
                   const headerWidth =
                     resolvedColWidths.get(header.column.id) ?? header.getSize();
+                  const headerContent = header.isPlaceholder
+                    ? null
+                    : flexRender(
+                        header.column.columnDef.header,
+                        header.getContext(),
+                      );
 
                   return (
                     <div
@@ -2659,31 +2699,24 @@ export function ResourceTable({
                         header.column.id === "__actions__" && "justify-end pr-3",
                       )}
                     >
-                      <button
-                        type="button"
-                        disabled={!canSort}
-                        onClick={header.column.getToggleSortingHandler()}
-                        className={cn(
-                          "flex min-w-0 flex-1 items-center gap-1 text-left",
-                          canSort ? "cursor-pointer" : "cursor-default",
-                        )}
-                        style={{ color: "var(--text-muted)" }}
-                      >
-                        <span className="truncate">
-                          {header.isPlaceholder
-                            ? null
-                            : flexRender(
-                                header.column.columnDef.header,
-                                header.getContext(),
-                              )}
-                        </span>
-                        {sorted === "asc" && (
-                          <ArrowUp className="size-3 shrink-0" />
-                        )}
-                        {sorted === "desc" && (
-                          <ArrowDown className="size-3 shrink-0" />
-                        )}
-                      </button>
+                      {canSort ? (
+                        <button
+                          type="button"
+                          onClick={header.column.getToggleSortingHandler()}
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          <span className="truncate">{headerContent}</span>
+                          {sorted === "asc" && (
+                            <ArrowUp className="size-3 shrink-0" />
+                          )}
+                          {sorted === "desc" && (
+                            <ArrowDown className="size-3 shrink-0" />
+                          )}
+                        </button>
+                      ) : (
+                        headerContent
+                      )}
 
                       {header.column.getCanResize() && (
                         <div

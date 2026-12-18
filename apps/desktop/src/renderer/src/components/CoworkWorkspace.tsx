@@ -16,7 +16,7 @@ import {
   useState,
 } from "react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
-import { fallbackTitle, isPlaceholderTitle } from "../../../shared/sessionTitle";
+import { IMAGE_SIZE_ERROR, MAX_IMAGE_BYTES, imageMimeType } from "../../../shared/imageAttachments";
 import { coworkEventBus } from "../lib/chat/coworkEventBus";
 import type { NavisUIMessage } from "../lib/chat/navisUIMessage";
 import {
@@ -27,16 +27,18 @@ import {
   timelineToUIMessages,
   uiMessageToTurnEntries,
 } from "../lib/chat/timelineToUIMessages";
+import { navisToast } from "../lib/feedback/toast";
 import {
   getConfiguredProfiles,
   getModelSpecForProfile,
+  resolveProfileModel,
   getTimeGreeting,
 } from "../lib/modelConfig";
 import { MOTION_SPRING, MOTION_TRANSITION } from "../lib/motion/presets";
 import { getNavisApi } from "../lib/navisClient";
 import { useReducedMotion } from "../lib/useReducedMotion";
 import { cn } from "../lib/utils";
-import { useAppStore } from "../store/useAppStore";
+import { optimisticTurnState, useAppStore } from "../store/useAppStore";
 import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
 import {
   Conversation,
@@ -294,7 +296,22 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
     }
     return configuredProfiles[0];
   }, [effectiveSession.profileId, configuredProfiles]);
-  const activeModelId = effectiveSession.model || activeProfile?.model || "";
+  const activeModelId = activeProfile ? resolveProfileModel(activeProfile, effectiveSession.model) : "";
+  const hasImages = pendingUploads.some((file) => imageMimeType(file.name));
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(0);
+
+  function canSendDraft() {
+    if (uploading || (!draft.trim() && !hasImages)) return false;
+    if (hasImages && activeProfile) {
+      const spec = activeProfile.modelSpecs?.find((s) => s.id === activeModelId);
+      if (spec?.capabilities && !spec.capabilities.includes("vision")) {
+        navisToast.error("当前模型不支持图片，请切换视觉模型，或在模型设置中确认视觉能力。");
+        return false;
+      }
+    }
+    return true;
+  }
 
   const contextUsage = useMemo(() => {
     const { metadata } = extractLastTurnUsage(messages);
@@ -384,7 +401,6 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
   const dispatchMessageWithText = useCallback(
     (rawText: string) => {
       const text = rawText.trim();
-      if (!text) return;
       if (composerSlotRef.current) {
         prevTopRef.current = composerSlotRef.current.getBoundingClientRect().top;
       }
@@ -410,23 +426,9 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
           attachments,
           timestamp: ts,
         };
-        const title =
-          !curSession.timeline.length && isPlaceholderTitle(curSession.title)
-            ? fallbackTitle(text)
-            : curSession.title;
-        useAppStore.setState((s) => ({
-          activeSession: {
-            ...curSession,
-            title,
-            status: "running",
-            timeline: [...curSession.timeline, optimisticEntry],
-          },
-          sessions: s.sessions.map((item) =>
-            item.id === curSession.id
-              ? { ...item, title, status: "running" }
-              : item,
-          ),
-        }));
+        useAppStore.setState((s) =>
+          optimisticTurnState(curSession, optimisticEntry, s.sessions),
+        );
         setDraft("");
         setPendingAttachmentNames([]);
         setSendScrollTick((n) => n + 1);
@@ -550,6 +552,7 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
           parts: [{ type: "text", text: trimmed }],
           ...(chatUserTarget ? { messageId: chatUserTarget.id } : {}),
           metadata: {
+            ...chatUserTarget?.metadata,
             ...userMessage.metadata,
             timelineEntryId: targetEntryId,
           },
@@ -578,17 +581,22 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
   );
 
   const handleSend = () => {
-    if (!draft.trim() || isTurnActive || steeringDraft) return;
+    if (isTurnActive || steeringDraft || !canSendDraft()) return;
     if (editingHistoryNode && activeSession) {
+      if (!draft.trim()) return;
       const nodeId = editingHistoryNode.id;
       const syntheticUser: NavisUIMessage = {
         id: nodeId,
         role: "user",
         parts: [{ type: "text", text: draft.trim() }],
-        metadata: { timelineEntryId: nodeId },
+        metadata: {
+          timelineEntryId: nodeId,
+          ...(pendingUploads.length ? { attachments: pendingUploads.map((u) => u.relativePath) } : {}),
+        },
       };
       setEditingHistoryNode(null);
       setDraft("");
+      setPendingAttachmentNames([]);
       handleEditAndResend(syntheticUser, draft.trim());
       return;
     }
@@ -600,11 +608,21 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
     void interruptActiveSession();
   };
 
-  const handleUploadFilesWithScoping = async (paths?: string[]) => {
+  const handleUploadFilesWithScoping = async (paths: string[]) => {
+    const target = activeSession?.id;
+    setUploading((count) => count + 1);
     const beforeNames = new Set(
       (useAppStore.getState().activeSession?.uploads ?? []).map((u) => u.name),
     );
-    await uploadFiles(paths);
+    try {
+      await uploadFiles(paths);
+    } catch (error) {
+      navisToast.error(error instanceof Error ? error.message : String(error));
+      return;
+    } finally {
+      setUploading((count) => count - 1);
+    }
+    if (!target || useAppStore.getState().activeSession?.id !== target) return;
     const afterUploads = useAppStore.getState().activeSession?.uploads ?? [];
     const added = afterUploads
       .filter((u) => !beforeNames.has(u.name))
@@ -618,24 +636,54 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
 
   const handlePasteFile = (file: File) => {
     const target = activeSession?.id ?? draftSession.key;
+    const name = file.name.replace(/[<>:"/\\|?*]/g, "_").trim() ||
+      (file.type === "image/png" ? "image.png" : "attachment");
+    const imageType = imageMimeType(name);
+    if (imageType && file.size > MAX_IMAGE_BYTES) {
+      navisToast.error(IMAGE_SIZE_ERROR);
+      return;
+    }
+    if (!imageType && file.type.startsWith("image/")) {
+      navisToast.error("请选择 PNG、JPEG、WebP 或 GIF 图片");
+      return;
+    }
     const reader = new FileReader();
+    setUploading((count) => count + 1);
+    const done = () => setUploading((count) => count - 1);
+    reader.onerror = () => {
+      navisToast.error("无法读取附件");
+      done();
+    };
     reader.onload = async () => {
-      const result = typeof reader.result === "string" ? reader.result : "";
-      const base64 = result.includes(",") ? result.split(",")[1] : result;
-      if (!base64) return;
-      const now = useAppStore.getState();
-      if ((now.activeSession?.id ?? now.draftSession.key) !== target) return;
-      const sid = now.activeSession?.id ?? "";
-      const uploaded = await uploadPastedFile(
-        sid,
-        file.name || `pasted-${Date.now()}.png`,
-        file.type || "image/png",
-        base64,
-      );
-      if (uploaded) {
-        setPendingAttachmentNames((prev) =>
-          Array.from(new Set([...prev, uploaded.name])),
+      try {
+        const result = typeof reader.result === "string" ? reader.result : "";
+        const base64 = result.split(",")[1];
+        if (!base64) {
+          navisToast.error("附件内容为空");
+          return;
+        }
+        if (imageType && typeof createImageBitmap === "function") {
+          try {
+            const bitmap = await createImageBitmap(file);
+            bitmap.close();
+          } catch {
+            navisToast.error("图片无法解码，请检查文件是否损坏");
+            return;
+          }
+        }
+        const now = useAppStore.getState();
+        if ((now.activeSession?.id ?? now.draftSession.key) !== target) return;
+        const uploaded = await uploadPastedFile(
+          now.activeSession?.id ?? "",
+          name,
+          imageType || file.type,
+          base64,
         );
+        if (uploaded && useAppStore.getState().activeSession?.id === target) {
+          setPendingAttachmentNames((prev) => Array.from(new Set([...prev, uploaded.name])));
+        }
+      } finally {
+        done();
       }
     };
     reader.readAsDataURL(file);
@@ -654,28 +702,30 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
     }
   }, [visible, sessionApprovals.length]);
 
+  const attachFiles = (files: FileList) => {
+    const api = getNavisApi();
+    const paths: string[] = [];
+    for (const file of Array.from(files)) {
+      if (imageMimeType(file.name) || file.type.startsWith("image/")) {
+        handlePasteFile(file);
+        continue;
+      }
+      const resolved = api.window.getPathForFile?.(file) || (file as File & { path?: string }).path;
+      if (resolved) paths.push(resolved);
+    }
+    if (paths.length) void handleUploadFilesWithScoping(paths);
+  };
+
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragOver(false);
-    const api = getNavisApi();
-    const paths: string[] = [];
-    for (const file of Array.from(e.dataTransfer.files)) {
-      const viaPreload = api.window.getPathForFile?.(file);
-      const fallbackPath = (file as File & { path?: string }).path;
-      const resolved = viaPreload || fallbackPath;
-      if (resolved) {
-        paths.push(resolved);
-      }
-    }
-    if (paths.length > 0) {
-      void handleUploadFilesWithScoping(paths);
-    }
+    attachFiles(e.dataTransfer.files);
   };
 
   const handleEnqueueDraft = async () => {
-    const text = draft.trim();
-    if (!text || !activeSession || steeringDraft) return;
+    if (!activeSession || steeringDraft || !canSendDraft()) return;
+    const text = draft.trim() || "请分析所附图片。";
     setSteeringDraft(true);
     try {
       const accepted = await enqueueFollowUp(activeSession.id, {
@@ -694,8 +744,8 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
   };
 
   const handleSteerDraft = async () => {
-    const text = draft.trim();
-    if (!text || !activeSession || steeringDraft) return;
+    if (!activeSession || steeringDraft || !canSendDraft()) return;
+    const text = draft.trim() || "请分析所附图片。";
     setSteeringDraft(true);
     try {
       const ok = await steerMessage(
@@ -864,7 +914,7 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
         isTurnActive={isTurnActive}
         onStop={handleStop}
         pendingUploads={pendingUploads}
-        onUploadFiles={() => void handleUploadFilesWithScoping()}
+        onUploadFiles={() => fileInput.current?.click()}
         onPasteFile={handlePasteFile}
         onRemoveAttachment={async (filename) => {
           if (!activeSession) {
@@ -883,7 +933,7 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
         }}
         contextUsage={contextUsage}
         queueState={sessionQueueState}
-        steeringDraft={steeringDraft}
+        steeringDraft={steeringDraft || uploading > 0}
         onEnqueueDraft={handleEnqueueDraft}
         onSteerDraft={() => void handleSteerDraft()}
         onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
@@ -930,6 +980,16 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
       }}
       onDrop={handleDrop}
     >
+      <input
+        hidden
+        multiple
+        type="file"
+        ref={fileInput}
+        onChange={(event) => {
+          if (event.target.files) attachFiles(event.target.files);
+          event.target.value = "";
+        }}
+      />
       {forkOrigin && (
         <div
           data-testid="fork-origin-banner"

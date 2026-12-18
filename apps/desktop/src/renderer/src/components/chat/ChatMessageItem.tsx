@@ -34,6 +34,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { memo, useMemo, useState } from "react";
+import { imageMimeType } from "../../../../shared/imageAttachments";
 import type { NavisUIMessage } from "../../lib/chat/navisUIMessage";
 import {
   extractMessageText,
@@ -63,12 +64,12 @@ import {
 } from "../ai-elements/artifact";
 import {
   Attachment,
-  type AttachmentData,
   AttachmentInfo,
   AttachmentPreview,
   Attachments,
 } from "../ai-elements/attachments";
 import { Message, MessageContent } from "../ai-elements/message";
+import { AttachmentImagePreview } from "../AttachmentImagePreview";
 import {
   Source,
   Sources,
@@ -708,38 +709,32 @@ export const UserMessageItem = memo(function UserMessageItem({
     [diagnosticSnapshotPath, rawText],
   );
 
-  const attachmentItems = useMemo<AttachmentData[]>(() => {
+  const attachmentItems = useMemo(() => {
     const fileParts = message.parts.filter(
       (p): p is FileUIPart =>
         p.type === "file" &&
         !isDiagnosticSnapshotAttachmentPath(p.filename ?? ""),
     );
-    if (fileParts.length > 0) {
-      return fileParts.map((fp, i) => ({
-        id: `${message.id}-f-${i}`,
-        type: "file" as const,
-        filename: fp.filename ?? `附件-${i + 1}`,
-        mediaType: fp.mediaType || "application/octet-stream",
-        url: fp.url,
-      }));
-    }
-    const metaNames = (message.metadata?.attachments ?? []).filter(
-      (name) => !isDiagnosticSnapshotAttachmentPath(name),
-    );
-    if (metaNames.length === 0) return [];
-    const uploadMap = new Map((uploads ?? []).map((u) => [u.name, u] as const));
-    return metaNames.map((name, i) => {
-      const meta = uploadMap.get(name);
-      const rel = meta?.relativePath ?? name;
+    const names = fileParts.length
+      ? fileParts.map((part, i) => part.filename ?? `附件-${i + 1}`)
+      : (message.metadata?.attachments ?? []).filter(
+          (name) => !isDiagnosticSnapshotAttachmentPath(name),
+        );
+    if (!names.length) return [];
+    const uploadMap = new Map(uploads?.map((u) => [u.relativePath, u] as const));
+    return names.map((name, i) => {
+      const upload = uploadMap.get(name.replace(/^uploads\//, ""));
       return {
         id: `${message.id}-att-${i}`,
         type: "file" as const,
-        filename: name,
-        mediaType: meta?.mimeType || "application/octet-stream",
-        url: `navis-file://${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(rel)}`,
+        filename: upload?.name ?? name,
+        mediaType: upload?.mimeType || fileParts[i]?.mediaType || "application/octet-stream",
+        // Only the registered upload can supply a preview, never a message URL.
+        url: "",
+        upload,
       };
     });
-  }, [message, sessionId, uploads]);
+  }, [message, uploads]);
 
   const entryId = message.metadata?.timelineEntryId ?? message.id;
   const siblingBranch = useMemo(
@@ -836,8 +831,14 @@ export const UserMessageItem = memo(function UserMessageItem({
         )}
 
         {attachmentItems.length > 0 && (
-          <Attachments variant="inline" className="mt-2 gap-1.5">
-            {attachmentItems.map((att) => (
+          <Attachments variant="inline" className={cn("gap-1.5", displayText && "mt-2")}>
+            {attachmentItems.map((att) => att.upload && imageMimeType(att.upload.name) ? (
+              <AttachmentImagePreview
+                key={`${att.id}-${att.upload.id}`}
+                sessionId={sessionId}
+                file={att.upload}
+              />
+            ) : (
               <Attachment
                 key={att.id}
                 data={att}

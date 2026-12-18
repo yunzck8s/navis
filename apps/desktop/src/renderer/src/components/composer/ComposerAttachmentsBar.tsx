@@ -14,14 +14,13 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useState } from "react";
+import { imageMimeType } from "../../../../shared/imageAttachments";
 import {
   getMountModeShortLabel,
   MOUNT_MODE_OPTIONS,
 } from "../../lib/modelConfig";
-import { backdropVariants, dialogPanelVariants } from "../../lib/motion/variants";
 import { cn } from "../../lib/utils";
+import { AttachmentImagePreview } from "../AttachmentImagePreview";
 
 type MountFolder = CoworkSession["mounts"][number];
 
@@ -42,27 +41,9 @@ export type ExtendedUploadedFile = Omit<UploadedFile, "pdfStatus"> & {
     | "corrupt";
 };
 
-function guessMimeType(file: ExtendedUploadedFile): string {
-  if (file.mimeType) return file.mimeType;
-  const lower = file.name.toLowerCase();
-  if (lower.endsWith(".png")) return "image/png";
-  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-  if (lower.endsWith(".webp")) return "image/webp";
-  if (lower.endsWith(".gif")) return "image/gif";
-  if (lower.endsWith(".svg")) return "image/svg+xml";
-  if (lower.endsWith(".pdf")) return "application/pdf";
-  if (lower.endsWith(".md")) return "text/markdown";
-  if (lower.endsWith(".json")) return "application/json";
-  return "application/octet-stream";
-}
-
-function isImageFile(file: ExtendedUploadedFile): boolean {
-  return guessMimeType(file).startsWith("image/");
-}
-
 function isPdfFile(file: ExtendedUploadedFile): boolean {
   return (
-    guessMimeType(file) === "application/pdf" ||
+    file.mimeType === "application/pdf" ||
     file.name.toLowerCase().endsWith(".pdf")
   );
 }
@@ -90,17 +71,6 @@ function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function buildUploadPreviewUrl(
-  sessionId: string,
-  file: ExtendedUploadedFile,
-): string {
-  const withBase64 = file as ExtendedUploadedFile & { dataBase64?: string };
-  if (withBase64.dataBase64) {
-    return `data:${guessMimeType(file)};base64,${withBase64.dataBase64}`;
-  }
-  return `navis-file://${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(file.relativePath)}`;
-}
-
 interface ComposerAttachmentsBarProps {
   sessionId: string;
   activeMounts: MountFolder[];
@@ -124,24 +94,6 @@ export function ComposerAttachmentsBar({
   onCloseMenu,
   onRemoveAttachment,
 }: ComposerAttachmentsBarProps) {
-  const [lightboxImage, setLightboxImage] = useState<{
-    name: string;
-    url: string;
-    sizeLabel: string;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!lightboxImage) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setLightboxImage(null);
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [lightboxImage]);
-
   if (activeMounts.length === 0 && pendingUploads.length === 0) {
     return null;
   }
@@ -295,8 +247,7 @@ export function ComposerAttachmentsBar({
         {pendingUploads.map((file) => {
           const sizeLabel = formatByteSize(file.sizeBytes);
 
-          if (isImageFile(file)) {
-            const url = buildUploadPreviewUrl(sessionId, file);
+          if (imageMimeType(file.name)) {
             return (
               <div
                 key={file.id}
@@ -307,27 +258,7 @@ export function ComposerAttachmentsBar({
                   backgroundColor: "var(--bg-canvas)",
                 }}
               >
-                <button
-                  type="button"
-                  data-testid={`attachment-image-thumb-${file.name}`}
-                  onClick={() =>
-                    setLightboxImage({ name: file.name, url, sizeLabel })
-                  }
-                  title={`点击放大预览 ${file.name}`}
-                  className="relative size-10 shrink-0 overflow-hidden rounded-lg border focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
-                  style={{
-                    width: 40,
-                    height: 40,
-                    borderColor: "var(--border-hairline)",
-                    backgroundColor: "var(--bg-elevated)",
-                  }}
-                >
-                  <img
-                    src={url}
-                    alt={file.name}
-                    className="size-full object-cover"
-                  />
-                </button>
+                <AttachmentImagePreview sessionId={sessionId} file={file} compact />
                 <div className="min-w-0 max-w-[130px]">
                   <div
                     className="truncate text-[11.5px] font-medium"
@@ -485,68 +416,6 @@ export function ComposerAttachmentsBar({
           );
         })}
       </div>
-
-      {/* Image Lightbox Modal */}
-      <AnimatePresence>
-        {lightboxImage && (
-          <motion.div
-            key="attachment-lightbox-backdrop"
-            variants={backdropVariants}
-            initial="initial"
-            animate="animate"
-            exit="exit"
-            onClick={() => setLightboxImage(null)}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6"
-          >
-            <motion.div
-              key="attachment-lightbox-panel"
-              role="dialog"
-              aria-modal="true"
-              aria-label={`图片预览：${lightboxImage.name}`}
-              data-testid="attachment-lightbox"
-              variants={dialogPanelVariants}
-              initial="initial"
-              animate="animate"
-              exit="exit"
-              onClick={(e) => e.stopPropagation()}
-              className="relative flex max-h-[85vh] max-w-[85vw] flex-col overflow-hidden rounded-2xl border p-3"
-              style={{
-                backgroundColor: "var(--bg-popover)",
-                borderColor: "var(--border-machined)",
-                boxShadow: "var(--shadow-popover)",
-              }}
-            >
-              <div className="mb-2 flex items-center justify-between gap-4">
-                <div className="flex items-center gap-2 text-[12.5px] font-medium">
-                  <span className="truncate">{lightboxImage.name}</span>
-                  {lightboxImage.sizeLabel && (
-                    <span
-                      className="font-mono text-[11px]"
-                      style={{ color: "var(--ink-tertiary, var(--text-muted))" }}
-                    >
-                      {lightboxImage.sizeLabel}
-                    </span>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  data-testid="attachment-lightbox-close"
-                  aria-label="关闭大图预览"
-                  onClick={() => setLightboxImage(null)}
-                  className="cds-ghost-btn flex size-7 items-center justify-center rounded-lg"
-                >
-                  <X className="size-4" />
-                </button>
-              </div>
-              <img
-                src={lightboxImage.url}
-                alt={lightboxImage.name}
-                className="max-h-[72vh] max-w-[78vw] rounded-xl object-contain"
-              />
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
     </>
   );
 }

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createAssistantMessageEventStream,
   fauxAssistantMessage,
@@ -1100,7 +1100,17 @@ describe("Phase 1.2: PiSessionHost end-to-end, R19 fail-closed, R10 tree/fork/re
     };
     try {
       const fresh = await reopen();
+      const setModel = vi.spyOn(fresh.getAgentSession()!, "setModel")
+        .mockRejectedValueOnce(new Error("model unavailable"))
+        .mockRejectedValueOnce(new Error("model unavailable"));
+      await expect(fresh.updateModel(makeEndpoint({ model: "replacement" }))).rejects.toThrow("model unavailable");
+      await expect(fresh.sendMessage({
+        type: "send_message", sessionId, text: "must not reach the old model",
+      })).rejects.toThrow("model unavailable");
+      expect(history()).toEqual([]);
       await fresh.sendMessage({ type: "send_message", sessionId, text: "first", entryId: "u1" });
+      expect(setModel).toHaveBeenCalledTimes(3);
+      setModel.mockRestore();
       const firstLeaf = fresh.getSessionManager()!.getLeafId()!;
       expect(fresh.getSessionManager()!.getEntry(firstLeaf)).toMatchObject({ customType: "navis.timeline_anchor" });
       expect(doneLeaves).toEqual([firstLeaf]);
@@ -1164,6 +1174,9 @@ describe("Phase 1.2: PiSessionHost end-to-end, R19 fail-closed, R10 tree/fork/re
     const pdfPath = path.join(workspace, "uploads", "incident.pdf");
     fs.writeFileSync(pdfPath, createMinimalSyntheticPdf("Navis Incident Report Alpha"));
 
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    fs.writeFileSync(path.join(workspace, "uploads", "screen.png"), Buffer.from(png, "base64"));
+
     // Real Pi FauxProvider
     const faux = fauxProvider({
       provider: "faux-p1",
@@ -1172,6 +1185,7 @@ describe("Phase 1.2: PiSessionHost end-to-end, R19 fail-closed, R10 tree/fork/re
         {
           id: "faux-model",
           name: "Faux Model",
+          input: ["text", "image"],
           contextWindow: 128_000,
           maxTokens: 4096,
         },
@@ -1180,11 +1194,16 @@ describe("Phase 1.2: PiSessionHost end-to-end, R19 fail-closed, R10 tree/fork/re
     let releaseModel!: () => void;
     const waitingForApproval = new Promise<void>((resolve) => { releaseModel = resolve; });
     faux.setResponses([
-      // Turn 1: call `read` on SKILL.md + `read_pdf` on uploads/incident.pdf -> final reply
-      fauxAssistantMessage([
-        fauxToolCall("read", { path: skillMdPath }, { id: "tc-read-skill" }),
-        fauxToolCall("read_pdf", { path: "uploads/incident.pdf", mode: "text" }, { id: "tc-read-pdf" }),
-      ]),
+      // Turn 1: verify the actual model input, including the image bytes.
+      async (context) => {
+        expect(context.messages.at(-1)?.content).toContainEqual(
+          expect.objectContaining({ type: "image", data: png, mimeType: "image/png" }),
+        );
+        return fauxAssistantMessage([
+          fauxToolCall("read", { path: skillMdPath }, { id: "tc-read-skill" }),
+          fauxToolCall("read_pdf", { path: "uploads/incident.pdf", mode: "text" }, { id: "tc-read-pdf" }),
+        ]);
+      },
       fauxAssistantMessage("Analyzed incident report and runbook."),
       // A blocked model must not delay the dispatch acknowledgement.
       async (context) => {
@@ -1193,12 +1212,26 @@ describe("Phase 1.2: PiSessionHost end-to-end, R19 fail-closed, R10 tree/fork/re
         return fauxAssistantMessage("Queued follow-up completed.");
       },
       // Turn 3 (regenerate Turn 1): alternative branch reply
-      fauxAssistantMessage("Regenerated analysis v2."),
+      async (context) => {
+        expect(context.messages.at(-1)?.content).toContainEqual(
+          expect.objectContaining({ type: "image", data: png, mimeType: "image/png" }),
+        );
+        return fauxAssistantMessage("Regenerated analysis v2.");
+      },
     ]);
 
     const outbound: AgentWorkerOutboundMessage[] = [];
     const controller = createAgentRuntimeWorkerController(
-      { postMessage: (msg) => outbound.push(msg) },
+      { postMessage: (msg) => {
+        outbound.push(msg);
+        if (msg.type === "host_rpc_request" && msg.method === "acquire_model_lease") {
+          const endpoint = makeEndpoint();
+          if (msg.params.modelOverride === "text-only") {
+            endpoint.modelSpec = { id: "text-only", capabilities: ["tools"], enabled: true };
+          }
+          void controller.handleMessage({ type: "host_rpc_response", requestId: msg.requestId, result: endpoint });
+        }
+      } },
       {
         piOptions: {
           ephemeralAgentDir: ephemeralDir,
@@ -1262,6 +1295,7 @@ describe("Phase 1.2: PiSessionHost end-to-end, R19 fail-closed, R10 tree/fork/re
       sessionId: "sess-e2e",
       entryId: "tl-user-1",
       text: "Check the runbook and incident PDF.",
+      attachments: ["screen.png"],
     });
 
     await waitFor(() =>
@@ -1320,6 +1354,7 @@ describe("Phase 1.2: PiSessionHost end-to-end, R19 fail-closed, R10 tree/fork/re
       requestId: "q-1",
       sessionId: "sess-e2e",
       text: "Followup A",
+      attachments: ["missing.png"],
     });
     await controller.handleMessage({
       type: "queue_followup",
@@ -1377,6 +1412,16 @@ describe("Phase 1.2: PiSessionHost end-to-end, R19 fail-closed, R10 tree/fork/re
         type: "queue.started", entryId: itemB!.id, turnId: "turn-queued-2",
         text: "Followup B edited", attachments: ["notes.txt"],
       }));
+      await controller.handleMessage({
+        type: "promote_queued_to_steer", requestId: "q-promote",
+        sessionId: "sess-e2e", itemId: itemA!.id,
+      });
+      expect(outbound).toContainEqual(expect.objectContaining({
+        type: "queue_mutation_result", requestId: "q-promote", ok: false,
+        code: "STEER_FAILED", error: expect.any(String),
+        items: [expect.objectContaining({ id: itemA!.id, status: "queued", attachments: ["missing.png"] })],
+      }));
+      expect(controller.getSession("sess-e2e")!.getQueueCoordinator()!.getSnapshot().steering).toEqual([]);
     } finally {
       releaseModel();
       await dispatching;
@@ -1424,13 +1469,19 @@ describe("Phase 1.2: PiSessionHost end-to-end, R19 fail-closed, R10 tree/fork/re
     expect(fs.existsSync(path.join(forkDir, PI_SESSION_FILENAME))).toBe(true);
 
     // Regenerate Turn 1 -> creates new sibling branch without deleting Turn 1
-    const beforeRegeneration = events().length;
-    await controller.handleMessage({
-      type: "regenerate_turn",
+    const retry = {
+      type: "regenerate_turn" as const,
       sessionId: "sess-e2e",
       entryId: "tl-user-1",
-      history: [{ id: "tl-user-1", role: "user", text: "Check the runbook and incident PDF." }],
-    });
+      history: [{ id: "tl-user-1", role: "user" as const, text: "Check the runbook and incident PDF.", attachments: ["screen.png"] }],
+    };
+    const managed = controller.getSession("sess-e2e")!;
+    await expect(managed.regenerateTurn({ ...retry, model: "text-only" })).rejects.toThrow("不支持图片");
+    await managed.updateModel(makeEndpoint({
+      modelSpec: { id: "text-only", capabilities: ["tools"], enabled: true },
+    }));
+    const beforeRegeneration = events().length;
+    await controller.handleMessage({ ...retry, model: "faux-model" });
     await waitFor(() =>
       events().slice(beforeRegeneration).some((e) => e.type === "session.tree.updated"),
     );

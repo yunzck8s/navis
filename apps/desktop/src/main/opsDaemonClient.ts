@@ -1,3 +1,4 @@
+import { enabledModelIds, resolveDefaultModel, resolveProfileModel } from "../shared/modelSelection.js";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -966,30 +967,22 @@ export class OpsDaemonClient {
     // flips `isPreset: false` so it cleanly counts as configured and persists across restarts.
     const isPreset = false;
 
-    const nextSpecs =
-      req.modelSpecs && req.modelSpecs.length > 0
-        ? req.modelSpecs.map((s) => enrichModelSpec(s.id, s))
-        : existing?.profile.modelSpecs?.length
-          ? existing.profile.modelSpecs
-          : preset?.modelSpecs;
+    const previousSpecs = existing?.profile.modelSpecs ?? preset?.modelSpecs;
+    const nextSpecs = req.modelSpecs?.map((s) => enrichModelSpec(s.id, s))
+      ?? req.availableModels?.map((id) =>
+        previousSpecs?.find((s) => s.id === id) ?? enrichModelSpec(id))
+      ?? [...(previousSpecs ?? [])];
 
-    const derivedAvailableFromSpecs =
-      nextSpecs && nextSpecs.length > 0
-        ? nextSpecs.filter((s) => s.enabled !== false).map((s) => s.id)
-        : undefined;
-
-    const resolvedAvailableModels =
-      req.availableModels && req.availableModels.length > 0
-        ? req.availableModels
-        : derivedAvailableFromSpecs && derivedAvailableFromSpecs.length > 0
-          ? derivedAvailableFromSpecs
-          : existing?.profile.availableModels?.length
-            ? existing.profile.availableModels
-            : preset?.availableModels?.length
-              ? preset.availableModels
-              : req.model
-                ? [req.model]
-                : [];
+    // Keep explicitly typed custom IDs, but never re-add a removed default.
+    const requested = req.model.trim();
+    const customId = (!req.modelSpecs && !req.availableModels) ||
+      (existing && requested !== existing.profile.model &&
+        !previousSpecs?.some((s) => s.id === requested));
+    if (requested && customId && !nextSpecs.some((s) => s.id === requested)) {
+      nextSpecs.push(enrichModelSpec(requested));
+    }
+    const resolvedAvailableModels = enabledModelIds(nextSpecs);
+    if (!resolvedAvailableModels.length) throw new Error("至少保留一个启用的模型");
 
     const profile: ModelProfile = {
       id,
@@ -998,13 +991,9 @@ export class OpsDaemonClient {
       provider: req.provider,
       protocol: req.protocol,
       baseUrl: req.baseUrl,
-      model: req.model,
+      model: resolveDefaultModel(resolvedAvailableModels, requested),
       availableModels: resolvedAvailableModels,
-      modelSpecs:
-        nextSpecs ??
-        (resolvedAvailableModels.length > 0
-          ? resolvedAvailableModels.map((m) => enrichModelSpec(m))
-          : undefined),
+      modelSpecs: nextSpecs,
       region: req.region ?? existing?.profile.region ?? preset?.region,
       syncedAt: req.syncedAt ?? existing?.profile.syncedAt,
       authHeader: req.authHeader,
@@ -1416,13 +1405,8 @@ export class OpsDaemonClient {
     syncedAt?: string,
   ): Promise<ModelProfile> {
     const mergedSpecs = mergeModelSpecs(target.modelSpecs, discovered);
-    const enabledIds = mergedSpecs
-      .filter((m) => m.enabled !== false)
-      .map((m) => m.id);
-    const nextDefaultModel =
-      target.model && enabledIds.includes(target.model)
-        ? target.model
-        : enabledIds[0] || target.model;
+    const enabledIds = enabledModelIds(mergedSpecs);
+    const nextDefaultModel = resolveDefaultModel(enabledIds, target.model);
 
     return await this.saveProfile({
       id: target.id,
@@ -2106,7 +2090,7 @@ export class OpsDaemonClient {
     );
     const modelSpecs = parseModelSpecsMeta(
       meta.modelSpecs,
-      localRec?.modelSpecs ?? preset?.modelSpecs,
+      raw.availableModels?.length || meta.availableModels ? undefined : localRec?.modelSpecs ?? preset?.modelSpecs,
       availableModels,
     );
 
@@ -2134,7 +2118,7 @@ export class OpsDaemonClient {
     const localizedDescription =
       rawDesc ?? fallbackPreset?.description ?? localRec?.description ?? meta.note;
 
-    return {
+    const profile: ModelProfile = {
       id,
       name: localizedName,
       track,
@@ -2156,6 +2140,8 @@ export class OpsDaemonClient {
         fallbackPreset?.codingPlanTag ??
         inferredCodingPlanTag,
     };
+    profile.model = resolveProfileModel(profile);
+    return profile;
   }
 
   private exportTrustedRootCaBundle(): string | null {
@@ -2563,6 +2549,7 @@ export class OpsDaemonClient {
               ? rawProfile.codingPlanTag
               : undefined,
         };
+        profile.model = resolveProfileModel(profile);
         // Migrate legacy untouched ollama-local preset from `hasApiKey: true` to `false`
         if (
           profile.id === "ollama-local" &&

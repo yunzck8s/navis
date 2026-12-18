@@ -10,6 +10,7 @@ import {
   CoworkEvent,
   CoworkSession,
   CoworkSessionSummary,
+  CoworkSessionSummarySchema,
   CreateScheduleRequest,
   CreateSessionRequest,
   DEFAULT_APP_SETTINGS,
@@ -48,6 +49,8 @@ import {
   UsageSummary,
   VmStatus,
 } from "@navis/ipc-contract";
+import { uniqueImageName } from "../../../shared/imageAttachments";
+import { resolveProfileModel } from "../../../shared/modelSelection";
 import { fallbackTitle, isPlaceholderTitle } from "../../../shared/sessionTitle";
 import { findPendingApprovalForResolution } from "../../../shared/approvalResolution";
 import { create } from "zustand";
@@ -864,6 +867,30 @@ async function safeIpcCall<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
   }
 }
 
+export function optimisticTurnState(
+  session: CoworkSession,
+  entry: Extract<TimelineEntry, { kind: "user" }>,
+  sessions: CoworkSessionSummary[],
+) {
+  const firstUserMessage = !session.timeline.some((item) => item.kind === "user");
+  const activeSession: CoworkSession = {
+    ...session,
+    title: firstUserMessage && isPlaceholderTitle(session.title)
+      ? fallbackTitle(entry.text, entry.attachments)
+      : session.title,
+    updatedAt: entry.timestamp,
+    status: "running",
+    timeline: [...session.timeline, entry],
+  };
+  return {
+    activeSession,
+    sessions: [
+      CoworkSessionSummarySchema.parse(activeSession),
+      ...sessions.filter((item) => item.id !== session.id),
+    ],
+  };
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
   draftSession: emptyDraft(readStoredPermissionMode()),
@@ -1302,11 +1329,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     const session = await api.cowork.getSession({ sessionId });
     if (!session || version !== selectionVersion) return;
     forceSyncSessionChat(session, get().pendingApprovals);
+    // SSH and K8s can start a session in Main without going through the composer.
+    const { sessions } = get();
+    const emptyDraft =
+      isPlaceholderTitle(session.title) && session.status === "idle" &&
+      !session.timeline.length && !session.outputs.length;
+    const addToRecents = !emptyDraft && !sessions.some((item) => item.id === sessionId);
     set({
       activeView: "cowork",
       activeSessionId: sessionId,
       unreadSessions: { ...get().unreadSessions, [sessionId]: false },
       activeSession: session,
+      sessions: addToRecents
+        ? [CoworkSessionSummarySchema.parse(session), ...sessions].sort(
+            (a, b) => b.updatedAt.localeCompare(a.updatedAt),
+          )
+        : sessions,
       previewArtifact: null,
       previewModalOpen: false,
       commandPaletteOpen: false,
@@ -1759,7 +1797,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         const profile = configured.find((p) => p.id === draft.profileId) ?? configured[0];
         session = await api.cowork.createSession({
           profileId: profile.id,
-          model: draft.profileId === profile.id && draft.model ? draft.model : profile.model,
+          model: resolveProfileModel(profile, draft.profileId === profile.id ? draft.model : undefined),
           permissionMode: state.defaultPermissionMode,
           thinkingEnabled: state.thinkingEnabled,
           thinkingEffort: state.thinkingEffort,
@@ -1820,18 +1858,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       timestamp: new Date().toISOString(),
     };
     if (get().activeSessionId !== session.id) return null;
-    const ready: CoworkSession = {
-      ...session,
-      title: isPlaceholderTitle(session.title) ? fallbackTitle(text) : session.title,
-      updatedAt: optimisticEntry.timestamp,
-      status: "running",
-      timeline: [...session.timeline, optimisticEntry],
-    };
-    set((s) => ({
-      activeSession: ready,
-      sessions: [ready, ...s.sessions.filter((item) => item.id !== ready.id)],
-    }));
-    return ready;
+    const ready = optimisticTurnState(session, optimisticEntry, get().sessions);
+    set(ready);
+    return ready.activeSession;
   },
 
   async sendMessage(text, attachments) {
@@ -2239,6 +2268,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   async uploadPastedFile(sessionId, name, mimeType, dataBase64) {
     if (!sessionId) {
       const draft = get().draftSession;
+      name = uniqueImageName(name, draft.uploads);
       const upload = {
         id: crypto.randomUUID(), name, relativePath: name, mimeType, dataBase64,
         uploadedAt: new Date().toISOString(), sizeBytes: Math.floor(dataBase64.length * 0.75),
@@ -2249,7 +2279,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const uploaded = await getNavisApi().cowork.uploadPastedFile({
         sessionId,
-        name,
+        name: uniqueImageName(name, []),
         mimeType,
         dataBase64,
       });

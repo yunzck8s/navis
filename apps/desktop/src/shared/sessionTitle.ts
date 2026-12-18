@@ -1,3 +1,5 @@
+import { imageMimeType } from "./imageAttachments.js";
+
 export function isPlaceholderTitle(title: string) {
   return title === "新任务" || title === "New Cowork Session";
 }
@@ -11,7 +13,8 @@ export function titleContext(text: string): string {
     .replace(/\s+/g, " ").trim().slice(0, 400);
 }
 
-export function fallbackTitle(text: string) {
+export function fallbackTitle(text: string, attachments?: readonly string[]) {
+  if (!text.trim() && attachments?.some(imageMimeType)) return "图片对话";
   const title = Array.from(titleContext(text)).slice(0, 24).join("");
   return !title || isPlaceholderTitle(title) ? "未命名对话" : title;
 }

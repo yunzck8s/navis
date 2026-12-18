@@ -252,6 +252,22 @@ describe("useSshStore", () => {
     expect(testConnection).not.toHaveBeenCalled();
   });
 
+  it("opens a fresh terminal after exit without losing history or duplicating live tabs", () => {
+    useSshStore.setState({ hosts: [makeHost({ id: "a" }), makeHost({ id: "b" })] });
+    const { openHostTerminal, updateTabState } = useSshStore.getState();
+    const a = openHostTerminal("a")!;
+    const b = openHostTerminal("b")!;
+    updateTabState(a.tabId, { status: "disconnected" });
+    updateTabState(b.tabId, { status: "connected" });
+
+    const fresh = openHostTerminal("a")!;
+    expect(fresh.status).toBe("connecting");
+    expect(fresh.tabId).not.toBe(a.tabId);
+    expect(openHostTerminal("a")?.tabId).toBe(fresh.tabId);
+    expect(openHostTerminal("b")?.tabId).toBe(b.tabId);
+    expect(useSshStore.getState().openTabs).toHaveLength(3);
+  });
+
   it("queues and resolves hostkey and 2FA prompts in FIFO order and forwards to sshWsClient", async () => {
     const decideHostKeySpy = vi
       .spyOn(sshWsClient, "decideHostKey")
