@@ -5,9 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_APP_SETTINGS } from "@navis/ipc-contract";
 import { SettingsStore } from "../src/main/settingsStore";
 import {
+  configureUserData,
   resolveInitialStoragePaths,
   StorageManager,
 } from "../src/main/storageManager";
+import { getDefaultVmBundleDir } from "../src/main/vmClient";
 
 const tempDirs: string[] = [];
 
@@ -57,6 +59,35 @@ describe("SettingsStore", () => {
     store.rebindDataDir(dataDirB);
     expect(fs.existsSync(path.join(dataDirB, "settings.json"))).toBe(true);
     expect(store.get().displayName).toBe("Rocket");
+  });
+});
+
+describe("desktop data isolation", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("keeps the packaged profile and its custom storage pointer out of development", () => {
+    vi.stubEnv("NAVIS_DATA_DIR", undefined);
+    vi.stubEnv("NAVIS_VM_BUNDLE_DIR", undefined);
+    const appData = makeTempDir("navis-profiles-");
+    const prod = path.join(appData, "@navis", "desktop");
+    const dev = path.join(appData, "@navis", "desktop-dev");
+    const customRootDir = path.join(appData, "custom");
+    fs.mkdirSync(prod, { recursive: true });
+    fs.writeFileSync(path.join(prod, "storage-config.json"), JSON.stringify({ customRootDir }));
+    const setPath = vi.fn();
+    const app = { getPath: () => appData, setPath };
+
+    configureUserData({ ...app, isPackaged: true });
+    expect(setPath).not.toHaveBeenCalled();
+    configureUserData({ ...app, isPackaged: false });
+    expect(setPath).toHaveBeenCalledWith("userData", dev);
+    expect(setPath).toHaveBeenCalledWith("sessionData", dev);
+    expect(fs.readdirSync(dev)).toEqual([]);
+    expect(resolveInitialStoragePaths(dev, getDefaultVmBundleDir(false)).dataDir)
+      .toBe(path.join(dev, "navis-data"));
+    expect(resolveInitialStoragePaths(prod, getDefaultVmBundleDir(true)).dataDir)
+      .toBe(path.join(customRootDir, "data"));
+    expect(getDefaultVmBundleDir(false)).not.toBe(getDefaultVmBundleDir(true));
   });
 });
 

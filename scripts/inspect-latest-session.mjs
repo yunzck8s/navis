@@ -34,7 +34,7 @@ function getUserDataDir() {
     return path.join(
       process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"),
       "@navis",
-      "desktop",
+      "desktop-dev",
     );
   }
   if (process.platform === "darwin") {
@@ -43,13 +43,13 @@ function getUserDataDir() {
       "Library",
       "Application Support",
       "@navis",
-      "desktop",
+      "desktop-dev",
     );
   }
   return path.join(
     process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
     "@navis",
-    "desktop",
+    "desktop-dev",
   );
 }
 

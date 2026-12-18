@@ -11,6 +11,18 @@ import type {
 } from "@navis/ipc-contract";
 import { isBlockedSystemPath } from "./pathSecurity.js";
 
+// Run before the single-instance lock and Chromium session initialization.
+export function configureUserData(
+  app: Pick<Electron.App, "isPackaged" | "getPath" | "setPath">,
+): void {
+  if (app.isPackaged) return;
+
+  const devDir = path.join(app.getPath("appData"), "@navis", "desktop-dev");
+  fs.mkdirSync(devDir, { recursive: true });
+  app.setPath("userData", devDir);
+  app.setPath("sessionData", devDir);
+}
+
 export interface StorageConfigPointer {
   version: 1;
   customRootDir?: string;

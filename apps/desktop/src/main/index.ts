@@ -32,6 +32,7 @@ import { SettingsStore } from "./settingsStore.js";
 import { SkillLoader } from "./skillLoader.js";
 import { SshBridge } from "./sshBridge.js";
 import {
+  configureUserData,
   resolveInitialStoragePaths,
   StorageManager,
 } from "./storageManager.js";
@@ -237,6 +238,7 @@ function broadcastStorageProgress(progress: StorageMigrationProgress): void {
   }
 }
 
+configureUserData(app);
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
@@ -255,9 +257,10 @@ if (!gotSingleInstanceLock) {
 
   app.whenReady().then(async () => {
     const userDataDir = app.getPath("userData");
+    const defaultVmBundleDir = getDefaultVmBundleDir(app.isPackaged);
     const initialPaths = resolveInitialStoragePaths(
       userDataDir,
-      getDefaultVmBundleDir(),
+      defaultVmBundleDir,
     );
     const dataDir = initialPaths.dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
@@ -452,7 +455,7 @@ if (!gotSingleInstanceLock) {
 
     const storageManager = new StorageManager({
       userDataDir,
-      defaultVmBundleDir: getDefaultVmBundleDir(),
+      defaultVmBundleDir,
       getDevLogPath: () => devLogger.logPath,
       hasActiveSessions: () => coworkManager?.hasActiveSessions() ?? false,
       pauseWatchers: () => coworkManager?.pauseWatchers(),

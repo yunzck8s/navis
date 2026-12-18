@@ -155,16 +155,17 @@ export function getDefaultVmServicePipePath(
   return path.join(os.homedir(), ".navis", "run", "navis-vm-darwin.sock");
 }
 
-export function getDefaultVmBundleDir(): string {
+export function getDefaultVmBundleDir(isPackaged = true): string {
   if (process.env.NAVIS_VM_BUNDLE_DIR) {
     return process.env.NAVIS_VM_BUNDLE_DIR;
   }
+  const bundle = isPackaged ? "vm-bundle" : "vm-bundle-dev";
   if (process.platform === "win32") {
     const localAppData =
       process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    return path.join(localAppData, "Navis", "vm-bundle");
+    return path.join(localAppData, "Navis", bundle);
   }
-  return path.join(os.homedir(), ".navis", "vm-bundle");
+  return path.join(os.homedir(), ".navis", bundle);
 }
 
 const REQUIRED_BUNDLE_DISKS_WIN = [
