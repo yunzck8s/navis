@@ -6,12 +6,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,12 +21,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/eventbus"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/dialer"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/knownhosts"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/pty"
+	"github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/stream"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/types"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/ssh/vault"
 	"github.com/yunzck8s/navis/services/ops-daemon/internal/store"
@@ -322,6 +327,74 @@ func saveTestHost(t *testing.T, st *store.Store, env *vault.Envelope, h store.SS
 	}
 	if err := st.UpsertSSHHost(context.Background(), h, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPTYHandshakeReceivesDecisionAfterEarlyResizeAndInput(t *testing.T) {
+	opts := &mockSSHOptions{password: "test", ptyResizeSeen: make(chan struct{}, 1)}
+	srv := startMockSSHServer(t, opts)
+	st, env, kh, mgr := setupDialerEnv(t, dialer.Options{})
+	saveTestHost(t, st, env, store.SSHHost{
+		ID: "first", Host: srv.host, Port: srv.port, Username: "alice",
+		AuthType: "password", VerifyHostKey: true,
+	}, &types.SecretPayload{Password: opts.password})
+
+	hub := stream.NewWSHub(pty.NewManager(mgr), kh, mgr)
+	kh.SetPromptEmitter(hub.BroadcastHostKeyPrompt)
+	ws := httptest.NewServer(http.HandlerFunc(hub.HandleWS))
+	defer ws.Close()
+	defer hub.Close()
+	url := "ws" + strings.TrimPrefix(ws.URL, "http")
+	lease, err := hub.IssueStreamLease("", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, url+"?token="+lease.StreamToken, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	send := func(frame types.WsClientFrame) {
+		t.Helper()
+		if err := wsjson.Write(ctx, conn, frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(op string) types.WsServerFrame {
+		t.Helper()
+		var frame types.WsServerFrame
+		if err := wsjson.Read(ctx, conn, &frame); err != nil {
+			t.Fatalf("waiting for %s: %v", op, err)
+		}
+		if frame.Op != op {
+			t.Fatalf("expected %s, got %s (%s)", op, frame.Op, frame.Code)
+		}
+		return frame
+	}
+
+	// Initial layout sends resize before the user can confirm the host key.
+	send(types.WsClientFrame{Op: "pty.open", ReqID: "p", HostID: "first"})
+	send(types.WsClientFrame{Op: "pty.resize", ReqID: "p", Cols: 80, Rows: 24})
+	send(types.WsClientFrame{Op: "pty.resize", ReqID: "p", Cols: 120, Rows: 36})
+	for _, text := range []string{"a", "b\n"} {
+		send(types.WsClientFrame{Op: "pty.in", ReqID: "p", DataBase64: base64.StdEncoding.EncodeToString([]byte(text))})
+	}
+	prompt := read("hostkey.prompt")
+	send(types.WsClientFrame{Op: "hostkey.decide", PromptID: prompt.PromptID, Decision: knownhosts.DecisionAcceptOnce})
+	read("pty.opened")
+	data, err := base64.StdEncoding.DecodeString(read("pty.out").DataBase64)
+	if err != nil || string(data) != "echo:ab\n" {
+		t.Fatalf("unexpected echo %q, err=%v", data, err)
+	}
+	select {
+	case <-opts.ptyResizeSeen:
+		if opts.lastCols.Load() != 120 || opts.lastRows.Load() != 36 {
+			t.Fatal("latest PTY size not applied")
+		}
+	case <-ctx.Done():
+		t.Fatal("missing PTY resize")
 	}
 }
 

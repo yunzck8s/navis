@@ -902,6 +902,15 @@ export const useSshStore = create<SshState>((set, get) => ({
 
   testConnection: async (req) => {
     try {
+      // The HTTP probe can immediately trigger a host key or 2FA prompt over WS.
+      await sshWsClient.ensureConnected();
+      if (sshWsClient.getState() !== "connected") {
+        const parsedError = pushErrorToast(
+          "连接测试失败",
+          { code: "DAEMON_DISCONNECTED", message: "SSH 验证通道未连接，请重试" },
+        );
+        return { ok: false, parsedError };
+      }
       const res = await getNavisApi().ssh.testConnection(req);
       if (res.ok) {
         useToastStore.getState().push({

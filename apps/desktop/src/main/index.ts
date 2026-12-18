@@ -46,6 +46,12 @@ import type {
 } from "../workers/workerMessages.js";
 
 const mainDir = path.dirname(fileURLToPath(import.meta.url));
+// Development runs under electron.exe. Give its taskbar group a Navis identity.
+const windowsDevAppId =
+  process.platform === "win32" && !app.isPackaged
+    ? "dev.navis.cowork.development"
+    : undefined;
+if (windowsDevAppId) app.setAppUserModelId(windowsDevAppId);
 
 // Must be called before app.whenReady() so `navis-file://` works inside sandboxed renderer.
 protocol.registerSchemesAsPrivileged([
@@ -139,6 +145,7 @@ function createMainWindow(): { win: BrowserWindow; material: "mica" | "vibrancy"
   const material = getWindowMaterial();
 
   const win = new BrowserWindow({
+    icon: desktopIntegration?.loadAppIcon(),
     width: 1400,
     height: 900,
     minWidth: 1024,
@@ -161,6 +168,15 @@ function createMainWindow(): { win: BrowserWindow; material: "mica" | "vibrancy"
       navigateOnDragDrop: false,
     },
   });
+
+  if (windowsDevAppId) {
+    win.setAppDetails({
+      appId: windowsDevAppId,
+      appIconPath: path.join(mainDir, "../../build/icon.ico"),
+      relaunchCommand: `"${process.execPath}" "${app.getAppPath()}"`,
+      relaunchDisplayName: "Navis",
+    });
+  }
 
   // Harden navigation & popups: never allow arbitrary external pages inside Electron window.
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));

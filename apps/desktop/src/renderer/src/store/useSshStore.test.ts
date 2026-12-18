@@ -200,6 +200,46 @@ describe("useSshStore", () => {
     expect(useSshStore.getState().activeTabId).toBe(created.data?.tab.tabId);
   });
 
+  it("waits for the prompt channel before testing a first-time SSH connection", async () => {
+    const testConnection = vi.fn(async () => ({ ok: true }));
+    (window as unknown as { navis: unknown }).navis = {
+      ssh: { testConnection },
+    };
+    const connect = vi
+      .spyOn(sshWsClient, "ensureConnected")
+      .mockResolvedValue(undefined);
+    vi.spyOn(sshWsClient, "getState").mockReturnValue("connected");
+    const req = {
+      host: {
+        title: "New host",
+        host: "example.org",
+        port: 22,
+        username: "ops",
+        authType: "password" as const,
+      },
+    };
+    const result = useSshStore.getState().testConnection(req);
+    expect(connect).toHaveBeenCalledOnce();
+    expect(testConnection).not.toHaveBeenCalled();
+    expect(await result).toMatchObject({ ok: true });
+    expect(testConnection).toHaveBeenCalledWith(req);
+  });
+
+  it("fails promptly when the SSH prompt channel cannot connect", async () => {
+    const testConnection = vi.fn(async () => ({ ok: true }));
+    (window as unknown as { navis: unknown }).navis = {
+      ssh: { testConnection },
+    };
+    vi.spyOn(sshWsClient, "ensureConnected").mockResolvedValue(undefined);
+    vi.spyOn(sshWsClient, "getState").mockReturnValue("disconnected");
+    const result = await useSshStore.getState().testConnection({ hostId: "h1" });
+    expect(result).toMatchObject({
+      ok: false,
+      parsedError: { code: "DAEMON_DISCONNECTED" },
+    });
+    expect(testConnection).not.toHaveBeenCalled();
+  });
+
   it("queues and resolves hostkey and 2FA prompts in FIFO order and forwards to sshWsClient", async () => {
     const decideHostKeySpy = vi
       .spyOn(sshWsClient, "decideHostKey")

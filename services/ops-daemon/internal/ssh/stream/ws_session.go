@@ -14,8 +14,9 @@ import (
 )
 
 type pendingPty struct {
-	ready  chan struct{}
 	cancel context.CancelFunc
+	size   *[2]int
+	input  []byte
 }
 
 type outItem struct {
@@ -262,10 +263,7 @@ func (s *wsSession) handlePtyOpen(frame types.WsClientFrame) {
 
 	ptyID := s.ptySessionID(frame.ReqID)
 	openCtx, openCancel := context.WithCancel(s.ctx)
-	pend := &pendingPty{
-		ready:  make(chan struct{}),
-		cancel: openCancel,
-	}
+	pend := &pendingPty{cancel: openCancel}
 
 	s.mu.Lock()
 	if s.closed {
@@ -334,16 +332,14 @@ func (s *wsSession) handlePtyOpen(frame types.WsClientFrame) {
 			},
 		})
 
-		s.mu.Lock()
-		if cur, ok := s.ptyPending[ptyID]; ok && cur == pend {
-			delete(s.ptyPending, ptyID)
-		}
-		s.mu.Unlock()
-		close(pend.ready)
-
 		if err != nil {
 			openCancel()
 			s.mu.Lock()
+			if s.ptyPending[ptyID] != pend {
+				s.mu.Unlock()
+				return
+			}
+			delete(s.ptyPending, ptyID)
 			delete(s.ptyIDs, ptyID)
 			delete(s.ptyHostByID, ptyID)
 			s.mu.Unlock()
@@ -367,6 +363,10 @@ func (s *wsSession) handlePtyOpen(frame types.WsClientFrame) {
 			return
 		}
 
+		if openCtx.Err() != nil {
+			_ = s.hub.pty.CloseSession(ptyID)
+			return
+		}
 		s.send(types.WsServerFrame{
 			Op:                     "pty.opened",
 			ReqID:                  frame.ReqID,
@@ -375,21 +375,34 @@ func (s *wsSession) handlePtyOpen(frame types.WsClientFrame) {
 			AgentForwarded:         info.AgentForwarded,
 			ShellIntegrationActive: info.ShellIntegrationActive,
 		})
+		s.flushPendingPty(ptyID, pend)
 	}()
 }
 
-func (s *wsSession) waitPtyReady(ptyID string) bool {
-	s.mu.Lock()
-	pend := s.ptyPending[ptyID]
-	s.mu.Unlock()
-	if pend == nil {
-		return true
-	}
-	select {
-	case <-pend.ready:
-		return true
-	case <-s.ctx.Done():
-		return false
+// The WS reader must stay free to dispatch hostkey.decide and auth2fa.reply
+// while Open is waiting. Drain early input in order before switching to live I/O.
+func (s *wsSession) flushPendingPty(ptyID string, pend *pendingPty) {
+	for {
+		s.mu.Lock()
+		if s.ptyPending[ptyID] != pend {
+			s.mu.Unlock()
+			return
+		}
+		size, input := pend.size, pend.input
+		if size == nil && len(input) == 0 {
+			delete(s.ptyPending, ptyID)
+			s.mu.Unlock()
+			return
+		}
+		pend.size, pend.input = nil, nil
+		s.mu.Unlock()
+
+		if size != nil {
+			_ = s.hub.pty.Resize(ptyID, size[0], size[1])
+		}
+		if len(input) > 0 {
+			_ = s.hub.pty.WriteInput(ptyID, input)
+		}
 	}
 }
 
@@ -403,6 +416,15 @@ func (s *wsSession) handlePtyIn(frame types.WsClientFrame) {
 	}
 	ptyID := s.ptySessionID(frame.ReqID)
 	s.mu.Lock()
+	pend := s.ptyPending[ptyID]
+	if pend != nil {
+		if len(pend.input)+len(data) > defaultMaxFrameBytes {
+			s.mu.Unlock()
+			s.send(types.WsServerFrame{Op: "backpressure", ReqID: frame.ReqID, DroppedCount: 1})
+			return
+		}
+		pend.input = append(pend.input, data...)
+	}
 	hostID := s.ptyHostByID[ptyID]
 	if hostID == "" {
 		hostID = s.scopedHostID
@@ -411,10 +433,9 @@ func (s *wsSession) handlePtyIn(frame types.WsClientFrame) {
 	if hostID != "" {
 		s.hub.notifyTyping(hostID)
 	}
-	if !s.waitPtyReady(ptyID) {
-		return
+	if pend == nil {
+		_ = s.hub.pty.WriteInput(ptyID, data)
 	}
-	_ = s.hub.pty.WriteInput(ptyID, data)
 }
 
 func (s *wsSession) handlePtyResize(frame types.WsClientFrame) {
@@ -422,9 +443,13 @@ func (s *wsSession) handlePtyResize(frame types.WsClientFrame) {
 		return
 	}
 	ptyID := s.ptySessionID(frame.ReqID)
-	if !s.waitPtyReady(ptyID) {
+	s.mu.Lock()
+	if pend := s.ptyPending[ptyID]; pend != nil {
+		pend.size = &[2]int{frame.Cols, frame.Rows}
+		s.mu.Unlock()
 		return
 	}
+	s.mu.Unlock()
 	_ = s.hub.pty.Resize(ptyID, frame.Cols, frame.Rows)
 }
 
@@ -441,10 +466,6 @@ func (s *wsSession) handlePtyClose(reqID string) {
 	s.mu.Unlock()
 	if pend != nil {
 		pend.cancel()
-		select {
-		case <-pend.ready:
-		case <-s.ctx.Done():
-		}
 	}
 	_ = s.hub.pty.CloseSession(ptyID)
 }

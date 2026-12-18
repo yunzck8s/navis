@@ -286,7 +286,7 @@ export class DesktopIntegrationManager {
     }
   }
 
-  private loadAppIcon(): Electron.NativeImage {
+  loadAppIcon(): Electron.NativeImage {
     const candidates = [
       path.join(this.deps.mainDir, "../../build/icon.ico"),
       path.join(this.deps.mainDir, "../../build/appicon.png"),
