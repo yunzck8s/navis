@@ -7,6 +7,10 @@ on:
         description: Release tag matching the desktop version (e.g. v0.0.1)
         required: true
         type: string
+      mac_build_only:
+        description: Build macOS installers as artifacts without publishing a release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,12 +23,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: macos-15-intel, platform: mac, arch: x64, target: dmg }
-          - { runner: macos-15, platform: mac, arch: arm64, target: dmg }
-          - { runner: windows-latest, platform: win, arch: x64, target: nsis }
-          - { runner: windows-11-arm, platform: win, arch: arm64, target: nsis }
-    runs-on: ${{ matrix.runner }}
+        platform: ${{ fromJSON(inputs.mac_build_only && '["mac"]' || '["mac","win"]') }}
+        arch: [x64, arm64]
+    runs-on: >-
+      ${{ matrix.platform == 'mac'
+          && (matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel')
+          || (matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest') }}
     env:
       TAG: ${{ inputs.tag }}
       ARCH: ${{ matrix.arch }}
@@ -61,7 +65,7 @@ jobs:
         working-directory: apps/desktop
         shell: bash
         run: |
-          npx --no-install electron-builder --${{ matrix.platform }} ${{ matrix.target }} --"$ARCH" --publish never \
+          npx --no-install electron-builder --${{ matrix.platform }} ${{ matrix.platform == 'mac' && 'dmg' || 'nsis' }} --"$ARCH" --publish never \
             --config electron-builder.yml -c.mac.identity=- '-c.artifactName=Navis-${version}-${{ matrix.platform }}-${arch}.${ext}'
           echo "output=apps/desktop/release/${TAG#v}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
@@ -74,6 +78,7 @@ jobs:
           compression-level: 0
 
   publish:
+    if: ${{ !inputs.mac_build_only }}
     needs: build
     runs-on: ubuntu-latest
     permissions:

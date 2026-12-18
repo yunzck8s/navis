@@ -801,7 +801,7 @@ export class OpsDaemonClient {
           );
         }
       });
-      if (typeof child.pid === "number") {
+      if (process.platform === "win32" && typeof child.pid === "number") {
         this.jobId = this.native.createProcessJob(child.pid, true);
       }
 

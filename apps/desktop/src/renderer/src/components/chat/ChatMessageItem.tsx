@@ -152,6 +152,7 @@ export function classifyStructuredError(
   code?: string,
   message?: string,
 ): StructuredErrorCategory {
+  if (code === "PROXY_LEASE_UNAVAILABLE") return "network";
   const combined = `${code ?? ""} ${message ?? ""}`.toLowerCase();
   if (
     /context_length|maximum context|context window|context overflow|too many tokens|prompt is too long|上下文超限|超出.*窗口|token.*超限/.test(

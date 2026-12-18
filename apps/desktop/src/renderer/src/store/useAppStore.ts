@@ -3246,12 +3246,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         afterState.activeSession?.profileId ??
         afterState.sessions.find((s) => s.id === event.sessionId)?.profileId ??
         "default";
+      const leaseUnavailable = event.code === "PROXY_LEASE_UNAVAILABLE";
       navisToast.error("模型网关连接异常", {
         id: `navis:llm:error:${profileId}`,
         description: event.message,
         action: {
-          label: "模型设置",
-          onClick: () => get().openSettings("models"),
+          label: leaseUnavailable ? "开发者设置" : "模型设置",
+          onClick: () => get().openSettings(leaseUnavailable ? "developer" : "models"),
         },
       });
     }

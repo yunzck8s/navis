@@ -971,6 +971,11 @@ describe("Phase 2 Chat UX: Tree Branching, SessionTreePopover, DiagnosticContext
         expectedCategory: "quota",
       },
       {
+        code: "PROXY_LEASE_UNAVAILABLE",
+        message: "ops-daemon 本地网关租约暂不可用；出于安全策略，严禁向 Agent 工作进程或沙箱直接传递原始 API 密钥。",
+        expectedCategory: "network",
+      },
+      {
         code: "ECONNREFUSED",
         message: "ops-daemon gateway connection lost",
         expectedCategory: "network",

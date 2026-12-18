@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoworkManager } from "../src/main/coworkManager.js";
 import { LOCAL_NO_KEY_SENTINEL } from "../src/main/modelPresets.js";
 import { OpsDaemonClient } from "../src/main/opsDaemonClient.js";
+import { getNativeBridge } from "../src/main/nativeBridge.js";
 import { SkillLoader } from "../src/main/skillLoader.js";
 import { VmClient } from "../src/main/vmClient.js";
 import {
@@ -38,6 +39,26 @@ afterEach(async () => {
     if (task) {
       await task();
     }
+  }
+});
+
+it("starts the daemon on macOS without Windows Job Objects", async () => {
+  const daemon = new OpsDaemonClient(mkTemp());
+  const binary = daemon["discoverDaemonBinary"]();
+  if (!binary) throw new Error("Missing ops-daemon binary");
+  vi.stubEnv("NAVIS_OPS_DAEMON_BIN", binary);
+  const createJob = vi.spyOn(getNativeBridge(), "createProcessJob").mockImplementation(() => {
+    throw new Error("create_process_job is only supported on Windows (Job Objects)");
+  });
+  vi.stubGlobal("process", Object.create(process, { platform: { value: "darwin" } }));
+  try {
+    expect(await daemon.start()).toBe(true);
+    expect(createJob).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+    createJob.mockRestore();
+    vi.unstubAllEnvs();
+    daemon.stop();
   }
 });
 
