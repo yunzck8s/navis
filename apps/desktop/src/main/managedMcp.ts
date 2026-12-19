@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { OMITTED, redactEvidenceText } from "../shared/evidenceRedaction.js";
 import { guests, verifiedGuest } from "../shared/managedGuests.js";
+import { expandMacSystemPath } from "./macSystemPath.js";
 
 export function managedMcpReadiness() {
   return (["search", "diagnose"] as const).map((action) => {
@@ -21,7 +22,8 @@ export function managedMcpLaunchOptions(_id: string, _privateDir: string): never
 }
 
 /** Only for a fresh, broker-owned directory. This limits inheritance, not I/O. */
-export function isolatedStdioOptions(privateDir: string) {
+export function isolatedStdioOptions(directory: string) {
+  const privateDir = expandMacSystemPath(directory);
   if (!path.isAbsolute(privateDir) || path.parse(privateDir).root === privateDir) {
     throw new Error("受管进程需要独立的绝对目录");
   }

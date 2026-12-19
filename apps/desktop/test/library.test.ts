@@ -91,6 +91,17 @@ describe("role documents", () => {
     expect(() => skills.preview(dir)).toThrow(/64 KiB/);
   });
 
+  it("rejects redirected ancestors and traversal before reading role documents", () => {
+    const { dir, skills } = fixture();
+    const parent = path.join(root, "parent");
+    fs.mkdirSync(parent);
+    fs.renameSync(dir, path.join(parent, "incoming"));
+    const alias = path.join(root, "alias");
+    fs.symlinkSync(parent, alias, "junction");
+    expect(() => skills.preview(path.join(alias, "incoming"))).toThrow(/链接目录/);
+    expect(() => skills.preview(parent + path.sep + ".." + path.sep + "parent" + path.sep + "incoming")).toThrow();
+  });
+
   it("rejects directory junctions, file hard links and edited snapshots", () => {
     const { dir, skills } = fixture();
     const linked = path.join(dir, "other");

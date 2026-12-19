@@ -12,6 +12,7 @@ import {
 import { exaAddress, publicSearchAddress } from "../src/main/managedSearch.js";
 import { guests } from "../src/shared/managedGuests.js";
 import { managedMcpReadiness } from "../src/main/managedMcp.js";
+import { expandMacSystemPath } from "../src/main/macSystemPath.js";
 import { evaluateJob } from "../src/workers/managedToolWorker.js";
 
 const fixture = JSON.stringify({
@@ -221,6 +222,15 @@ it("passes a single snapshot to pi-lens and an in-memory TypeScript service with
     expect.any(AbortSignal),
   );
 }, 10000);
+it("expands only exact macOS system prefixes without resolving nested links", () => {
+  for (const prefix of ["/var", "/tmp"]) {
+    const file = prefix + "/nested/link/file.ts";
+    expect(expandMacSystemPath(file)).toBe(process.platform === "darwin" ? "/private" + file : file);
+    expect(expandMacSystemPath("/private" + file)).toBe("/private" + file);
+    expect(expandMacSystemPath(prefix + "-other/file.ts")).toBe(prefix + "-other/file.ts");
+  }
+});
+
 it("denies oversize, linked, binary and hidden credentials, even under a trusted root", () => {
   const root = folder();
   for (const [name, text] of [

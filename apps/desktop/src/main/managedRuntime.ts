@@ -26,9 +26,10 @@ export function executeManaged(job: GuestJob, commandId: string, signal: AbortSi
   };
   let proc: UtilityProcess;
   try {
+    const options = isolatedStdioOptions(cwd);
     proc = utilityProcess.fork(worker, [], {
-      cwd,
-      env: isolatedStdioOptions(cwd).env,
+      cwd: options.cwd,
+      env: options.env,
       serviceName: "navis-managed-" + job.action,
       stdio: "ignore",
       execArgv: [],

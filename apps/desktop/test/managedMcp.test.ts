@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmdirSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -36,12 +36,15 @@ describe("managed MCP trials", () => {
     const root = mkdtempSync(path.join(tmpdir(), "navis managed mcp "));
     try {
       const options = isolatedStdioOptions(root);
+      const expected = process.platform === "darwin" ? realpathSync.native(root) : root;
+      expect(options.cwd).toBe(expected);
+      expect(new Set(Object.values(options.env))).toEqual(new Set([expected]));
       expect(options.shell).toBe(false);
       expect(Object.keys(options.env).sort()).toEqual(["APPDATA", "HOME", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "USERPROFILE"]);
       const result = execFileSync(process.execPath, ["-e",
         "console.log(JSON.stringify({ home: process.env.HOME, cwd: process.cwd(), proxy: !!process.env.HTTP_PROXY, key: !!process.env.OPENAI_API_KEY }))",
       ], { ...options, timeout: 10_000 });
-      expect(JSON.parse(result.toString())).toEqual({ home: root, cwd: root, proxy: false, key: false });
+      expect(JSON.parse(result.toString())).toEqual({ home: expected, cwd: expected, proxy: false, key: false });
     } finally {
       rmdirSync(root);
     }

@@ -5,6 +5,7 @@ import { LibrarySkillId, type LibraryApi, type LibraryPreview, type LibrarySkill
 import { z } from "zod";
 import { guidanceArchive, guidanceSource, guidanceForPrompt } from "./webGuidance.js";
 import { LibraryFiles } from "./libraryFiles.js";
+import { expandMacSystemPath } from "./macSystemPath.js";
 import { getNativeBridge } from "./nativeBridge.js";
 
 export interface RoleSkill {
@@ -28,8 +29,13 @@ const stored = z.object({
   text: z.string().min(1).max(3_000_000),
 }).strict();
 
-function readDocuments(root: string) {
-  if (!path.isAbsolute(root) || (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(root))) {
+function readDocuments(directory: string) {
+  const root = expandMacSystemPath(directory);
+  if (
+    !path.isAbsolute(root) ||
+    path.normalize(root) !== root ||
+    (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(root))
+  ) {
     throw new Error("请从本地目录导入技能。");
   }
   for (let dir = root; dir !== path.dirname(dir); dir = path.dirname(dir)) {

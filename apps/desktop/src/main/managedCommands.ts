@@ -5,6 +5,7 @@ import type { CoworkSession, ManagedToolRequest, ManagedToolResult } from "@navi
 import { type GuestJob, sha256, verifiedGuest } from "../shared/managedGuests.js";
 import { OMITTED, redactEvidenceText } from "../shared/evidenceRedaction.js";
 import { publicSearchPermit } from "./managedMcp.js";
+import { expandMacSystemPath } from "./macSystemPath.js";
 import { searchExa } from "./managedSearch.js";
 
 export const extensions = [
@@ -24,7 +25,8 @@ export const extensions = [
   "json",
 ];
 
-export function readDiagnosticSnapshot(file: string) {
+export function readDiagnosticSnapshot(selection: string) {
+  const file = expandMacSystemPath(selection);
   const name = path.basename(file);
   const ext = path.extname(file).slice(1).toLowerCase();
   if (
