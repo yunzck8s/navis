@@ -225,7 +225,8 @@ navis/
 - 发布前提高 `apps/desktop/package.json` 的 `version`，同步 `package-lock.json` 中的桌面工作区版本。在 `main` 上运行 [Desktop release](../.github/workflows/release.yml)，输入与版本一致的 `vX.Y.Z` 标签，关闭 `mac_build_only`。沿用四个安装包的文件名 `Navis-X.Y.Z-win-{x64,arm64}.exe` 与 `Navis-X.Y.Z-mac-{x64,arm64}.dmg`。v0.0.1 没有更新入口，用户需手动安装首个含更新功能的版本。
 - Windows NSIS 与 macOS DMG 版启动约 15 秒后检查，之后每 6 小时检查一次。“设置 → 桌面应用 → 应用更新”可手动检查。开发、离线冒烟测试和商店版不访问更新源。主进程匿名读取 [GitHub Releases 列表](https://docs.github.com/en/rest/releases/releases#list-releases)的最近 100 条，按数字比较正式版标签，排除草稿、预发布和 VM 镜像。使用当前客户端架构选择文件。
 - 侧栏仅在发现更新后提供升级操作。`navis.updates` 的调用不接收路径或 URL。主进程从固定仓库下载，按 [GitHub 发布资产](https://docs.github.com/en/rest/releases/assets#get-a-release-asset) 的大小与 SHA-256 校验，成功后缓存于 `userData/desktop-updates`。安装前再次校验。摘要与文件来自同一发布渠道，无法独立证明发行者身份。当前安装包未使用发行者证书签名，保留系统下载来源标记并由用户确认安装。
-- 有活动任务或正在迁移数据时暂停安装。确认后 Windows 打开安装向导，macOS 打开磁盘映像供用户拖入“应用程序”替换。仅在系统成功打开文件后退出 Navis。若用户取消，已下载的有效安装包可在下次检查后继续使用。
+- Windows 应用内升级在下载前确认一次。校验通过后主进程通过 Windows Shell 传入固定 NSIS 参数 `/S --updated --force-run`，沿用原安装目录和安装范围，完成后自动重启。保留系统安全提示和首次安装向导。已发布的 v0.0.2 和 v0.0.3 客户端仍会打开旧向导。macOS 继续下载并打开磁盘映像，用户将应用拖入“应用程序”替换。
+- 有活动任务或正在迁移数据时暂停安装。下载期间新增任务会使安装进入待确认状态，已校验的安装包可在任务结束后复用。仅在系统成功启动安装程序或打开磁盘映像后退出 Navis。
 - 验收时用两次递增的正式发布验证。旧客户端显示新版本，完成安装后再次检查应显示“已是最新版本”。本地回归可运行 `npm run test --workspace @navis/desktop -- test/appUpdater.test.ts test/appUpdates.test.tsx`，使用隔离目录和模拟发布数据，不会执行安装包。
 
 ### 4.2 Rust 进程内原生插件层（`packages/navis-native`）

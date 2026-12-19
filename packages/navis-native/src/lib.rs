@@ -2,6 +2,8 @@ pub mod credentials;
 pub mod process_job;
 pub mod safe_fs;
 pub mod system_net;
+#[cfg(windows)]
+mod windows_update;
 
 use napi_derive::napi;
 

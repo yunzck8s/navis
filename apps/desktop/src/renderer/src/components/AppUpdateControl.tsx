@@ -86,9 +86,9 @@ export function AppUpdateControl({ sidebar = false }: { sidebar?: boolean }) {
     idle: "检查更新",
     checking: "检查中…",
     current: "检查更新",
-    available: sidebar && version ? "升级到 " + version : "下载更新",
+    available: sidebar && version ? "升级到 " + version : mac ? "下载更新" : "升级并重启",
     downloading: percent === undefined ? "下载中…" : "下载中 " + percent + "%",
-    ready: mac ? "打开 DMG" : "退出并安装",
+    ready: mac ? "打开 DMG" : "升级并重启",
     installing: mac ? "正在打开 DMG…" : "正在启动安装…",
     error: "重新检查更新",
   };
@@ -97,11 +97,12 @@ export function AppUpdateControl({ sidebar = false }: { sidebar?: boolean }) {
     idle: "",
     checking: "正在检查是否有新版本…",
     current: "已是最新版本。",
-    available: (version ? "发现新版本 " + version : "发现新版本") + "，下载后可手动安装。",
+    available: (version ? "发现新版本 " + version : "发现新版本") +
+      (mac ? "，下载后可手动安装。" : "，确认后将自动下载、安装并重启。"),
     downloading: "正在下载 " + target,
     ready: target + (mac
       ? " 已下载。打开镜像后 Navis 将退出，请将应用拖入“应用程序”。"
-      : " 已下载。确认后将退出 Navis 并启动安装向导。"),
+      : " 已下载。确认后将自动安装并重启 Navis。"),
     installing: mac ? "正在打开安装镜像。" : "正在启动安装向导。",
     error: "更新失败，请重新检查。",
   };
@@ -115,7 +116,7 @@ export function AppUpdateControl({ sidebar = false }: { sidebar?: boolean }) {
       leftIcon={sidebar && (
         <NavisIcon icon={ready ? PackageOpen : retrying ? RotateCw : Download} scale="sm" />
       )}
-      onClick={() => void run(available ? "download" : ready ? "install" : "check")}
+      onClick={() => void run(available && mac ? "download" : available || ready ? "install" : "check")}
     >
       <span className="truncate">{labels[status]}</span>
     </Button>

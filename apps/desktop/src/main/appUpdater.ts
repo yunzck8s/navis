@@ -18,7 +18,7 @@ interface UpdateOptions {
   directory: string;
   changed: (state: AppUpdateState) => void;
   busy: () => boolean;
-  confirm: (version: string) => Promise<boolean>;
+  confirm: (version: string, needsDownload: boolean) => Promise<boolean>;
   open: (file: string) => Promise<string>;
   quit: () => void;
 }
@@ -97,30 +97,45 @@ export class AppUpdater {
 
   async download() {
     if (this.state.status !== "available" || !this.installer) return this.state;
+    if (await this.fetchPackage(this.installer)) return this.set("ready");
+    return this.state;
+  }
+
+  private async fetchPackage(installer: Installer) {
     this.set("downloading", undefined, 0);
     try {
-      await downloadInstaller(this.options.directory, this.installer, (pct) => {
+      await downloadInstaller(this.options.directory, installer, (pct) => {
         if (this.state.progress !== pct) this.set("downloading", undefined, pct);
       });
-      return this.set("ready");
+      return true;
     } catch (error) {
-      return this.set(
+      this.set(
         "error",
         error instanceof UpdateError ? error.message : "下载失败，请检查网络和磁盘空间后重试。",
       );
+      return false;
     }
   }
 
   async install() {
-    if (this.state.status !== "ready" || !this.installer) return this.state;
+    const previous = this.state.status;
+    const needsDownload = this.state.platform === "win32" && previous === "available";
+    if ((!needsDownload && previous !== "ready") || !this.installer) return this.state;
+    const installer = this.installer;
     const { busy, confirm, open, directory, quit } = this.options;
     const blocked = "有任务或数据迁移正在进行，请结束后再安装。";
-    if (busy()) return this.set("ready", blocked);
+    if (busy()) return this.set(previous, blocked);
     this.set("installing");
+    let downloaded = !needsDownload;
     try {
-      if (!(await confirm(this.installer.version))) return this.set("ready");
-      const file = path.join(directory, this.installer.name);
-      if (!(await verifyInstaller(file, this.installer))) {
+      if (!(await confirm(installer.version, needsDownload))) return this.set(previous);
+      if (needsDownload) {
+        if (!(await this.fetchPackage(installer))) return this.state;
+        downloaded = true;
+        this.set("installing");
+      }
+      const file = path.join(directory, installer.name);
+      if (!(await verifyInstaller(file, installer))) {
         return this.set("error", "安装包丢失或校验失败，请重新下载。");
       }
       if (busy()) return this.set("ready", blocked);
@@ -128,7 +143,7 @@ export class AppUpdater {
       quit();
       return this.state;
     } catch {
-      return this.set("ready", "无法启动安装程序，请重试。");
+      return this.set(downloaded ? "ready" : previous, "无法启动安装程序，请重试。");
     }
   }
 }

@@ -24,6 +24,7 @@ import { createDevLogger } from "./devLogger.js";
 import { registerAllEipcHandlers } from "./ipcHandlers.js";
 import { K8sBridge } from "./k8sBridge.js";
 import { LocalPtyManager } from "./localPtyManager.js";
+import { getNativeBridge } from "./nativeBridge.js";
 import { OpsDaemonClient } from "./opsDaemonClient.js";
 import {
   PHASE0_SMOKE_SWITCH,
@@ -535,24 +536,31 @@ if (!gotSingleInstanceLock) {
         coworkManager?.agentRuns.hasActive() ||
         coworkManager?.listBackgroundTasks().some((task) => task.status === "running"),
       ),
-      confirm: async (version) => {
+      confirm: async (version, needsDownload) => {
         if (!mainWindow || mainWindow.isDestroyed()) return false;
         const mac = process.platform === "darwin";
         const result = await dialog.showMessageBox(mainWindow, {
           type: "warning",
-          buttons: ["稍后", mac ? "退出并打开磁盘映像" : "退出并安装"],
+          buttons: ["稍后", mac ? "退出并打开磁盘映像" : "升级并重启"],
           defaultId: 0,
           cancelId: 0,
           message: `安装 Navis v${version}？`,
           detail: [
-            "安装包来自 GitHub（yunzck8s/navis），已核对 SHA-256，未使用发行者证书签名。",
+            "安装包来自 GitHub（yunzck8s/navis），未使用发行者证书签名。",
             "Navis 将退出，终端和远程连接会断开。请先保存工作。",
-            mac ? "请将新版 Navis 拖入「应用程序」并替换旧版。" : "请按照安装向导完成升级。",
+            mac ? "请将新版 Navis 拖入「应用程序」并替换旧版。"
+              : (needsDownload ? "下载并校验通过后" : "校验通过后") + "将自动安装并重新启动 Navis。",
           ].join("\n\n"),
         });
         return result.response === 1;
       },
-      open: (file) => shell.openPath(file),
+      open: async (file) => {
+        if (process.platform !== "win32") return shell.openPath(file);
+        const launch = getNativeBridge().launchWindowsUpdate;
+        if (!launch) throw new Error("Windows update launcher unavailable");
+        launch(file);
+        return "";
+      },
       quit: () => app.quit(),
     });
     updates.start();

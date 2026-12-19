@@ -38,21 +38,20 @@ afterEach(() => {
 });
 
 describe("desktop updates", () => {
-  it("offers the upgrade in the sidebar only for a newer release and waits for explicit installation", async () => {
+  it("starts the Windows download and restart flow from one sidebar action", async () => {
     const { updates, emit, listeners } = setup();
     const view = render(<Sidebar />);
     await act(async () => {});
     expect(screen.queryByRole("button", { name: /更新|升级/ })).toBeNull();
     emit(available);
     expect(updates.download).not.toHaveBeenCalled();
+    updates.install.mockResolvedValueOnce(available); // Native installation dialog cancelled.
     await click("升级到 1.1.0");
-    expect(updates.download).toHaveBeenCalledOnce();
-    expect(updates.install).not.toHaveBeenCalled();
-    updates.install.mockResolvedValueOnce(ready); // Native installation dialog cancelled.
-    await click("退出并安装");
-    expect(button("退出并安装")).toBeEnabled();
+    expect(updates.download).not.toHaveBeenCalled();
+    expect(updates.install).toHaveBeenCalledOnce();
+    expect(button("升级到 1.1.0")).toBeEnabled();
     updates.install.mockResolvedValueOnce({ ...ready, status: "installing" });
-    await click("退出并安装");
+    await click("升级到 1.1.0");
     expect(button("正在启动安装…")).toBeDisabled();
     view.unmount();
     expect(listeners.size).toBe(0);
@@ -80,11 +79,11 @@ describe("desktop updates", () => {
   it("ignores stale async replies and updates progress in both surfaces", async () => {
     const { updates, emit } = setup(available);
     let finish!: (state: AppUpdateState) => void;
-    updates.download.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    updates.install.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     render(<><AppUpdateControl sidebar /><AppUpdateControl /></>);
-    await screen.findByText("下载更新");
-    fireEvent.click(button("下载更新"));
-    expect(button("下载更新")).toBeDisabled();
+    await screen.findByText("升级并重启");
+    fireEvent.click(button("升级并重启"));
+    expect(button("升级并重启")).toBeDisabled();
     emit({ ...available, status: "downloading" });
     const bar = screen.getByRole("progressbar", { name: "更新下载进度" });
     expect(bar).not.toHaveAttribute("value");
@@ -94,8 +93,8 @@ describe("desktop updates", () => {
     emit(ready);
     await act(async () => { finish(available); });
     expect(screen.queryByRole("progressbar")).toBeNull();
-    expect(screen.getAllByRole("button", { name: "退出并安装" })).toHaveLength(2);
-    expect(updates.install).not.toHaveBeenCalled();
+    expect(screen.getAllByRole("button", { name: "升级并重启" })).toHaveLength(2);
+    expect(updates.install).toHaveBeenCalledOnce();
   });
 
   it("keeps the latest macOS DMG notification ahead of a delayed initial snapshot", async () => {
@@ -114,7 +113,7 @@ describe("desktop updates", () => {
     render(<><AppUpdateControl sidebar /><AppUpdateControl /></>);
     emit({ ...ready, message });
     expect(screen.getAllByText(message)).toHaveLength(2);
-    expect(screen.getAllByRole("button", { name: "退出并安装" })).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "升级并重启" })).toHaveLength(2);
     emit(ready);
     expect(screen.queryByText(message)).toBeNull();
   });
@@ -133,7 +132,7 @@ describe("desktop updates", () => {
   });
 
   it("keeps failed downloads visible in the sidebar and retries by checking first", async () => {
-    const { updates, emit } = setup(available);
+    const { updates, emit } = setup({ ...available, platform: "darwin" });
     updates.download.mockResolvedValueOnce({ ...available, status: "error", message: "下载失败" });
     updates.check.mockResolvedValueOnce({ ...available, status: "checking" });
     render(<AppUpdateControl sidebar />);

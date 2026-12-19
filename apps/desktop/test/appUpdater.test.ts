@@ -145,6 +145,43 @@ describe("desktop update lifecycle", () => {
     expect(request).toHaveBeenCalledTimes(2);
   });
 
+  it("confirms a Windows upgrade once, then downloads, verifies and launches without another click", async () => {
+    const { updates, confirm, open, quit, changed } = setup();
+    await updates.check();
+    await Promise.all([updates.install(), updates.install()]);
+    expect(confirm).toHaveBeenCalledExactlyOnceWith("1.10.0", true);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(changed).toHaveBeenCalledWith(expect.objectContaining({ status: "downloading", progress: 100 }));
+    expect(open).toHaveBeenCalledExactlyOnceWith(path.join(directory, release().assets[0].name));
+    expect(quit).toHaveBeenCalledOnce();
+    expect(open.mock.invocationCallOrder[0]).toBeLessThan(quit.mock.invocationCallOrder[0]);
+  });
+
+  it("cancels before downloading and never launches a corrupted automatic update", async () => {
+    const { updates, confirm, open, quit } = setup();
+    await updates.check();
+    confirm.mockResolvedValueOnce(false);
+    expect((await updates.install()).status).toBe("available");
+    expect(request).toHaveBeenCalledTimes(1);
+    request.mockResolvedValueOnce(new Response("x".repeat(bytes.length)));
+    expect((await updates.install()).status).toBe("error");
+    expect(open).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+  });
+
+  it("defers to an explicit retry when a task starts during an automatic download", async () => {
+    const { updates, busy, open, quit, confirm } = setup();
+    await updates.check();
+    busy.mockReturnValueOnce(false).mockReturnValueOnce(true);
+    expect(await updates.install()).toMatchObject({ status: "ready", message: expect.stringContaining("正在进行") });
+    expect(open).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+    await updates.install();
+    expect(confirm).toHaveBeenLastCalledWith("1.10.0", false);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(quit).toHaveBeenCalledOnce();
+  });
+
   it("downloads only on demand, reuses a verified cache and quits only after confirmed launch", async () => {
     const { updates, changed } = setup();
     await Promise.all([updates.check(), updates.check()]);

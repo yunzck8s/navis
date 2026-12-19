@@ -66,6 +66,9 @@ export function closeProcessJob(jobId: string): boolean;
 /** Checks whether the OS process with `pid` is currently running. */
 export function isProcessAlive(pid: number): boolean;
 
+/** Windows only. Starts a verified NSIS update with fixed install and restart flags. */
+export const launchWindowsUpdate: ((file: string) => void) | undefined;
+
 /**
  * Encrypts a UTF-8 secret using OS credential protection (Windows DPAPI with
  * `CRYPTPROTECT_UI_FORBIDDEN`, or macOS Keychain-stored 256-bit wrapping key

@@ -122,6 +122,7 @@ const {
 } = nativeBinding;
 
 module.exports = {
+  launchWindowsUpdate: nativeBinding.launchWindowsUpdate,
   nativeInfo,
   validatePathWithinRoot,
   readSafeFile,

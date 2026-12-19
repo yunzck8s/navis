@@ -25,6 +25,10 @@ async function run() {
   assert.ok(Array.isArray(info.capabilities));
   assert.ok(info.capabilities.includes('safe_fs'));
   if (process.platform === 'win32') {
+    assert.equal(typeof native.launchWindowsUpdate, 'function');
+    for (const invalid of ['relative.exe', 'C:\\other\\file.exe', 'C:\\desktop-updates\\file.cmd']) {
+      assert.throws(() => native.launchWindowsUpdate(invalid), /Invalid update path/);
+    }
     assert.ok(info.capabilities.includes('process_job'));
     assert.ok(info.capabilities.includes('dpapi_credentials'));
     assert.ok(info.capabilities.includes('wininet_proxy'));

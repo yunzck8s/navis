@@ -23,6 +23,7 @@ export interface NativeInfo {
 }
 
 export interface NavisNativeAddon {
+  launchWindowsUpdate?: (file: string) => void;
   validatePathWithinRoot(root: string, target: string): string;
   readSafeFile(root: string, relativePath: string, maxBytes?: number): Buffer;
   writeSafeFile(
@@ -293,6 +294,7 @@ function wrapRawNativeModule(raw: Record<string, unknown>): NavisNativeAddon | n
   const terminateJob = fn("terminateProcessJob", "terminate_process_job");
   const closeJob = fn("closeProcessJob", "close_process_job");
   const isAlive = fn("isProcessAlive", "is_process_alive");
+  const launchUpdate = fn("launchWindowsUpdate", "launch_windows_update");
   const encrypt = fn("encryptSecret", "encrypt_secret");
   const decrypt = fn("decryptSecret", "decrypt_secret");
   const getProxy = fn("getSystemProxy", "get_system_proxy");
@@ -304,6 +306,7 @@ function wrapRawNativeModule(raw: Record<string, unknown>): NavisNativeAddon | n
   }
 
   return {
+    launchWindowsUpdate: launchUpdate ? (file) => launchUpdate(file) : undefined,
     validatePathWithinRoot: (r, t) => String(validatePath(r, t)),
     readSafeFile: (r, rel, max) =>
       readSafe
