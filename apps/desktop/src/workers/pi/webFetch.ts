@@ -2,10 +2,45 @@ import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import { BlockList, isIP, type LookupFunction } from "node:net";
+import { checkServerIdentity, rootCertificates } from "node:tls";
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_CHARS = 30_000;
 const MAX_REDIRECTS = 5;
+const MAX_DOH_BYTES = 16 * 1024;
+const MAX_DOH_ADDRESSES = 8;
+const DOH_RESOLVER_TIMEOUT_MS = 3_500;
+const VALID_DOH_HOSTNAME =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+export interface DohResolverEndpoint {
+  readonly ip: string;
+  readonly path: string;
+}
+
+export type DohQueryFn = (
+  resolver: DohResolverEndpoint,
+  host: string,
+  family: 4 | 6,
+  signal: AbortSignal,
+) => Promise<unknown>;
+
+const DOH_RESOLVERS: readonly DohResolverEndpoint[] = [
+  { ip: "1.1.1.1", path: "/dns-query" },
+  { ip: "8.8.8.8", path: "/resolve" },
+];
+
+const fakeIpV4 = new BlockList();
+fakeIpV4.addSubnet("198.18.0.0", 15, "ipv4");
+
+class DohRejectionError extends Error {}
+class DohTransientError extends Error {}
+
+function createAbortError(reason?: unknown): Error {
+  return reason instanceof Error
+    ? reason
+    : new DOMException("The operation was aborted.", "AbortError");
+}
 
 // Exclude special-use networks, including transition and documentation ranges.
 const blocked = new BlockList();
@@ -111,32 +146,304 @@ export function isPublicWebUrl(raw: string): boolean {
   }
 }
 
+function normalizeDohHostname(host: string): string {
+  const queryName = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (
+    queryName.length === 0 ||
+    queryName.length > 253 ||
+    isIP(queryName) !== 0 ||
+    !VALID_DOH_HOSTNAME.test(queryName)
+  ) {
+    throw new DohRejectionError("无法解析为公开网络地址");
+  }
+  return queryName;
+}
+
+function parseDohAnswerRecords(
+  payload: unknown,
+  expectedFamily: 4 | 6,
+): dns.LookupAddress[] {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw new DohTransientError("DoH 响应格式异常");
+  }
+  const record = payload as Record<string, unknown>;
+  const status = record.Status;
+  if (typeof status !== "number" || !Number.isInteger(status)) {
+    throw new DohTransientError("DoH 响应状态异常");
+  }
+  if (status === 2 || status === 5) {
+    throw new DohTransientError(`DoH 瞬态状态码: ${status}`);
+  }
+  if (status !== 0) {
+    throw new DohRejectionError("无法解析为公开网络地址");
+  }
+  const answer = record.Answer;
+  if (answer === undefined || answer === null) {
+    return [];
+  }
+  if (!Array.isArray(answer)) {
+    throw new DohTransientError("DoH Answer 格式异常");
+  }
+
+  // Validate EVERY A/AAAA record across the entire Answer before deduplicating or truncating.
+  const seen = new Set<string>();
+  const validated: dns.LookupAddress[] = [];
+  for (const entry of answer) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      continue;
+    }
+    const item = entry as Record<string, unknown>;
+    if (item.type !== 1 && item.type !== 28) {
+      continue;
+    }
+    const entryFamily: 4 | 6 = item.type === 1 ? 4 : 6;
+    if (typeof item.data !== "string") {
+      throw new DohRejectionError("无法解析为公开网络地址");
+    }
+    const address = item.data.trim();
+    if (isIP(address) !== entryFamily || !isPublicAddress(address)) {
+      throw new DohRejectionError("无法解析为公开网络地址");
+    }
+    if (entryFamily === expectedFamily && !seen.has(address)) {
+      seen.add(address);
+      validated.push({ address, family: expectedFamily });
+    }
+  }
+  return validated.slice(0, MAX_DOH_ADDRESSES);
+}
+
+const defaultQueryDohJson: DohQueryFn = (resolver, host, family, signal) => {
+  if (signal.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  const reqSignal = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(DOH_RESOLVER_TIMEOUT_MS),
+  ]);
+  const queryType = family === 4 ? "A" : "AAAA";
+  return new Promise<unknown>((resolve, reject) => {
+    let settled = false;
+    const settleResolve = (value: unknown) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const settleReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      if (signal.aborted) {
+        reject(createAbortError(signal.reason));
+      } else if (err instanceof DohTransientError) {
+        reject(err);
+      } else {
+        reject(
+          new DohTransientError(
+            err instanceof Error ? err.message : "DoH 请求失败",
+          ),
+        );
+      }
+    };
+
+    // Connect by literal IPv4 without TLS SNI to prevent domain-sniffing hijack
+    // and avoid DEP0123 IP SNI warnings; validate IP SAN against bundled public roots.
+    const req = https.request(
+      {
+        host: resolver.ip,
+        port: 443,
+        path: `${resolver.path}?name=${encodeURIComponent(host)}&type=${queryType}`,
+        method: "GET",
+        agent: false,
+        ca: [...rootCertificates],
+        rejectUnauthorized: true,
+        checkServerIdentity: (_hostname, cert) =>
+          checkServerIdentity(resolver.ip, cert),
+        signal: reqSignal,
+        headers: {
+          Host: resolver.ip,
+          Accept: "application/dns-json",
+        },
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.destroy();
+          settleReject(new DohTransientError(`DoH HTTP ${res.statusCode ?? 0}`));
+          return;
+        }
+        const rawType = res.headers["content-type"];
+        const typeHeader = Array.isArray(rawType)
+          ? (rawType[0] ?? "")
+          : (rawType ?? "");
+        const contentType = typeHeader.split(";")[0].trim().toLowerCase();
+        if (
+          contentType !== "application/dns-json" &&
+          contentType !== "application/json"
+        ) {
+          res.destroy();
+          settleReject(new DohTransientError("DoH Content-Type 异常"));
+          return;
+        }
+        const contentLength = Number(res.headers["content-length"]);
+        if (Number.isFinite(contentLength) && contentLength > MAX_DOH_BYTES) {
+          res.destroy();
+          settleReject(new DohTransientError("DoH 响应超过 16 KiB"));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let length = 0;
+        res.on("data", (chunk: Buffer) => {
+          length += chunk.length;
+          if (length > MAX_DOH_BYTES) {
+            res.destroy();
+            settleReject(new DohTransientError("DoH 响应超过 16 KiB"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", settleReject);
+        res.on("close", () => {
+          if (!settled && !res.complete) {
+            settleReject(new DohTransientError("DoH 连接提前关闭"));
+          }
+        });
+        res.on("end", () => {
+          if (signal.aborted) {
+            settleReject(createAbortError(signal.reason));
+            return;
+          }
+          if (!res.complete) {
+            settleReject(new DohTransientError("DoH 响应被截断"));
+            return;
+          }
+          try {
+            const text = new TextDecoder("utf-8", { fatal: true }).decode(
+              Buffer.concat(chunks, length),
+            );
+            settleResolve(JSON.parse(text));
+          } catch {
+            settleReject(new DohTransientError("DoH 响应解码失败"));
+          }
+        });
+      },
+    );
+    req.on("error", settleReject);
+    req.end();
+  });
+};
+
+export async function resolvePublicViaDoH(
+  host: string,
+  signal: AbortSignal,
+  queryDoh: DohQueryFn = defaultQueryDohJson,
+): Promise<dns.LookupAddress[]> {
+  if (signal.aborted) {
+    throw createAbortError(signal.reason);
+  }
+  const queryName = normalizeDohHostname(host);
+  for (const resolver of DOH_RESOLVERS) {
+    if (signal.aborted) {
+      throw createAbortError(signal.reason);
+    }
+    try {
+      const rawV4 = await queryDoh(resolver, queryName, 4, signal);
+      const ipv4 = parseDohAnswerRecords(rawV4, 4);
+      if (ipv4.length > 0) {
+        return ipv4;
+      }
+      const rawV6 = await queryDoh(resolver, queryName, 6, signal);
+      const ipv6 = parseDohAnswerRecords(rawV6, 6);
+      if (ipv6.length > 0) {
+        return ipv6;
+      }
+      throw new DohRejectionError("无法解析为公开网络地址");
+    } catch (err) {
+      if (signal.aborted) {
+        throw createAbortError(signal.reason);
+      }
+      if (err instanceof DohRejectionError) {
+        throw err;
+      }
+      if (err instanceof DohTransientError) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error(
+    "域名解析到保留网段（Fake-IP），且公网 DoH 校验不可达，已拒绝连接",
+  );
+}
+
 // Run inside net.connect so there is no second, unvalidated DNS lookup.
-const publicLookup: LookupFunction = (host, options, callback) => {
-  dns.lookup(host, { all: true }, (error, records) => {
-    if (
-      !error &&
-      records.length &&
-      records.every(({ address }) => /^198\.(18|19)\./.test(address))
-    ) {
-      callback(
-        new Error("域名解析到保留网段，可能启用了代理 Fake-IP，无法验证公网地址"),
-        "",
-      );
+export function createPublicLookup(
+  expectedHost: string,
+  signal: AbortSignal,
+  resolveFakeIp: (
+    host: string,
+    signal: AbortSignal,
+  ) => Promise<dns.LookupAddress[]> = (host, sig) =>
+    resolvePublicViaDoH(host, sig),
+): LookupFunction {
+  const expected = expectedHost.toLowerCase();
+  return (host, options, callback) => {
+    if (signal.aborted) {
+      callback(createAbortError(signal.reason), "");
       return;
     }
-    if (
-      error ||
-      !records.length ||
-      records.some((item) => !isPublicAddress(item.address))
-    ) {
+    if (host.toLowerCase() !== expected) {
       callback(new Error("无法解析为公开网络地址"), "");
       return;
     }
-    if (options.all) callback(null, records);
-    else callback(null, records[0].address, records[0].family);
-  });
-};
+    dns.lookup(host, { all: true }, (error, records) => {
+      if (signal.aborted) {
+        callback(createAbortError(signal.reason), "");
+        return;
+      }
+      const isFakeIpOnly =
+        !error &&
+        records.length > 0 &&
+        isIP(host) === 0 &&
+        records.every(
+          (item) => item.family === 4 && fakeIpV4.check(item.address, "ipv4"),
+        );
+      if (isFakeIpOnly) {
+        resolveFakeIp(host, signal).then(
+          (resolved) => {
+            if (signal.aborted) {
+              callback(createAbortError(signal.reason), "");
+              return;
+            }
+            if (
+              !resolved.length ||
+              resolved.some((item) => !isPublicAddress(item.address))
+            ) {
+              callback(new Error("无法解析为公开网络地址"), "");
+              return;
+            }
+            if (options.all) callback(null, resolved);
+            else callback(null, resolved[0].address, resolved[0].family);
+          },
+          (err: unknown) => {
+            callback(
+              err instanceof Error ? err : new Error("无法解析为公开网络地址"),
+              "",
+            );
+          },
+        );
+        return;
+      }
+      if (
+        error ||
+        !records.length ||
+        records.some((item) => !isPublicAddress(item.address))
+      ) {
+        callback(new Error("无法解析为公开网络地址"), "");
+        return;
+      }
+      if (options.all) callback(null, records);
+      else callback(null, records[0].address, records[0].family);
+    });
+  };
+}
 
 export interface WebFetchHttpResponse {
   statusCode?: number;
@@ -150,27 +457,33 @@ export type WebFetchTransportGet = (
   signal: AbortSignal,
 ) => Promise<WebFetchHttpResponse>;
 
-const defaultTransportGet: WebFetchTransportGet = (url, signal) => {
-  return new Promise((resolve, reject) => {
-    const transport = url.protocol === "https:" ? https : http;
-    transport
-      .get(
-        url,
-        {
-          agent: false,
-          lookup: publicLookup,
-          signal,
-          headers: {
-            Accept: "text/html, text/plain, application/json, text/*;q=0.8",
-            "Accept-Encoding": "identity",
-            "User-Agent": "Navis-WebFetch/1.0",
+function createDefaultTransportGet(dohQuery?: DohQueryFn): WebFetchTransportGet {
+  return (url, signal) => {
+    const expectedHost = url.hostname.replace(/^\[|\]$/g, "");
+    const lookup = createPublicLookup(expectedHost, signal, (host, sig) =>
+      resolvePublicViaDoH(host, sig, dohQuery),
+    );
+    return new Promise((resolve, reject) => {
+      const transport = url.protocol === "https:" ? https : http;
+      transport
+        .get(
+          url,
+          {
+            agent: false,
+            lookup,
+            signal,
+            headers: {
+              Accept: "text/html, text/plain, application/json, text/*;q=0.8",
+              "Accept-Encoding": "identity",
+              "User-Agent": "Navis-WebFetch/1.0",
+            },
           },
-        },
-        (res) => resolve(res),
-      )
-      .on("error", reject);
-  });
-};
+          (res) => resolve(res),
+        )
+        .on("error", reject);
+    });
+  };
+}
 
 export interface WebFetchRedirectHop {
   fromUrl: URL;
@@ -189,6 +502,8 @@ export interface FetchPublicTextOptions {
   authorizeRedirectHop?: (hop: WebFetchRedirectHop) => Promise<void>;
   /** Injectable transport for deterministic unit/integration tests (URL validation stays real). */
   transportGet?: WebFetchTransportGet;
+  /** Injectable DoH JSON query function for deterministic Fake-IP unit tests. */
+  dohQuery?: DohQueryFn;
 }
 
 export async function fetchPublicText(
@@ -196,7 +511,8 @@ export async function fetchPublicText(
   options?: FetchPublicTextOptions,
 ) {
   const followRedirects = options?.followRedirects ?? true;
-  const transportGet = options?.transportGet ?? defaultTransportGet;
+  const transportGet =
+    options?.transportGet ?? createDefaultTransportGet(options?.dohQuery);
   let url = validatePublicWebUrl(raw);
 
   for (let hop = 0; ; hop++) {

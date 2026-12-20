@@ -1,6 +1,6 @@
 {
   "name": "@navis/desktop",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "private": true,
   "description": "Navis Cowork AI Desktop Application (Electron + React 19 + Tailwind CSS v4)",
   "type": "module",

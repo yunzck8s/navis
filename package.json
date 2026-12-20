@@ -1,7 +1,7 @@
 {
   "name": "navis-workspace",
   "private": true,
-  "version": "0.0.4",
+  "version": "0.0.5",
   "description": "Navis Cowork AI Desktop monorepo (Electron + React 19 + Rust napi-rs + Go Services)",
   "workspaces": [
     "packages/ipc-contract",

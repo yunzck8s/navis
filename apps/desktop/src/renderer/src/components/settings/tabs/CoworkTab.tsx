@@ -291,7 +291,7 @@ export function CoworkTab({
 
         <SettingsRow
           title="沙箱网络代理"
-          description="配置 Micro-VM 沙箱对外访问时使用的 HTTP/HTTPS 代理策略。"
+          description="配置 Micro-VM 沙箱对外访问时使用的 HTTP/HTTPS 代理策略（仅作用于 Micro-VM，不影响宿主机 WebFetch）。"
           control={
             <SettingsSegmentedControl<ProxyMode>
               value={appSettings.proxyMode}

@@ -9,6 +9,8 @@
 ## 已完成
 
 ### 2026-12
+- [x] `webfetch` 兼容代理 Fake-IP（`198.18.0.0/15`）方案 A 落地与验证（按 Astra 裁决修订 `override-destination` 边界、统一 DoH 失败切换规则、全量校验后截断、目标 HTTPS 沿用现有证书策略、支持已校验公网 IP 的 HTTP；`npm run check` 与本机 ImmortalWrt 实测全绿）
+  - 计划详情：[2026-12-20-webfetch-fake-ip-compat.md](plan/2026-12-20-webfetch-fake-ip-compat.md)
 - [x] Navis v3：Pi 1.10.0 AI 运行时全面替换与旗舰视觉 / 交互 / 动效 / Sonner 设计系统升级（Phase 0–4 落地、静态守卫收口、ADR-0004 终验归档与 Windows 6-Fuse 实机冒烟；macOS 硬件 Vibrancy/DMG 留待对应平台复核）
   - 计划详情：[2026-12-17-pi-harness-and-design-system.md](plan/2026-12-17-pi-harness-and-design-system.md)
 - [x] 升级至 Vercel AI SDK v7.1.7 + Renderer `@ai-sdk/react` + `shadcn/ui` & `ai-elements` + Streamdown 2.x 全栈聊天架构与交互优化
