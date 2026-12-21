@@ -265,7 +265,8 @@ function ContextAndTreePanel() {
         </div>
 
         {activeSkillList.length === 0 &&
-        (contextSnapshot?.loadedAgentsFiles.length ?? 0) === 0 ? (
+        (contextSnapshot?.loadedAgentsFiles.length ?? 0) === 0 &&
+        (contextSnapshot?.loadedMemoryFiles?.length ?? 0) === 0 ? (
           <div
             className="rounded-xl border border-dashed px-3 py-4 text-center text-[11.5px]"
             style={{
@@ -308,6 +309,42 @@ function ContextAndTreePanel() {
                   {f.path}
                 </div>
               </div>
+            ))}
+
+            {contextSnapshot?.loadedMemoryFiles?.map((m) => (
+              <button
+                key={`${m.scopeId}:${m.file}`}
+                type="button"
+                onClick={() => useAppStore.getState().setMemoryDrawerOpen(true)}
+                className="w-full cursor-pointer rounded-lg border px-2.5 py-2 text-left"
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  borderColor: "var(--border-hairline)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className="truncate font-mono text-[11px] font-medium"
+                    style={{ color: "var(--ink-primary)" }}
+                  >
+                    {m.scopeLabel} · {m.file}
+                  </span>
+                  <span
+                    className="shrink-0 font-mono text-[10px] tabular-nums"
+                    style={{ color: m.truncated ? "#d97706" : "var(--ink-tertiary)" }}
+                  >
+                    {formatBytes(m.bytes)}{m.truncated ? " · 已截断" : ""}
+                  </span>
+                </div>
+                {m.preview && (
+                  <div
+                    className="mt-0.5 truncate text-[10.5px]"
+                    style={{ color: "var(--ink-tertiary)" }}
+                  >
+                    {m.preview}
+                  </div>
+                )}
+              </button>
             ))}
 
             {activeSkillList.map((skill) => (

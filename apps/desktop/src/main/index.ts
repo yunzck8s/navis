@@ -15,6 +15,7 @@ import {
 import {
   EIPC_CHANNELS,
   type CoworkEvent,
+  type MemoryChangedEvent,
   type StorageMigrationProgress,
 } from "@navis/ipc-contract";
 import { AppUpdater } from "./appUpdater.js";
@@ -24,6 +25,7 @@ import { createDevLogger } from "./devLogger.js";
 import { registerAllEipcHandlers } from "./ipcHandlers.js";
 import { K8sBridge } from "./k8sBridge.js";
 import { LocalPtyManager } from "./localPtyManager.js";
+import { MarkdownMemoryStore } from "./markdownMemory.js";
 import { getNativeBridge } from "./nativeBridge.js";
 import { OpsDaemonClient } from "./opsDaemonClient.js";
 import {
@@ -316,6 +318,16 @@ if (!gotSingleInstanceLock) {
       toggleStatePath: path.join(dataDir, "skills-state.json"),
     });
 
+    const memoryStore = new MarkdownMemoryStore(dataDir, {
+      onChanged: (event: MemoryChangedEvent) => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed()) {
+            win.webContents.send(EIPC_CHANNELS.memory.onChanged, event);
+          }
+        }
+      },
+    });
+
     vmClient = new VmClient({
       bundleDir: initialPaths.vmBundleDir,
       stateFilePath: path.join(dataDir, "vm-state.json"),
@@ -425,6 +437,7 @@ if (!gotSingleInstanceLock) {
       opsDaemon,
       vmClient,
       skillLoader,
+      memoryStore,
       settingsStore,
       onNotify: (payload) => {
         if (settingsStore && desktopIntegration) {
@@ -486,6 +499,7 @@ if (!gotSingleInstanceLock) {
       onRebind: async (next) => {
         settingsStore?.rebindDataDir(next.dataDir);
         skillLoader.rebindDataDir(next.dataDir);
+        memoryStore.rebindDataDir(next.dataDir);
         await vmClient?.rebindPaths(
           next.vmBundleDir,
           path.join(next.dataDir, "vm-state.json"),
@@ -575,6 +589,7 @@ if (!gotSingleInstanceLock) {
       localPtyManager,
       vmClient,
       skillLoader,
+      memoryStore,
       settingsStore,
       storageManager,
       desktopIntegration,

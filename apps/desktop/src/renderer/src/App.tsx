@@ -17,6 +17,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { CoworkWorkspace } from "./components/CoworkWorkspace";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { K8sWorkspace } from "./components/k8s/K8sWorkspace";
+import { MemoryWorkspacePanel } from "./components/memory/MemoryWorkspacePanel";
 import { SchedulesView } from "./components/SchedulesView";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
@@ -80,6 +81,7 @@ const CHAT_WIDTH_PX: Record<string, string> = {
 const VIEW_ORDER: Record<NavView, number> = {
   cowork: 0,
   "skills-mcp": 0,
+  memory: 0,
   schedules: 0,
   k8s: 1,
   ssh: 2,
@@ -919,6 +921,15 @@ export function App() {
                       style={{ backgroundColor: "var(--bg-canvas)" }}
                     >
                       <SkillsMcpView />
+                    </div>
+                  )}
+
+                  {activeView === "memory" && (
+                    <div
+                      className="absolute inset-0 z-[3] flex min-h-0 min-w-0 overflow-hidden"
+                      style={{ backgroundColor: "var(--bg-canvas)" }}
+                    >
+                      <MemoryWorkspacePanel sessionId={activeSession?.id} />
                     </div>
                   )}
 

@@ -1,6 +1,7 @@
 import type { ContextSnapshot } from "@navis/ipc-contract";
 import type { LanguageModelUsage } from "ai";
 import {
+  Brain,
   ChevronRight,
   FileCode2,
   GitBranch,
@@ -51,6 +52,7 @@ export function ComposerContextGauge({
     sessionId ? s.contextSnapshotBySession[sessionId] : undefined,
   );
   const refreshContextSnapshot = useAppStore((s) => s.refreshContextSnapshot);
+  const setMemoryDrawerOpen = useAppStore((s) => s.setMemoryDrawerOpen);
   const [open, setOpen] = useState(false);
   const [rulesExpanded, setRulesExpanded] = useState(false);
   const [compactFocus, setCompactFocus] = useState("");
@@ -152,10 +154,13 @@ export function ComposerContextGauge({
   const dashOffset = circumference * (1 - Math.min(1, percent / 100));
 
   const loadedAgentsFiles = snapshot?.loadedAgentsFiles ?? [];
+  const loadedMemoryFiles = snapshot?.loadedMemoryFiles ?? [];
   const activeSkills = snapshot?.activeSkills ?? [];
   const compactionAnchors = snapshot?.compactionAnchors ?? [];
   const hasRulesDetail =
-    loadedAgentsFiles.length > 0 || activeSkills.length > 0;
+    loadedAgentsFiles.length > 0 ||
+    loadedMemoryFiles.length > 0 ||
+    activeSkills.length > 0;
 
   const handleCompactClick = () => {
     const focus = compactFocus.trim() || undefined;
@@ -462,6 +467,48 @@ export function ComposerContextGauge({
                               </p>
                             )}
                           </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {loadedMemoryFiles.length > 0 && (
+                      <div className="space-y-1">
+                        <div
+                          className="flex items-center gap-1 font-medium"
+                          style={{
+                            color: "var(--ink-secondary, var(--text-secondary))",
+                          }}
+                        >
+                          <Brain className="size-3" />
+                          <span>已加载记忆 ({loadedMemoryFiles.length})</span>
+                        </div>
+                        {loadedMemoryFiles.map((m) => (
+                          <button
+                            key={`${m.scopeId}:${m.file}`}
+                            type="button"
+                            onClick={() => {
+                              setOpen(false);
+                              setMemoryDrawerOpen(true);
+                            }}
+                            className="w-full cursor-pointer rounded-lg p-1.5 text-left"
+                            style={{ backgroundColor: "var(--bg-elevated)" }}
+                          >
+                            <div className="flex items-center justify-between gap-1 font-mono text-[10px]">
+                              <span className="truncate">
+                                {m.scopeLabel} / {m.file}
+                              </span>
+                              <span
+                                className="shrink-0"
+                                style={{
+                                  color: m.truncated
+                                    ? "#d97706"
+                                    : "var(--ink-tertiary, var(--text-muted))",
+                                }}
+                              >
+                                {m.bytes} B{m.truncated ? " · 已截断" : ""}
+                              </span>
+                            </div>
+                          </button>
                         ))}
                       </div>
                     )}

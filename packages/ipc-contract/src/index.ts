@@ -6,3 +6,4 @@ export * from "./sshSchemas.js";
 export * from "./events.js";
 export * from "./api.js";
 export * from "./library.js";
+export * from "./memory.js";

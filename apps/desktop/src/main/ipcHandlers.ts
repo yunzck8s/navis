@@ -1,7 +1,19 @@
 import { executeManaged } from "./managedRuntime.js";
 import { extensions } from "./managedCommands.js";
 import { readWorkspaceDiff } from "./workspaceDiff";
-import { LibrarySkillChange, MemoryChange, MemorySelection } from "@navis/ipc-contract";
+import {
+  LibrarySkillChange,
+  MemoryConsolidateRequestSchema,
+  MemoryDeleteFileRequestSchema,
+  MemoryListFilesRequestSchema,
+  MemoryListScopesRequestSchema,
+  MemoryOpenFolderRequestSchema,
+  MemoryReadFileRequestSchema,
+  MemoryResetRequestSchema,
+  MemoryScopeIdSchema,
+  MemoryWriteFileRequestSchema,
+  SetSessionMemoryEnabledRequestSchema,
+} from "@navis/ipc-contract";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -158,6 +170,7 @@ import type { AppUpdater } from "./appUpdater.js";
 import type { DesktopIntegrationManager } from "./desktopIntegration.js";
 import type { K8sBridge } from "./k8sBridge.js";
 import type { LocalPtyManager } from "./localPtyManager.js";
+import type { MarkdownMemoryStore } from "./markdownMemory.js";
 import { getNativeBridge } from "./nativeBridge.js";
 import type { OpsDaemonClient } from "./opsDaemonClient.js";
 import type { SettingsStore } from "./settingsStore.js";
@@ -186,6 +199,7 @@ export interface IpcHandlerDeps {
   localPtyManager: LocalPtyManager;
   vmClient: VmClient;
   skillLoader: SkillLoader;
+  memoryStore?: MarkdownMemoryStore;
   settingsStore: SettingsStore;
   storageManager: StorageManager;
   desktopIntegration: DesktopIntegrationManager;
@@ -229,6 +243,7 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     localPtyManager,
     vmClient,
     skillLoader,
+    memoryStore,
     settingsStore,
     storageManager,
     desktopIntegration,
@@ -402,6 +417,11 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
   registerHandler(EIPC_CHANNELS.cowork.setThinkingConfig, (_evt, raw) => {
     const req = SetThinkingConfigRequestSchema.parse(raw);
     return cowork.setThinkingConfig(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.cowork.setMemoryEnabled, (_evt, raw) => {
+    const req = SetSessionMemoryEnabledRequestSchema.parse(raw);
+    return cowork.setSessionMemoryEnabled(req);
   });
 
   registerHandler(EIPC_CHANNELS.cowork.addFolderMount, (_evt, raw) => {
@@ -757,24 +777,75 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     }
     return skillLoader.roleSkills.change(change);
   });
-  registerHandler(EIPC_CHANNELS.library.memory, async (_evt, raw) => {
+  registerHandler(EIPC_CHANNELS.memory.listScopes, (_evt, raw) => {
     assertLibraryReady();
-    const request = MemoryChange.parse(raw);
-    if (!cowork.getSession(request.sessionId)) throw new Error("来源会话不存在。");
-    const runs = request.op === "propose" && request.entryId.includes(":")
-      ? (await cowork.agentRuns.command({ action: "list", sessionId: request.sessionId })).runs
-      : undefined;
-    assertLibraryReady();
-    const session = cowork.getSession(request.sessionId);
-    if (!session || !skillLoader.memory) throw new Error("记忆来源会话不可用。");
-    return skillLoader.memory.change(request, session.timeline,
-      runs?.filter((run) => run.originLeafId === (session.activeLeafId ?? null)));
+    if (!memoryStore) throw new Error("记忆服务未初始化。");
+    const req = MemoryListScopesRequestSchema.parse(raw);
+    const session = req?.sessionId ? cowork.getSession(req.sessionId) : undefined;
+    return memoryStore.listScopes(session?.mounts ?? []);
   });
-  registerHandler(EIPC_CHANNELS.library.selectMemory, (_evt, raw) => {
+
+  registerHandler(EIPC_CHANNELS.memory.listFiles, (_evt, raw) => {
     assertLibraryReady();
-    const request = MemorySelection.parse(raw);
-    if (!cowork.getSession(request.sessionId) || !skillLoader.memory) throw new Error("会话不可用。");
-    return skillLoader.memory.select(request);
+    if (!memoryStore) throw new Error("记忆服务未初始化。");
+    const req = MemoryListFilesRequestSchema.parse(raw);
+    return memoryStore.listFiles(req.scopeId);
+  });
+
+  registerHandler(EIPC_CHANNELS.memory.readFile, (_evt, raw) => {
+    assertLibraryReady();
+    if (!memoryStore) throw new Error("记忆服务未初始化。");
+    const req = MemoryReadFileRequestSchema.parse(raw);
+    return memoryStore.readFile(req.scopeId, req.file);
+  });
+
+  registerHandler(EIPC_CHANNELS.memory.writeFile, (_evt, raw) => {
+    assertLibraryReady();
+    if (!memoryStore) throw new Error("记忆服务未初始化。");
+    const req = MemoryWriteFileRequestSchema.parse(raw);
+    return memoryStore.writeFile({
+      scopeId: req.scopeId,
+      file: req.file,
+      content: req.content,
+      expectedSha256: req.expectedSha256,
+      source: "user",
+    });
+  });
+
+  registerHandler(EIPC_CHANNELS.memory.deleteFile, (_evt, raw) => {
+    assertLibraryReady();
+    if (!memoryStore) throw new Error("记忆服务未初始化。");
+    const req = MemoryDeleteFileRequestSchema.parse(raw);
+    return memoryStore.deleteFile({
+      scopeId: req.scopeId,
+      file: req.file,
+    });
+  });
+
+  registerHandler(EIPC_CHANNELS.memory.consolidate, async (_evt, raw) => {
+    assertLibraryReady();
+    if (!memoryStore) throw new Error("记忆服务未初始化。");
+    const req = MemoryConsolidateRequestSchema.parse(raw);
+    return cowork.consolidateMemory(req);
+  });
+
+  registerHandler(EIPC_CHANNELS.memory.reset, (_evt, raw) => {
+    assertLibraryReady();
+    if (!memoryStore) throw new Error("记忆服务未初始化。");
+    const req = MemoryResetRequestSchema.parse(raw);
+    return memoryStore.reset(req?.scopeId);
+  });
+
+  registerHandler(EIPC_CHANNELS.memory.openFolder, async (_evt, raw) => {
+    assertLibraryReady();
+    if (!memoryStore) throw new Error("记忆服务未初始化。");
+    const req = MemoryOpenFolderRequestSchema.parse(raw);
+    const targetPath = req?.scopeId
+      ? memoryStore.getScopeDir(MemoryScopeIdSchema.parse(req.scopeId))
+      : memoryStore.getRootDir();
+    fs.mkdirSync(targetPath, { recursive: true, mode: 0o700 });
+    const err = await shell.openPath(targetPath);
+    return err ? { ok: false, path: targetPath, error: err } : { ok: true, path: targetPath };
   });
 
   registerHandler(EIPC_CHANNELS.skills.listSkills, () =>
@@ -861,6 +932,9 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
     if (patch.hideGlobs !== undefined) {
       cowork.syncHideGlobs(updated.hideGlobs);
     }
+    if (patch.memoryEnabled !== undefined || patch.memoryAutoExtract !== undefined) {
+      cowork.syncMemorySettings();
+    }
     if (
       patch.vmMemoryMb !== undefined ||
       patch.vmCpuCount !== undefined ||
@@ -943,6 +1017,12 @@ export function registerAllEipcHandlers(deps: IpcHandlerDeps): void {
       case "dataDir": {
         targetPath = dataDir;
         fs.mkdirSync(targetPath, { recursive: true });
+        break;
+      }
+      case "memory": {
+        if (!memoryStore) throw new Error("记忆服务未初始化。");
+        targetPath = memoryStore.getRootDir();
+        fs.mkdirSync(targetPath, { recursive: true, mode: 0o700 });
         break;
       }
     }

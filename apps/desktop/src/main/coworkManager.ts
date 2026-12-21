@@ -1,4 +1,6 @@
 import { AgentRuns } from "./agentRuns.js";
+import { workspaceScopeId } from "../shared/memoryScope.js";
+import type { MarkdownMemoryStore } from "./markdownMemory.js";
 import { resolveProfileModel } from "../shared/modelSelection.js";
 import { imageMimeType, uniqueImageName, MAX_IMAGE_BYTES, IMAGE_SIZE_ERROR } from "../shared/imageAttachments.js";
 import { detectMagicImageMimeType } from "../shared/imageSignature.js";
@@ -38,6 +40,8 @@ import {
   type K8sActiveContext,
   type ListPendingApprovalsResponse,
   type McpServerConfig,
+  type MemoryConsolidateResult,
+  type MemoryScopeId,
   type NavigateBranchRequest,
   type NavigateBranchResult,
   type OutputArtifact,
@@ -56,6 +60,7 @@ import {
   type SendMessageRequest,
   type SessionTreeSnapshot,
   type SetPermissionModeRequest,
+  type SetSessionMemoryEnabledRequest,
   type SetSessionModelRequest,
   type SetThinkingConfigRequest,
   type SshActiveContext,
@@ -178,6 +183,7 @@ export interface CoworkManagerDeps {
   opsDaemon: OpsDaemonClient;
   vmClient: VmClient;
   skillLoader: SkillLoader;
+  memoryStore?: MarkdownMemoryStore;
   agentWorker?: WorkerPortLike<
     AgentWorkerInboundMessage,
     AgentWorkerOutboundMessage
@@ -449,6 +455,19 @@ export class CoworkManager {
       timer: NodeJS.Timeout;
     }
   >();
+  private readonly pendingMemoryConsolidations = new Map<
+    string,
+    {
+      sessionId: string;
+      resolve: (result: {
+        ok: boolean;
+        summary: string;
+        ops: Array<{ op: "write" | "delete"; file: string; content?: string }>;
+        error?: string;
+      }) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
   private readonly pendingDialogs = new Map<string, PendingDialog>();
   private readonly mcpServers = new Map<string, McpServerConfig>();
   private readonly mcpSecrets = new Map<string, Record<string, string>>();
@@ -707,6 +726,20 @@ export class CoworkManager {
               ? { activeLeafId: msg.activeLeafId }
               : {}),
             ...(msg.code !== undefined ? { code: msg.code } : {}),
+            ...(msg.error !== undefined ? { error: msg.error } : {}),
+          });
+        }
+        return;
+      }
+      if (msg.type === "consolidate_memory_result") {
+        const pending = this.pendingMemoryConsolidations.get(msg.requestId);
+        if (pending) {
+          this.pendingMemoryConsolidations.delete(msg.requestId);
+          clearTimeout(pending.timer);
+          pending.resolve({
+            ok: msg.ok,
+            summary: msg.summary,
+            ops: msg.ops,
             ...(msg.error !== undefined ? { error: msg.error } : {}),
           });
         }
@@ -1009,7 +1042,6 @@ export class CoworkManager {
       if (v.sessionId === sessionId) this.pendingDialogs.delete(k);
     }
 
-    this.deps.skillLoader.memory?.deleteSource(sessionId);
     this.sessions.delete(sessionId);
     this.readOnlySessions.delete(sessionId);
     for (const [id, task] of this.backgroundTasks) {
@@ -1571,6 +1603,17 @@ export class CoworkManager {
       this.pendingSessionForks.delete(id);
       clearTimeout(pending.timer);
       pending.resolve({ ok: false, code, error: message });
+    }
+    for (const [id, pending] of this.pendingMemoryConsolidations.entries()) {
+      if (sessionId && pending.sessionId !== sessionId) continue;
+      this.pendingMemoryConsolidations.delete(id);
+      clearTimeout(pending.timer);
+      pending.resolve({
+        ok: false,
+        summary: "工作进程已退出。",
+        ops: [],
+        error: "Agent worker exited",
+      });
     }
   }
 
@@ -2138,6 +2181,188 @@ export class CoworkManager {
         agentModelConfig: config,
       });
     }
+  }
+
+  private resolveEffectiveMemoryConfig(session: CoworkSession): {
+    enabled: boolean;
+    autoExtract: boolean;
+  } {
+    const settings = this.deps.settingsStore?.get();
+    const globalEnabled = settings?.memoryEnabled ?? true;
+    const globalAutoExtract = settings?.memoryAutoExtract ?? true;
+    const enabled = session.memoryEnabled ?? globalEnabled;
+    const readOnly = this.resolveSessionReadOnly(session);
+    return {
+      enabled,
+      autoExtract: enabled && !readOnly && globalAutoExtract,
+    };
+  }
+
+  async setSessionMemoryEnabled(
+    req: SetSessionMemoryEnabledRequest,
+  ): Promise<CoworkSession> {
+    const session = this.sessions.get(req.sessionId);
+    if (!session) throw new Error(`未找到会话：${req.sessionId}`);
+    session.memoryEnabled = req.enabled;
+    session.updatedAt = new Date().toISOString();
+    if (this.activeAgentSessions.has(session.id)) {
+      const cfg = this.resolveEffectiveMemoryConfig(session);
+      this.deps.agentWorker?.postMessage({
+        type: "update_memory_config",
+        sessionId: session.id,
+        enabled: cfg.enabled,
+        autoExtract: cfg.autoExtract,
+      });
+    }
+    this.persistSession(session);
+    return { ...session };
+  }
+
+  syncMemorySettings(): void {
+    for (const sessionId of this.activeAgentSessions.keys()) {
+      const session = this.sessions.get(sessionId);
+      if (!session) continue;
+      const cfg = this.resolveEffectiveMemoryConfig(session);
+      this.deps.agentWorker?.postMessage({
+        type: "update_memory_config",
+        sessionId,
+        enabled: cfg.enabled,
+        autoExtract: cfg.autoExtract,
+      });
+    }
+  }
+
+  async consolidateMemory(req: {
+    scopeId: MemoryScopeId;
+    sessionId?: string;
+  }): Promise<MemoryConsolidateResult> {
+    const store = this.deps.memoryStore;
+    if (!store) {
+      return {
+        ok: false,
+        scopeId: req.scopeId,
+        summary: "记忆存储未初始化。",
+        changedFiles: [],
+        usedModel: false,
+        error: "记忆存储未初始化。",
+      };
+    }
+
+    const hygiene = store.ensureIndexHygiene(req.scopeId);
+    const candidateSessionId = (() => {
+      if (req.sessionId) {
+        const s = this.sessions.get(req.sessionId);
+        if (s && !this.resolveSessionReadOnly(s) && this.activeAgentSessions.has(s.id)) {
+          return s.id;
+        }
+      }
+      for (const sid of this.activeAgentSessions.keys()) {
+        const s = this.sessions.get(sid);
+        if (s && !this.resolveSessionReadOnly(s)) return sid;
+      }
+      return null;
+    })();
+
+    if (!candidateSessionId || !this.deps.agentWorker || this.agentExited) {
+      return {
+        ok: true,
+        scopeId: req.scopeId,
+        summary: hygiene.summary,
+        changedFiles: hygiene.changedFiles,
+        usedModel: false,
+      };
+    }
+
+    const files: Array<{ file: string; content: string }> = [];
+    for (const summary of store.listFiles(req.scopeId).slice(0, 30)) {
+      try {
+        const loaded = store.readFile(req.scopeId, summary.file);
+        files.push({ file: loaded.file, content: loaded.content });
+      } catch {
+        // skip unreadable file
+      }
+    }
+    if (files.length === 0) {
+      return {
+        ok: true,
+        scopeId: req.scopeId,
+        summary: hygiene.summary,
+        changedFiles: hygiene.changedFiles,
+        usedModel: false,
+      };
+    }
+
+    const requestId = `mem-consolidate-${randomUUID().slice(0, 8)}`;
+    const modelRes = await new Promise<{
+      ok: boolean;
+      summary: string;
+      ops: Array<{ op: "write" | "delete"; file: string; content?: string }>;
+      error?: string;
+    }>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingMemoryConsolidations.delete(requestId);
+        resolve({
+          ok: false,
+          summary: hygiene.summary,
+          ops: [],
+          error: "模型整理超时，已完成基础索引清理。",
+        });
+      }, 45_000);
+      timer.unref?.();
+      this.pendingMemoryConsolidations.set(requestId, {
+        sessionId: candidateSessionId,
+        resolve,
+        timer,
+      });
+      this.deps.agentWorker?.postMessage({
+        type: "consolidate_memory",
+        requestId,
+        sessionId: candidateSessionId,
+        scopeId: req.scopeId,
+        files,
+      });
+    });
+
+    if (!modelRes.ok) {
+      return {
+        ok: true,
+        scopeId: req.scopeId,
+        summary: modelRes.error || hygiene.summary,
+        changedFiles: hygiene.changedFiles,
+        usedModel: false,
+        ...(modelRes.error ? { error: modelRes.error } : {}),
+      };
+    }
+
+    const appliedFiles: string[] = [...hygiene.changedFiles];
+    for (const op of modelRes.ops.slice(0, 12)) {
+      try {
+        if (op.op === "write" && typeof op.content === "string" && op.content.trim()) {
+          store.writeFile({
+            scopeId: req.scopeId,
+            file: op.file,
+            content: op.content,
+            source: "agent",
+            upsertIndex: false,
+          });
+          appliedFiles.push(op.file);
+        } else if (op.op === "delete" && op.file !== "MEMORY.md") {
+          store.deleteFile({ scopeId: req.scopeId, file: op.file });
+          appliedFiles.push(op.file);
+        }
+      } catch {
+        // ignore rejected op from sanitizer/validation
+      }
+    }
+    const postHygiene = store.ensureIndexHygiene(req.scopeId);
+    appliedFiles.push(...postHygiene.changedFiles);
+    return {
+      ok: true,
+      scopeId: req.scopeId,
+      summary: modelRes.summary || postHygiene.summary,
+      changedFiles: Array.from(new Set(appliedFiles)),
+      usedModel: true,
+    };
   }
 
   syncHideGlobs(hideGlobs: string[]): void {
@@ -4448,6 +4673,7 @@ export class CoworkManager {
         skillPaths,
         systemPrompt: this.buildCoworkSystemPrompt(session, executionMode),
         skillsPrompt: this.deps.skillLoader.buildActiveSkillsPrompt(),
+        memoryConfig: this.resolveEffectiveMemoryConfig(session),
         endpoint: acquired.endpoint,
         agentModelConfig: this.deps.opsDaemon.getAgentModelConfig(),
         mcpConfig: this.buildSessionMcpRuntimeConfig(mcpEndpoint),
@@ -4759,6 +4985,92 @@ export class CoworkManager {
           this.vmProcessToSession.delete(processId);
           reply({ result: { ok: true } });
           return;
+        }
+        case "memory_rpc": {
+          const store = this.deps.memoryStore;
+          const session = this.sessions.get(msg.sessionId);
+          if (!store || !session) {
+            throw new Error("记忆服务或来源会话不可用。");
+          }
+          const cfg = this.resolveEffectiveMemoryConfig(session);
+          const action = String(p.action ?? "").trim();
+          const enabledMounts = session.mounts.filter((m) => m.mode !== "off");
+          const allowedWorkspaces = new Map<MemoryScopeId, { hostPath: string; name: string }>();
+          for (const mount of enabledMounts) {
+            const id = workspaceScopeId(mount.hostPath);
+            if (!allowedWorkspaces.has(id)) {
+              allowedWorkspaces.set(id, { hostPath: mount.hostPath, name: mount.name });
+            }
+          }
+          const defaultWriteScope: MemoryScopeId =
+            enabledMounts.length > 0 ? workspaceScopeId(enabledMounts[0].hostPath) : "global";
+          const resolveAuthorizedScope = (rawScope: unknown, fallback: MemoryScopeId): MemoryScopeId => {
+            if (typeof rawScope !== "string" || !rawScope.trim()) return fallback;
+            const trimmed = rawScope.trim();
+            if (trimmed === "global") return "global";
+            if (allowedWorkspaces.has(trimmed as MemoryScopeId)) {
+              return trimmed as MemoryScopeId;
+            }
+            throw new Error(`无权访问该记忆范围：${trimmed}`);
+          };
+
+          if (action === "snapshot") {
+            reply({ result: store.buildSessionPromptSnapshot(session.mounts, cfg.enabled) });
+            return;
+          }
+          if (!cfg.enabled) {
+            throw new Error("当前会话已停用记忆。");
+          }
+          if (action === "read") {
+            const scopeId = resolveAuthorizedScope(p.scopeId, defaultWriteScope);
+            const file = typeof p.file === "string" && p.file.trim() ? p.file.trim() : undefined;
+            if (!file) {
+              const files = store.listFiles(scopeId);
+              const index = store.readFileOptional(scopeId, "MEMORY.md");
+              reply({
+                result: {
+                  scopeId,
+                  files,
+                  index: index ? index.content : null,
+                },
+              });
+              return;
+            }
+            const loaded = store.readFile(scopeId, file);
+            reply({ result: loaded });
+            return;
+          }
+          if (action === "write") {
+            if (this.resolveSessionReadOnly(session)) {
+              throw new Error("只读会话禁止写入记忆。");
+            }
+            const scopeId = resolveAuthorizedScope(p.scopeId, defaultWriteScope);
+            const file = String(p.file ?? "").trim();
+            const content = typeof p.content === "string" ? p.content : "";
+            const wsMeta = scopeId !== "global" ? allowedWorkspaces.get(scopeId) : undefined;
+            const written = store.writeFile({
+              scopeId,
+              file,
+              content,
+              source: "agent",
+              workspacePath: wsMeta?.hostPath,
+              workspaceLabel: wsMeta?.name,
+              upsertIndex: file !== "MEMORY.md" && p.upsertIndex !== false,
+            });
+            reply({ result: written });
+            return;
+          }
+          if (action === "delete") {
+            if (this.resolveSessionReadOnly(session)) {
+              throw new Error("只读会话禁止删除记忆。");
+            }
+            const scopeId = resolveAuthorizedScope(p.scopeId, defaultWriteScope);
+            const file = String(p.file ?? "").trim();
+            const deleted = store.deleteFile({ scopeId, file });
+            reply({ result: deleted });
+            return;
+          }
+          throw new Error(`Unsupported memory_rpc action: ${action}`);
         }
         default: {
           const unknownMethod: never = msg.method;

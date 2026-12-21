@@ -265,6 +265,10 @@ function createMockNavisApi(opts?: {
         thinkingEnabled: req.thinkingEnabled,
         thinkingEffort: req.thinkingEffort,
       })),
+      setMemoryEnabled: vi.fn(async (req) => ({
+        ...mockSession,
+        memoryEnabled: req.enabled,
+      })),
       addFolderMount: vi.fn(async () => mockSession.mounts[0]),
       updateFolderMountMode: vi.fn(async () => mockSession.mounts[0]),
       uploadFiles: vi.fn(async () => []),
@@ -423,10 +427,27 @@ function createMockNavisApi(opts?: {
       listSkills: vi.fn(async () => []),
       previewSkill: vi.fn(async () => null),
       changeSkill: vi.fn(async () => []),
-      memory: vi.fn(async () => ({
-        enabled: false, scopeId: "", projectId: null, projects: [], facts: [],
+    },
+    memory: {
+      listScopes: vi.fn(async () => []),
+      listFiles: vi.fn(async () => []),
+      readFile: vi.fn(async () => {
+        throw new Error("not found");
+      }),
+      writeFile: vi.fn(async () => {
+        throw new Error("not found");
+      }),
+      deleteFile: vi.fn(async () => ({ ok: true, indexUpdated: false })),
+      consolidate: vi.fn(async () => ({
+        ok: true,
+        scopeId: "global",
+        summary: "ok",
+        changedFiles: [],
+        usedModel: false,
       })),
-      selectMemory: vi.fn(async () => ""),
+      reset: vi.fn(async () => ({ ok: true, deletedFiles: 0 })),
+      openFolder: vi.fn(async () => ({ ok: true })),
+      onChanged: vi.fn(() => () => undefined),
     },
     skills: {
       listSkills: vi.fn(async () => [

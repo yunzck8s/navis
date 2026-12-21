@@ -3,7 +3,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SkillInfo } from "@navis/ipc-contract";
 import { documentDigest, RoleSkills, type RoleSkill } from "./roleSkills.js";
-import { ProjectMemory } from "./projectMemory.js";
 
 const skillLoaderDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -119,21 +118,15 @@ function stripFrontmatter(md: string): string {
 
 export class SkillLoader {
   private imported?: RoleSkills;
-  private memoryStore?: ProjectMemory;
 
   get roleSkills(): RoleSkills {
     if (!this.imported) throw new Error("未配置本地资料目录。");
     return this.imported;
   }
 
-  get memory(): ProjectMemory | undefined {
-    return this.memoryStore;
-  }
-
   private bindLibrary(dataDir: string): void {
     this.imported = new RoleSkills(dataDir, (id) =>
       this.cache.some((s) => s.id === id) || Object.hasOwn(BUNDLED_SKILL_ZH, id));
-    this.memoryStore = new ProjectMemory(dataDir);
   }
 
   readRoleSkill(id: string, prompt?: string): RoleSkill | null {

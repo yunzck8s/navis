@@ -101,6 +101,7 @@ const CATEGORY_TIER: Record<ToolActionCategory, number> = {
   glob: 3,
   skill: 3,
   schedule: 3,
+  memory: 3,
   other: 4,
 };
 
@@ -134,6 +135,8 @@ function formatCategoryBucketPhrase(
       return `加载了 ${effectiveCount} 个技能`;
     case "schedule":
       return "管理了定时任务";
+    case "memory":
+      return "更新了记忆";
     case "other":
       return bucketTotalCount === 1
         ? `执行了 ${effectiveCount} 个步骤`

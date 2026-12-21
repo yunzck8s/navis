@@ -186,6 +186,17 @@ export class PiWorkerHostToolBridge implements PiHostToolBridge {
     this.port.postMessage({ type: "fork_session_result", ...msg });
   }
 
+  postConsolidateMemoryResult(msg: {
+    requestId: string;
+    sessionId: string;
+    ok: boolean;
+    summary: string;
+    ops: Array<{ op: "write" | "delete"; file: string; content?: string }>;
+    error?: string;
+  }): void {
+    this.port.postMessage({ type: "consolidate_memory_result", ...msg });
+  }
+
   private callHostRpc<T>(
     sessionId: string,
     method: HostRpcMethod,
@@ -458,6 +469,25 @@ export class PiWorkerHostToolBridge implements PiHostToolBridge {
       processId,
       ...(signal ? { signal } : {}),
     });
+  }
+
+  callMemoryRpc(
+    sessionId: string,
+    action: "snapshot" | "read" | "write" | "delete",
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const timeoutMs = action === "snapshot" ? 5_000 : 10_000;
+    return this.callHostRpc<unknown>(
+      sessionId,
+      "memory_rpc",
+      {
+        action,
+        ...params,
+      },
+      timeoutMs,
+      signal,
+    );
   }
 
   subscribeVmProc(

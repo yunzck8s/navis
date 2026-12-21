@@ -92,6 +92,8 @@ const navisApi: NavisPreloadApi = {
       invokeTyped(EIPC_CHANNELS.cowork.setPermissionMode, req),
     setThinkingConfig: (req) =>
       invokeTyped(EIPC_CHANNELS.cowork.setThinkingConfig, req),
+    setMemoryEnabled: (req) =>
+      invokeTyped(EIPC_CHANNELS.cowork.setMemoryEnabled, req),
     addFolderMount: (req) =>
       invokeTyped(EIPC_CHANNELS.cowork.addFolderMount, req),
     updateFolderMountMode: (req) =>
@@ -176,8 +178,25 @@ const navisApi: NavisPreloadApi = {
     listSkills: () => invokeTyped(EIPC_CHANNELS.library.listSkills),
     previewSkill: (source) => invokeTyped(EIPC_CHANNELS.library.previewSkill, source),
     changeSkill: (req) => invokeTyped(EIPC_CHANNELS.library.changeSkill, req),
-    memory: (req) => invokeTyped(EIPC_CHANNELS.library.memory, req),
-    selectMemory: (req) => invokeTyped(EIPC_CHANNELS.library.selectMemory, req),
+  },
+  memory: {
+    listScopes: (req) => invokeTyped(EIPC_CHANNELS.memory.listScopes, req),
+    listFiles: (req) => invokeTyped(EIPC_CHANNELS.memory.listFiles, req),
+    readFile: (req) => invokeTyped(EIPC_CHANNELS.memory.readFile, req),
+    writeFile: (req) => invokeTyped(EIPC_CHANNELS.memory.writeFile, req),
+    deleteFile: (req) => invokeTyped(EIPC_CHANNELS.memory.deleteFile, req),
+    consolidate: (req) => invokeTyped(EIPC_CHANNELS.memory.consolidate, req),
+    reset: (req) => invokeTyped(EIPC_CHANNELS.memory.reset, req),
+    openFolder: (req) => invokeTyped(EIPC_CHANNELS.memory.openFolder, req),
+    onChanged: (listener) => {
+      const handler = (_evt: Electron.IpcRendererEvent, payload: Parameters<typeof listener>[0]) => {
+        listener(payload);
+      };
+      ipcRenderer.on(EIPC_CHANNELS.memory.onChanged, handler);
+      return () => {
+        ipcRenderer.removeListener(EIPC_CHANNELS.memory.onChanged, handler);
+      };
+    },
   },
   skills: {
     listSkills: () => invokeTyped(EIPC_CHANNELS.skills.listSkills),

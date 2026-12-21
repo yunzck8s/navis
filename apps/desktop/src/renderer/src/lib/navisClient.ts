@@ -96,6 +96,9 @@ const noopFallback: NavisPreloadApi = {
       afterTokens: 0,
       message: "当前为预览模式，无法压缩会话上下文",
     }),
+    setMemoryEnabled: async () => {
+      throw new Error("当前为预览模式");
+    },
     enqueueFollowUp: async () => ({
       ok: false,
       code: "PREVIEW_MODE",
@@ -229,10 +232,17 @@ const noopFallback: NavisPreloadApi = {
     listSkills: async () => [],
     previewSkill: unavailableLibrary,
     changeSkill: unavailableLibrary,
-    memory: async (req) => req.op === "approved"
-      ? { enabled: false, scopeId: "", projectId: null, projects: [], facts: [] }
-      : unavailableLibrary(),
-    selectMemory: unavailableLibrary,
+  },
+  memory: {
+    listScopes: async () => [],
+    listFiles: async () => [],
+    readFile: unavailableLibrary,
+    writeFile: unavailableLibrary,
+    deleteFile: unavailableLibrary,
+    consolidate: unavailableLibrary,
+    reset: unavailableLibrary,
+    openFolder: async () => ({ ok: false, error: "当前为预览模式" }),
+    onChanged: () => () => undefined,
   },
   skills: {
     listSkills: async () => [],
@@ -603,6 +613,7 @@ export function getNavisApi(): NavisPreloadApi {
     models: { ...noopFallback.models, ...(bridge.models ?? {}) },
     vm: { ...noopFallback.vm, ...(bridge.vm ?? {}) },
     library: { ...noopFallback.library, ...(bridge.library ?? {}) },
+    memory: { ...noopFallback.memory, ...(bridge.memory ?? {}) },
     skills: { ...noopFallback.skills, ...(bridge.skills ?? {}) },
     mcp: { ...noopFallback.mcp, ...(bridge.mcp ?? {}) },
     schedules: { ...noopFallback.schedules, ...(bridge.schedules ?? {}) },

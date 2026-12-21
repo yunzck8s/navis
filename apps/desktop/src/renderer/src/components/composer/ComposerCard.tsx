@@ -186,6 +186,7 @@ export function ComposerCard({
   const setActiveView = useAppStore((s) => s.setActiveView);
   const setInspectorTab = useAppStore((s) => s.setInspectorTab);
   const setInspectorOpen = useAppStore((s) => s.setInspectorOpen);
+  const setMemoryDrawerOpen = useAppStore((s) => s.setMemoryDrawerOpen);
 
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [slashIndex, setSlashIndex] = useState(0);
@@ -346,6 +347,8 @@ export function ComposerCard({
     } else if (cmdId === "context") {
       setInspectorTab("context");
       setInspectorOpen(true);
+    } else if (cmdId === "memory") {
+      setMemoryDrawerOpen(true);
     } else if (cmdId === "mount") {
       void addFolderMount();
     } else if (cmdId === "settings") {

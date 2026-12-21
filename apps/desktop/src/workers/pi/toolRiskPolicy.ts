@@ -23,6 +23,11 @@ export const CLIENT_AUTO_ALLOW_ORCHESTRATION_TOOLS = new Set<string>([
   "stop_task",
 ]);
 
+export const HOST_MEMORY_WRITE_TOOLS = new Set<string>([
+  "memory_write",
+  "memory_delete",
+]);
+
 export const SENSITIVE_PATH_PATTERN =
   /(\.ssh[/\\]id_|[/\\]etc[/\\]shadow|\.aws[/\\]credentials)|(?:^|[/\\\s=:@])(?:\.env(?:\.[\w.-]+)?|\.kube[/\\]config|\.docker[/\\]config\.json|\.netrc|\.npmrc|\.git-credentials|id_(?:rsa|dsa|ed25519|ecdsa)|kubeconfig|proc[/\\][^/\\\s]+[/\\]environ)(?=$|[\s:;'"\x60|&<>])/i;
 
@@ -66,6 +71,7 @@ const CANONICAL_TOOL_ALIASES: Record<string, string> = {
 const READ_ONLY_AUTO_TOOLS = new Set([
   "evidence_search",
   "evidence_read",
+  "memory_read",
   "read",
   "ls",
   "find",

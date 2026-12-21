@@ -110,6 +110,12 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchItem[] = [
     keywords: "personalization display name role instructions 个性化 称呼 全局指令",
   },
   {
+    id: "personalization-memory",
+    tab: "personalization",
+    title: "自动记忆、后台沉淀与重置记忆",
+    keywords: "memory auto extract dream reset MEMORY.md 自动记忆 后台沉淀 重置记忆",
+  },
+  {
     id: "capabilities-thinking",
     tab: "capabilities",
     title: "默认深度思考、产物自动预览与发送快捷键",
@@ -152,6 +158,13 @@ export const SETTINGS_SEARCH_CATALOG: SettingsSearchItem[] = [
     subTab: "skills",
     title: "Cowork 协作技能包",
     keywords: "skills 技能",
+  },
+  {
+    id: "customize-memory",
+    tab: "customize",
+    subTab: "memory",
+    title: "Markdown 记忆文件管理",
+    keywords: "memory markdown MEMORY.md 记忆 文件 编辑",
   },
   {
     id: "k8s-kubeconfig-sources",

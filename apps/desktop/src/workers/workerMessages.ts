@@ -115,6 +115,7 @@ export type AgentWorkerInboundMessage =
       skillPaths?: string[];
       systemPrompt: string;
       skillsPrompt: string;
+      memoryConfig?: { enabled: boolean; autoExtract: boolean };
       endpoint: LeasedModelEndpoint;
       agentModelConfig: AgentModelConfig;
       mcpConfig: SessionMcpRuntimeConfig;
@@ -186,6 +187,19 @@ export type AgentWorkerInboundMessage =
       sessionId: string;
       thinkingEnabled: boolean;
       thinkingEffort: ThinkingEffortLevel;
+    }
+  | {
+      type: "update_memory_config";
+      sessionId: string;
+      enabled: boolean;
+      autoExtract: boolean;
+    }
+  | {
+      type: "consolidate_memory";
+      requestId: string;
+      sessionId: string;
+      scopeId: string;
+      files: Array<{ file: string; content: string }>;
     }
   | {
       type: "update_mounts";
@@ -390,6 +404,15 @@ export type AgentWorkerOutboundMessage =
       error?: string;
     }
   | {
+      type: "consolidate_memory_result";
+      requestId: string;
+      sessionId: string;
+      ok: boolean;
+      summary: string;
+      ops: Array<{ op: "write" | "delete"; file: string; content?: string }>;
+      error?: string;
+    }
+  | {
       /** Worker -> Main 单向请求（由 host_rpc_response 回复）：
        *  - acquire_model_lease / acquire_mcp_lease / revoke_task_scope_leases: 租约生命周期管理
        *  - cancel_mcp_approval_by_invocation: R07 显式按 (taskScope, invocationId) 取消 Go 审批等待器
@@ -409,7 +432,8 @@ export type AgentWorkerOutboundMessage =
         | "vm_fs_read"
         | "vm_fs_write"
         | "vm_spawn"
-        | "vm_kill";
+        | "vm_kill"
+        | "memory_rpc";
       params: Record<string, unknown>;
     };
 

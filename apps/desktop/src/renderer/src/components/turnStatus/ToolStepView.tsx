@@ -636,6 +636,9 @@ export function resolveEnhancedToolAction(
       category: "glob",
     };
   }
+  if (lower === "memory_read" || lower === "memory_write" || lower === "memory_delete") {
+    return formatToolAction(entry.toolName, entry.input);
+  }
   if (lower === "read_pdf" || lower === "readpdf") {
     const pdfPath =
       (typeof inputObj?.path === "string" && inputObj.path) ||

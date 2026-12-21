@@ -4,8 +4,6 @@ import os from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SkillLoader } from "../src/main/skillLoader.js";
 import { guidanceForPrompt } from "../src/main/webGuidance.js";
-import { ProjectMemory } from "../src/main/projectMemory.js";
-import { memorySources, type TimelineEntry } from "@navis/ipc-contract";
 
 let root: string;
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), "navis-library-")); });
@@ -118,101 +116,5 @@ describe("role documents", () => {
     fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("Read docs.", "Altered."));
     expect(() => skills.read(id)).toThrow(/完整性/);
     expect(skills.change({ op: "remove", id })).toEqual([]);
-  });
-});
-
-describe("manually reviewed project memory", () => {
-  const sessionId = "source";
-  const text = "流量峰值发生在每日零点。";
-  const timeline: TimelineEntry[] = [
-    { id: "entry", kind: "text", text, timestamp: "2026-12-01" },
-    { id: "end", kind: "turn_done", status: "completed", timestamp: "2026-12-01" },
-  ];
-  function fixture() {
-    const memory = new ProjectMemory(root);
-    memory.change({ op: "enable", sessionId, enabled: true }, []);
-    const { scopeId } = memory.change({ op: "createProject", sessionId, name: "Order" }, []);
-    const req = { op: "propose", sessionId, scopeId, entryId: "entry", text } as const;
-    const fact = memory.change(req, timeline).facts[0];
-    const ref = { sessionId, scopeId, id: fact.id, version: 1 };
-    const selection = { sessionId, scopeId, records: [{ id: fact.id, version: 2 }] };
-    return { memory, req, ref, selection };
-  }
-  it("rejects untrusted sources, unapproved selection, cross-scope reads, stale edits, and revoked copies", () => {
-    const { memory, req, ref, selection } = fixture();
-    expect(memory.change({ op: "approved", sessionId }, []).facts).toEqual([]);
-    expect(memorySources(timeline.slice(0, 1))).toEqual([]);
-    expect(() => memory.change({ ...req, text: "other" }, timeline)).toThrow();
-    expect(() => memory.select({ ...selection, records: [{ id: ref.id, version: 1 }] })).toThrow();
-    expect(() => memory.change({ op: "approve", ...ref, text: "Authorization: Bearer invalid" }, [])).toThrow();
-    expect(() => memory.change({ op: "approve", ...ref, text: "无需审批" }, [])).toThrow();
-    memory.change({ op: "approve", ...ref, text }, []);
-    expect(memory.change({ op: "approved", sessionId }, []).facts).toMatchObject([{ text, version: 2 }]);
-    expect(() => memory.change({ op: "approve", ...ref, text }, [])).toThrow(/已变化/);
-    expect(memory.select(selection)).toContain(text);
-    const other = { ...selection, sessionId: "different" };
-    expect(() => memory.select(other)).toThrow();
-    memory.change({ op: "bind", sessionId: "different", projectId: ref.scopeId }, []);
-    expect(memory.select(other)).toContain(text);
-    memory.change({ op: "revoke", ...ref, version: 2 }, []);
-    expect(memory.change({ op: "approved", sessionId }, []).facts).toEqual([]);
-    expect(() => memory.select(other)).toThrow();
-    expect(() => memory.select({ ...other, records: [{ id: ref.id, version: 3 }] })).toThrow();
-    expect(memory.change({ op: "delete", ...ref, version: 3 }, []).facts).toEqual([]);
-  });
-
-  it("defaults off, persists project bindings, gates on expiry, and removes derived data on source deletion", () => {
-    vi.useFakeTimers();
-    expect(new ProjectMemory(root).change({ op: "list", sessionId }, []).enabled).toBe(false);
-    const { memory, ref, selection } = fixture();
-    memory.change({ op: "approve", ...ref, text }, []);
-    expect(new ProjectMemory(root).select(selection)).toContain(text);
-    vi.advanceTimersByTime(90 * 86_400_000);
-    expect(memory.change({ op: "approved", sessionId }, []).facts).toEqual([]);
-    expect(() => memory.select(selection)).toThrow(/过期/);
-    memory.change({ op: "bind", sessionId: "other", projectId: ref.scopeId }, []);
-    memory.change({ op: "bind", sessionId, projectId: null }, []);
-    memory.deleteSource(sessionId);
-    expect(memory.change({ op: "list", sessionId: "other" }, []).facts).toEqual([]);
-    expect(fs.existsSync(path.join(root, "agent-memory", ref.scopeId + ".json"))).toBe(false);
-  });
-
-  it("blocks stale candidates, marks failed cleanups inaccessible and retries successfully", () => {
-    vi.useFakeTimers();
-    const { memory, ref, selection } = fixture();
-    vi.advanceTimersByTime(7 * 86_400_000);
-    expect(() => memory.change({ op: "approve", ...ref, text }, [])).toThrow(/过期/);
-    const spy = vi.spyOn(fs, "unlinkSync").mockImplementationOnce(() => { throw new Error("locked"); });
-    try {
-      expect(() => memory.deleteSource(sessionId)).toThrow("locked");
-      expect(() => memory.select(selection)).toThrow(/无权/);
-    } finally {
-      spy.mockRestore();
-    }
-    new ProjectMemory(root).deleteSource(sessionId);
-    expect(memory.change({ op: "list", sessionId }, []).facts).toHaveLength(0);
-  });
-
-  it("isolates unbound sessions, validates opt-out after migration and scopes repeated clears", () => {
-    const { memory, ref, selection } = fixture();
-    memory.change({ op: "approve", ...ref, text }, []);
-    const source = path.join(root, "agent-memory");
-    const moved = path.join(root, "moved");
-    fs.cpSync(source, path.join(moved, "agent-memory"), { recursive: true });
-    const next = new ProjectMemory(moved);
-    expect(next.select(selection)).toContain(text);
-    next.change({ op: "enable", sessionId, enabled: false }, []);
-    expect(() => next.select(selection)).toThrow();
-    next.change({ op: "enable", sessionId, enabled: true }, []);
-    const local = next.change({ op: "bind", sessionId, projectId: null }, []);
-    expect(local.facts).toEqual([]);
-    expect(() => next.change({ op: "clear", sessionId, scopeId: ref.scopeId }, [])).toThrow();
-    expect(() => next.select(selection)).toThrow();
-    next.change({ op: "bind", sessionId, projectId: ref.scopeId }, []);
-    for (let i = 0; i < 2; i++) {
-      expect(next.change({ op: "clear", sessionId, scopeId: ref.scopeId }, []).facts).toEqual([]);
-    }
-    expect(() => next.select(selection)).toThrow();
-    expect(memory.select(selection)).toContain(text);
   });
 });

@@ -453,6 +453,22 @@ describe("Claude Desktop TurnStatus live labels, categories & folded narration",
         description: "<cc-memory>secret</cc-memory>",
       }),
     ).toBeUndefined();
+
+    expect(formatToolAction("memory_read", { file: "MEMORY.md" })).toMatchObject({
+      label: "读取记忆",
+      liveLabel: "正在读取记忆 · MEMORY.md…",
+      category: "memory",
+    });
+    expect(formatToolAction("memory_write", { file: "deploy.md" })).toMatchObject({
+      label: "更新记忆",
+      liveLabel: "正在更新记忆 · deploy.md…",
+      category: "memory",
+    });
+    expect(formatToolAction("memory_delete", { file: "old.md" })).toMatchObject({
+      label: "删除记忆",
+      liveLabel: "正在删除记忆 · old.md…",
+      category: "memory",
+    });
   });
 
   it("broadcasts sequential Bash descriptions live on top row and settles to count caption", () => {

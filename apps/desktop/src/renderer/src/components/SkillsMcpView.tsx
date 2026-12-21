@@ -1,10 +1,8 @@
 import { McpServersSection } from "./shared/McpServersSection";
 import { SkillsSection } from "./shared/SkillsSection";
-import { ImportedSkills, MemoryReview } from "./LocalLibrary";
-import { useAppStore } from "../store/useAppStore";
+import { ImportedSkills } from "./LocalLibrary";
 
 export function SkillsMcpView() {
-  const session = useAppStore((s) => s.activeSession);
   return (
     <div
       className="min-h-0 flex-1 overflow-y-auto px-8 py-6"
@@ -28,9 +26,6 @@ export function SkillsMcpView() {
 
         <SkillsSection />
         <ImportedSkills />
-        {session ? <MemoryReview key={session.id} session={session} /> : (
-          <p className="text-[13px] text-[var(--text-secondary)]">打开一个协作会话后，可在这里管理项目记忆。</p>
-        )}
         <McpServersSection />
       </div>
     </div>

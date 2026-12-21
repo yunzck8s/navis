@@ -71,7 +71,7 @@ import {
 } from "../lib/modelConfig";
 import { getNavisApi } from "../lib/navisClient";
 
-export type NavView = "cowork" | "k8s" | "ssh" | "skills-mcp" | "schedules";
+export type NavView = "cowork" | "k8s" | "ssh" | "skills-mcp" | "schedules" | "memory";
 export type SettingsTab =
   | "models"
   | "usage"
@@ -306,6 +306,7 @@ interface AppState {
   sidebarOpen: boolean;
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
+  memoryDrawerOpen: boolean;
   commandPaletteOpen: boolean;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
@@ -364,6 +365,8 @@ interface AppState {
   toggleInspector(): void;
   setInspectorOpen(open: boolean): void;
   setInspectorTab(tab: InspectorTab): void;
+  setMemoryDrawerOpen(open: boolean): void;
+  setSessionMemoryEnabled(sessionId: string, enabled: boolean): Promise<void>;
   openCommandPalette(): void;
   closeCommandPalette(): void;
   toggleCommandPalette(): void;
@@ -916,6 +919,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   sidebarOpen: true,
   inspectorOpen: false,
   inspectorTab: "workspace",
+  memoryDrawerOpen: false,
   commandPaletteOpen: false,
   settingsOpen: false,
   settingsTab: "models",
@@ -1117,6 +1121,23 @@ export const useAppStore = create<AppState>((set, get) => ({
   toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
   setInspectorOpen: (open) => set({ inspectorOpen: open }),
   setInspectorTab: (tab) => set({ inspectorTab: tab }),
+  setMemoryDrawerOpen: (open) => set({ memoryDrawerOpen: open }),
+  setSessionMemoryEnabled: async (sessionId, enabled) => {
+    try {
+      const updated = await getNavisApi().cowork.setMemoryEnabled({
+        sessionId,
+        enabled,
+      });
+      set((s) => ({
+        activeSession:
+          s.activeSession?.id === sessionId
+            ? { ...s.activeSession, memoryEnabled: updated.memoryEnabled }
+            : s.activeSession,
+      }));
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
+  },
   openCommandPalette: () =>
     set({ commandPaletteOpen: true, searchQuery: "", searchHits: [] }),
   closeCommandPalette: () =>

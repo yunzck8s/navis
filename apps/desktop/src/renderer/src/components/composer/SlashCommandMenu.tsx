@@ -29,6 +29,12 @@ export const SLASH_COMMANDS = [
     group: "上下文与分支",
   },
   {
+    id: "memory",
+    cmd: "/memory",
+    desc: "查看或编辑当前会话加载的 Markdown 记忆",
+    group: "上下文与分支",
+  },
+  {
     id: "mount",
     cmd: "/mount",
     desc: "挂载本地工作文件夹到当前任务",

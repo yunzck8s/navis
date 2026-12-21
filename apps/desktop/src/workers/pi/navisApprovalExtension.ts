@@ -25,6 +25,7 @@ import {
   canAllowAlways,
   CLIENT_AUTO_ALLOW_ORCHESTRATION_TOOLS,
   evaluateToolRisk,
+  HOST_MEMORY_WRITE_TOOLS,
   INTERNAL_AUTO_ALLOW_MCP_TOOLS,
   isMcpTool,
   isNavisMcpTool,
@@ -513,7 +514,8 @@ export function createNavisApprovalExtension(
             canonical === "write" ||
             canonical === "edit" ||
             canonical === "task" ||
-            canonical === "ask_user"
+            canonical === "ask_user" ||
+            HOST_MEMORY_WRITE_TOOLS.has(toolName)
           ) {
             return {
               block: true,
@@ -574,6 +576,7 @@ export function createNavisApprovalExtension(
         if (
           INTERNAL_AUTO_ALLOW_MCP_TOOLS.has(toolName) ||
           CLIENT_AUTO_ALLOW_ORCHESTRATION_TOOLS.has(toolName) ||
+          HOST_MEMORY_WRITE_TOOLS.has(toolName) ||
           canonical === "task"
         ) {
           return undefined;

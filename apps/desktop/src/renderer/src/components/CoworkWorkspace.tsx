@@ -56,6 +56,7 @@ import {
   UserMessageItem,
 } from "./chat/ChatMessageItem";
 import { SessionTreePopover } from "./SessionTreePopover";
+import { MemorySessionDrawer } from "./memory/MemorySessionDrawer";
 import { TaskActivity } from "./TaskActivity";
 import { PendingTurnStatus } from "./TurnStatus";
 import { NavisIcon } from "./ui/NavisIcon";
@@ -1225,6 +1226,7 @@ export function CoworkWorkspace({ visible = true }: { visible?: boolean }) {
           </motion.div>
         )}
       </AnimatePresence>
+      <MemorySessionDrawer />
     </main>
   );
 }

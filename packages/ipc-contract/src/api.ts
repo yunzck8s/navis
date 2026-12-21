@@ -278,6 +278,7 @@ export interface NavisPreloadApi {
     setModel(req: SetSessionModelRequest): Promise<CoworkSession>;
     setPermissionMode(req: SetPermissionModeRequest): Promise<CoworkSession>;
     setThinkingConfig(req: SetThinkingConfigRequest): Promise<CoworkSession>;
+    setMemoryEnabled(req: import("./memory.js").SetSessionMemoryEnabledRequest): Promise<CoworkSession>;
     addFolderMount(req: AddFolderMountRequest): Promise<FolderMount>;
     updateFolderMountMode(req: UpdateFolderMountModeRequest): Promise<FolderMount>;
     uploadFiles(req: UploadFilesRequest): Promise<UploadedFile[]>;
@@ -346,6 +347,7 @@ export interface NavisPreloadApi {
     refreshProxy(req?: VmRefreshProxyRequest): Promise<{ ok: boolean; error?: string }>;
   };
   library: import("./library.js").LibraryApi;
+  memory: import("./memory.js").MemoryApi;
   skills: {
     listSkills(): Promise<SkillInfo[]>;
     toggleSkill(req: ToggleSkillRequest): Promise<SkillInfo>;

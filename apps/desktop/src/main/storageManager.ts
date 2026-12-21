@@ -434,7 +434,7 @@ export class StorageManager {
         }
       }
     }
-    const agentBytes = ["agent-runs", "agent-skills", "agent-memory"].reduce((sum, name) => {
+    const agentBytes = ["agent-runs", "agent-skills", "agent-memory", "memory"].reduce((sum, name) => {
       const folder = path.join(dataDir, name);
       return fs.lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()
         ? sum + getDirTotalBytes(folder) : sum;

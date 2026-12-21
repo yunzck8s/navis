@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
-import { Check } from "lucide-react";
+import { Brain, Check, FolderOpen, Trash2 } from "lucide-react";
+import { getNavisApi } from "../../../lib/navisClient";
 import { useAppStore } from "../../../store/useAppStore";
+import { ToggleSwitch } from "../../ToggleSwitch";
+import { Button, ConfirmDialog } from "../../ui";
 import { SettingsRow, SettingsSection } from "../SettingsPrimitives";
 
 export function PersonalizationTab({
@@ -11,6 +14,9 @@ export function PersonalizationTab({
   const appSettings = useAppStore((s) => s.appSettings);
   const updateAppSettings = useAppStore((s) => s.updateAppSettings);
   const showToast = useAppStore((s) => s.showToast);
+  const closeSettings = useAppStore((s) => s.closeSettings);
+  const setActiveView = useAppStore((s) => s.setActiveView);
+  const [resetMemoryOpen, setResetMemoryOpen] = useState(false);
 
   const [displayName, setDisplayName] = useState(appSettings.displayName);
   const [workRole, setWorkRole] = useState(appSettings.workRole);
@@ -160,6 +166,91 @@ export function PersonalizationTab({
           }
         />
       </SettingsSection>
+
+      <SettingsSection
+        id="personalization-memory"
+        title="自动记忆 (Markdown Memory)"
+        description="将用户偏好、纠偏反馈和项目经验自动沉淀为可读可编辑的本地 Markdown 文件。"
+        highlighted={highlightedAnchor === "personalization-memory"}
+      >
+        <SettingsRow
+          title="在会话中使用记忆"
+          description="启用后模型可读写记忆，并在对话开始时自动加载相关 MEMORY.md 索引。"
+          control={
+            <ToggleSwitch
+              checked={appSettings.memoryEnabled}
+              ariaLabel="在会话中使用记忆"
+              onChange={(enabled) => void updateAppSettings({ memoryEnabled: enabled })}
+            />
+          }
+        />
+
+        <SettingsRow
+          title="后台与压缩前自动沉淀记忆"
+          description="在上下文压缩前及符合条件的轮次结束后，静默提炼持久事实（复用当前会话模型）。"
+          control={
+            <ToggleSwitch
+              checked={appSettings.memoryAutoExtract}
+              disabled={!appSettings.memoryEnabled}
+              ariaLabel="后台与压缩前自动沉淀记忆"
+              onChange={(enabled) => void updateAppSettings({ memoryAutoExtract: enabled })}
+            />
+          }
+        />
+
+        <SettingsRow
+          title="记忆文件管理"
+          description="查看、编辑、整理或重置本机保存的全部全局与工作区 Markdown 记忆。"
+          control={
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                size="sm"
+                leftIcon={<Brain className="size-3.5" />}
+                onClick={() => {
+                  setActiveView("memory");
+                  closeSettings();
+                }}
+              >
+                管理记忆文件
+              </Button>
+              <Button
+                size="sm"
+                leftIcon={<FolderOpen className="size-3.5" />}
+                onClick={() => {
+                  void getNavisApi()
+                    .settings.openConfigFile({ target: "memory" })
+                    .then((res) => {
+                      if (!res.ok) showToast(res.error || "无法打开记忆目录");
+                    });
+                }}
+              >
+                打开目录
+              </Button>
+              <Button
+                size="sm"
+                variant="danger-ghost"
+                leftIcon={<Trash2 className="size-3.5" />}
+                onClick={() => setResetMemoryOpen(true)}
+              >
+                重置全部记忆
+              </Button>
+            </div>
+          }
+        />
+      </SettingsSection>
+
+      <ConfirmDialog
+        open={resetMemoryOpen}
+        onClose={() => setResetMemoryOpen(false)}
+        tone="danger"
+        title="重置全部记忆？"
+        description="将永久删除本机所有全局与工作区 Markdown 记忆文件（包括 MEMORY.md），无法撤销。"
+        confirmLabel="全部删除"
+        onConfirm={async () => {
+          const res = await getNavisApi().memory.reset();
+          showToast(`已删除 ${res.deletedFiles} 个记忆文件`);
+        }}
+      />
     </div>
   );
 }

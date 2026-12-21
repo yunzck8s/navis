@@ -1,5 +1,6 @@
 import {
   Blocks,
+  Brain,
   CalendarClock,
   Compass,
   Hexagon,
@@ -378,6 +379,28 @@ export function Sidebar() {
                 <span className="flex items-center gap-2">
                   <NavisIcon icon={Blocks} scale="md" />
                   <span>技能与工具</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveView("memory")}
+                data-testid="nav-memory"
+                className="df-sidebar-hover-reveal cds-ghost-btn flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-[13px]"
+                style={
+                  activeView === "memory"
+                    ? {
+                        backgroundColor: "var(--bg-active)",
+                        color: "var(--ink-primary)",
+                        fontWeight: 500,
+                        opacity: 1,
+                      }
+                    : { color: "var(--ink-secondary)" }
+                }
+              >
+                <span className="flex items-center gap-2">
+                  <NavisIcon icon={Brain} scale="md" />
+                  <span>记忆</span>
                 </span>
               </button>
 

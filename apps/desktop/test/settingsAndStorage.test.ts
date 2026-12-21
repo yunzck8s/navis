@@ -189,7 +189,7 @@ describe("StorageManager", () => {
     const breakdown = mgr.getBreakdown();
     expect(breakdown.coworkTasks.sessionCount).toBe(1);
     let extraBytes = 0;
-    for (const name of ["agent-runs", "agent-skills", "agent-memory"]) {
+    for (const name of ["agent-runs", "agent-skills", "agent-memory", "memory"]) {
       const folder = path.join(defaultDataDir, name, "local");
       fs.mkdirSync(folder, { recursive: true });
       fs.writeFileSync(path.join(folder, "data.json"), name);

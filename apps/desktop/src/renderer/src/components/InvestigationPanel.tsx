@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { MemoryDraftPicker } from "./LocalLibrary";
 import { ManagedTools } from "./ManagedTools";
 import { Workflow } from "lucide-react";
 import {
@@ -357,10 +356,7 @@ export function InvestigationPanel({
         onSubmit={close}
       >
         {open && (
-          <>
-            <MemoryDraftPicker key={sessionId} sessionId={sessionId} onClaim={appendToDraft} />
-            <ManagedTools session={session} connectors={catalog.connectors} onClaim={appendToDraft} />
-          </>
+          <ManagedTools session={session} connectors={catalog.connectors} onClaim={appendToDraft} />
         )}
         <div className={block + " text-[13px]"} onChange={invalidate}>
           <label>

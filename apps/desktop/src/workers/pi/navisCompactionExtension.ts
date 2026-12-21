@@ -164,6 +164,7 @@ export interface NavisCompactionExtensionDeps {
     contextWindow: number;
     prunedCount: number;
   }) => void;
+  onBeforeCompact?: (signal: AbortSignal) => Promise<void>;
   softPruneThreshold?: number;
   maxOldToolOutputBytes?: number;
   keepRecentMessages?: number;
@@ -220,6 +221,15 @@ export function createNavisCompactionExtension(
       });
 
       pi.on("session_before_compact", async (event) => {
+        if (deps.onBeforeCompact) {
+          try {
+            await deps.onBeforeCompact(
+              AbortSignal.any([event.signal, AbortSignal.timeout(15_000)]),
+            );
+          } catch {
+            // Fail-open: never block compaction on memory extraction error
+          }
+        }
         deps.emitEvent?.({
           type: "compaction.status",
           sessionId: deps.sessionId,

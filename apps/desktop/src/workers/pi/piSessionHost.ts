@@ -25,11 +25,14 @@ import type {
   CoworkEvent,
   ExecutionMode,
   FolderMount,
+  LoadedMemoryFileInfo,
+  MemoryPromptSnapshot,
   PermissionMode,
   SessionTreeNode,
   SessionTreeSnapshot,
   ThinkingEffortLevel,
 } from "@navis/ipc-contract";
+import { workspaceScopeId } from "../../shared/memoryScope.js";
 import { resolveSubagentRoute } from "../../main/modelPresets.js";
 import { getNativeBridge } from "../../main/nativeBridge.js";
 import { parseGeneratedTitle, titleContext } from "../../shared/sessionTitle.js";
@@ -71,6 +74,16 @@ import {
   createNavisCompactionExtension,
   estimateTextTokens,
 } from "./navisCompactionExtension.js";
+import {
+  runBackgroundMemoryExtraction,
+  runMemoryConsolidation,
+  shouldTriggerPostTurnExtraction,
+} from "./memoryExtractor.js";
+import { createNavisMemoryTools } from "./memoryTools.js";
+import {
+  createNavisMemoryExtension,
+  formatMemoryPromptSection,
+} from "./navisMemoryExtension.js";
 import {
   createNavisTier1Tools,
   validateNavisToolInputSchema,
@@ -129,6 +142,8 @@ interface ManagedSessionState {
   skillPaths: string[];
   systemPrompt: string;
   skillsPrompt: string;
+  memoryFeatureSupported: boolean;
+  memoryConfig: { enabled: boolean; autoExtract: boolean };
   endpoint: LeasedModelEndpoint;
   agentModelConfig: AgentModelConfig;
   mcpConfig: SessionMcpRuntimeConfig;
@@ -386,6 +401,13 @@ export class PiManagedSession {
 
   private loadedSkills: Skill[] = [];
   private loadedAgentsFiles: LoadedAgentsFileRecord[] = [];
+  private lastMemorySnapshot: MemoryPromptSnapshot | null = null;
+  private memoryToolCalledInTurn = false;
+  private turnsSinceLastMemoryExtract = 0;
+  private lastMemoryExtractAtMs = 0;
+  private memoryExtractRunning = false;
+  private memoryAbortController = new AbortController();
+  private lastUserTextForMemory = "";
   private currentAttemptGuard: AttemptCancellationGuard | null = null;
   private pendingTimelineAnchor?: {
     turnId: string;
@@ -592,6 +614,19 @@ export class PiManagedSession {
     });
 
     const combined = [...tier1, ...mcpTools];
+    if (this.state.memoryFeatureSupported) {
+      combined.push(
+        ...createNavisMemoryTools({
+          sessionId: this.state.sessionId,
+          bridge: this.bridge,
+          readOnlySession: this.state.readOnlySession,
+          getDefaultWriteScopeId: () => {
+            const firstMount = this.state.mounts.find((m) => m.mode !== "off");
+            return firstMount ? workspaceScopeId(firstMount.hostPath) : "global";
+          },
+        }),
+      );
+    }
     if (mcpTools.some((tool) => tool.name === "mcp__navis__k8s_get_pod_logs") &&
         this.mcpAggregator instanceof PiMcpToolAggregator) {
       this.mcpAggregator.setEvidenceResolver((name, input, id) =>
@@ -920,6 +955,10 @@ export class PiManagedSession {
       onTurnSettled: ({ status }) => {
         this.activeTurn = false;
         this.queueCoordinator?.onTurnSettled(status);
+        if (status === "completed") {
+          this.maybeTriggerPostTurnMemoryExtraction();
+        }
+        this.memoryToolCalledInTurn = false;
       },
     });
 
@@ -990,6 +1029,17 @@ export class PiManagedSession {
       getContextWindow: () =>
         this.session?.model?.contextWindow ??
         resolveDefaultMaxContextSize(this.state.endpoint),
+      onBeforeCompact: async (signal) => {
+        await this.runPreCompactMemoryExtraction(signal);
+      },
+    });
+
+    const memoryExtension = createNavisMemoryExtension({
+      isMemoryEnabled: () => this.state.memoryConfig.enabled,
+      refreshMemorySnapshot: (signal) => this.refreshMemorySnapshot(signal),
+      getEffectiveSystemPrompt: () => this.computeEffectiveSystemPrompt(),
+      getLoadedAgentsFiles: () => this.loadedAgentsFiles,
+      getLoadedSkills: () => this.loadedSkills,
     });
 
     const dynamicAttemptCancelExt: InlineExtension = {
@@ -1037,6 +1087,7 @@ export class PiManagedSession {
       extensionFactories: [
         approvalExtension,
         compactionExtension,
+        memoryExtension,
         dynamicAttemptCancelExt,
       ],
     });
@@ -1092,6 +1143,12 @@ export class PiManagedSession {
     this.session.setSteeringMode("one-at-a-time");
 
     this.unsubscribeSessionEvents = this.session.subscribe((ev) => {
+      if (
+        ev.type === "tool_execution_start" &&
+        (ev.toolName === "memory_write" || ev.toolName === "memory_delete")
+      ) {
+        this.memoryToolCalledInTurn = true;
+      }
       // The coordinator settles queued turns after cancellation rollback and anchoring.
       if (ev.type === "agent_settled" && this.queueCoordinator?.hasActiveAttempt()) return;
       this.eventBridge.handleSessionEvent(ev);
@@ -1193,6 +1250,10 @@ export class PiManagedSession {
       skillPaths: [...(msg.skillPaths ?? [])],
       systemPrompt: msg.systemPrompt,
       skillsPrompt: msg.skillsPrompt,
+      memoryFeatureSupported: isFirstInit
+        ? msg.memoryConfig !== undefined
+        : this.state.memoryFeatureSupported || msg.memoryConfig !== undefined,
+      memoryConfig: msg.memoryConfig ?? this.state?.memoryConfig ?? { enabled: false, autoExtract: false },
       endpoint: { ...msg.endpoint },
       agentModelConfig: msg.agentModelConfig,
       mcpConfig: {
@@ -1484,6 +1545,8 @@ export class PiManagedSession {
     if (msg.systemPrompt !== undefined) {
       this.state.systemPrompt = msg.systemPrompt;
     }
+    this.lastUserTextForMemory = msg.text;
+    this.memoryToolCalledInTurn = false;
 
     const turnId = `turn-${randomUUID().slice(0, 8)}`;
     const guard = createAttemptCancellationGuard();
@@ -1502,7 +1565,10 @@ export class PiManagedSession {
     }
 
     try {
-      const { note, images } = await this.prepareUserAttachments(msg.attachments);
+      if (msg.systemPrompt !== undefined) {
+      this.state.systemPrompt = msg.systemPrompt;
+    }
+    const { note, images } = await this.prepareUserAttachments(msg.attachments);
       const fullPrompt = `${msg.text}${note}`;
       if (msg.entryId) {
         this.pendingTimelineAnchor = {
@@ -1608,6 +1674,9 @@ export class PiManagedSession {
       }
     }
 
+    if (msg.systemPrompt !== undefined) {
+      this.state.systemPrompt = msg.systemPrompt;
+    }
     const turnId = `turn-${randomUUID().slice(0, 8)}`;
     this.activeTurn = true;
     this.queueCoordinator.setTurnActive(true, turnId);
@@ -1696,6 +1765,9 @@ export class PiManagedSession {
       );
     }
 
+    if (msg.systemPrompt !== undefined) {
+      this.state.systemPrompt = msg.systemPrompt;
+    }
     const { note, images } = await this.prepareUserAttachments(msg.attachments);
     const turnId = `turn-${randomUUID().slice(0, 8)}`;
     this.activeTurn = true;
@@ -1825,6 +1897,225 @@ export class PiManagedSession {
     this.session?.setThinkingLevel(
       mapNavisThinkingEffortToPiLevel(thinkingEnabled, thinkingEffort),
     );
+  }
+
+  private computeEffectiveSystemPrompt(): string {
+    return [
+      this.state.systemPrompt.trim(),
+      this.loadedSkills.length === 0 ? this.state.skillsPrompt.trim() : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  private async refreshMemorySnapshot(
+    signal?: AbortSignal,
+  ): Promise<MemoryPromptSnapshot | null> {
+    if (!this.bridge.callMemoryRpc) return null;
+    const snap = (await this.bridge.callMemoryRpc(
+      this.state.sessionId,
+      "snapshot",
+      {},
+      signal,
+    )) as MemoryPromptSnapshot;
+    this.lastMemorySnapshot = snap;
+    return snap;
+  }
+
+  private extractRecentTurnsForMemory(maxTurns = 4): Array<{ role: "user" | "assistant"; text: string }> {
+    const messages = this.session?.messages ?? [];
+    const turns: Array<{ role: "user" | "assistant"; text: string }> = [];
+    for (let i = messages.length - 1; i >= 0 && turns.length < maxTurns * 2; i -= 1) {
+      const msg = messages[i];
+      if (msg.role !== "user" && msg.role !== "assistant") continue;
+      let text = "";
+      if (typeof msg.content === "string") {
+        text = msg.content;
+      } else if (Array.isArray(msg.content)) {
+        text = msg.content
+          .filter(
+            (b): b is { type: "text"; text: string } =>
+              b.type === "text" && typeof b.text === "string",
+          )
+          .map((b) => b.text)
+          .join("\n");
+      }
+      if (text.trim()) {
+        turns.push({ role: msg.role, text });
+      }
+    }
+    return turns.reverse();
+  }
+
+  private maybeTriggerPostTurnMemoryExtraction(): void {
+    if (
+      !this.state ||
+      this.state.readOnlySession ||
+      !this.state.memoryConfig.enabled ||
+      !this.state.memoryConfig.autoExtract ||
+      !this.bridge.callMemoryRpc ||
+      !this.session?.model ||
+      !this.modelManager ||
+      this.memoryExtractRunning
+    ) {
+      return;
+    }
+
+    this.turnsSinceLastMemoryExtract += 1;
+    const recentTurns = this.extractRecentTurnsForMemory(3);
+    const lastAssistant = [...recentTurns].reverse().find((t) => t.role === "assistant")?.text ?? "";
+    const nowMs = Date.now();
+    if (
+      !shouldTriggerPostTurnExtraction({
+        userText: this.lastUserTextForMemory,
+        assistantText: lastAssistant,
+        memoryToolCalledThisTurn: this.memoryToolCalledInTurn,
+        turnsSinceLastExtract: this.turnsSinceLastMemoryExtract,
+        lastExtractAtMs: this.lastMemoryExtractAtMs,
+        nowMs,
+      })
+    ) {
+      return;
+    }
+
+    this.memoryExtractRunning = true;
+    this.turnsSinceLastMemoryExtract = 0;
+    this.lastMemoryExtractAtMs = nowMs;
+    const model = this.session.model;
+    const runtime = this.modelManager.getRuntime();
+    const signal = AbortSignal.any([
+      this.memoryAbortController.signal,
+      AbortSignal.timeout(20_000),
+    ]);
+
+    void runBackgroundMemoryExtraction({
+      runtime,
+      model,
+      sessionId: this.state.sessionId,
+      bridge: this.bridge,
+      recentTurns,
+      reason: "post_turn",
+      signal,
+    })
+      .then((res) => {
+        if (res.usage && this.sessionManager) {
+          try {
+            this.sessionManager.appendUsage(
+              "memory_extract",
+              model.provider,
+              model.id,
+              res.usage,
+              `post_turn (${res.appliedOps} ops)`,
+            );
+          } catch {
+            // Best-effort usage ledger recording
+          }
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.memoryExtractRunning = false;
+      });
+  }
+
+  private async runPreCompactMemoryExtraction(signal: AbortSignal): Promise<void> {
+    if (
+      !this.state ||
+      this.state.readOnlySession ||
+      !this.state.memoryConfig.enabled ||
+      !this.state.memoryConfig.autoExtract ||
+      !this.bridge.callMemoryRpc ||
+      !this.session?.model ||
+      !this.modelManager
+    ) {
+      return;
+    }
+    const recentTurns = this.extractRecentTurnsForMemory(6);
+    if (recentTurns.length === 0) return;
+    const model = this.session.model;
+    const res = await runBackgroundMemoryExtraction({
+      runtime: this.modelManager.getRuntime(),
+      model,
+      sessionId: this.state.sessionId,
+      bridge: this.bridge,
+      recentTurns,
+      reason: "pre_compact",
+      signal: AbortSignal.any([this.memoryAbortController.signal, signal]),
+    });
+    if (res.usage && this.sessionManager) {
+      try {
+        this.sessionManager.appendUsage(
+          "memory_extract",
+          model.provider,
+          model.id,
+          res.usage,
+          `pre_compact (${res.appliedOps} ops)`,
+        );
+      } catch {
+        // Best-effort usage ledger recording
+      }
+    }
+  }
+
+  updateMemoryConfig(enabled: boolean, autoExtract: boolean): void {
+    if (!this.state) return;
+    this.state.memoryConfig = {
+      enabled,
+      autoExtract: enabled && !this.state.readOnlySession && autoExtract,
+    };
+    if (!enabled) {
+      this.lastMemorySnapshot = null;
+    }
+  }
+
+  async consolidateMemory(
+    scopeId: string,
+    files: Array<{ file: string; content: string }>,
+  ): Promise<{
+    ok: boolean;
+    summary: string;
+    ops: Array<{ op: "write" | "delete"; file: string; content?: string }>;
+    error?: string;
+  }> {
+    await this.waitForReady();
+    if (!this.state || !this.session?.model || !this.modelManager || this.state.readOnlySession) {
+      return {
+        ok: false,
+        summary: "当前会话不可用于整理记忆。",
+        ops: [],
+        error: "当前会话不可用于整理记忆。",
+      };
+    }
+    const model = this.session.model;
+    const res = await runMemoryConsolidation({
+      runtime: this.modelManager.getRuntime(),
+      model,
+      scopeId,
+      files,
+      signal: AbortSignal.any([
+        this.memoryAbortController.signal,
+        AbortSignal.timeout(40_000),
+      ]),
+    });
+    if (res.usage && this.sessionManager) {
+      try {
+        this.sessionManager.appendUsage(
+          "memory_extract",
+          model.provider,
+          model.id,
+          res.usage,
+          `consolidate (${res.ops.length} ops)`,
+        );
+      } catch {
+        // Best-effort usage ledger recording
+      }
+    }
+    return {
+      ok: res.ok,
+      summary: res.summary,
+      ops: res.ops,
+      ...(res.error ? { error: res.error } : {}),
+    };
   }
 
   updateMounts(mounts: FolderMount[], hideGlobs?: string[]): void {
@@ -1962,6 +2253,28 @@ export class PiManagedSession {
         systemAndRules += estimateTextTokens(af.content);
       }
     }
+    const memoryPrompt =
+      this.state.memoryConfig.enabled && this.lastMemorySnapshot
+        ? formatMemoryPromptSection(this.lastMemorySnapshot)
+        : "";
+    const memoryTokens = memoryPrompt ? estimateTextTokens(memoryPrompt) : 0;
+    if (memoryTokens > 0 && !systemPrompt.includes(memoryPrompt.slice(0, 48))) {
+      systemAndRules += memoryTokens;
+    }
+    const loadedMemoryFiles: LoadedMemoryFileInfo[] =
+      this.state.memoryConfig.enabled && this.lastMemorySnapshot
+        ? this.lastMemorySnapshot.scopes
+            .filter((s) => s.indexBytes > 0 || s.topics.length > 0)
+            .map((s) => ({
+              scopeId: s.scopeId,
+              scopeLabel: s.label,
+              file: "MEMORY.md",
+              bytes: s.indexBytes,
+              lines: s.indexLines,
+              truncated: s.truncated,
+              preview: s.indexContent.slice(0, 240),
+            }))
+        : [];
 
     let history = 0;
     let toolCache = 0;
@@ -2040,6 +2353,8 @@ export class PiManagedSession {
       })),
       activeSkills: activeSkillsList,
       compactionAnchors,
+      loadedMemoryFiles,
+      memoryTokens,
     };
   }
 
@@ -2160,6 +2475,7 @@ export class PiManagedSession {
   }
 
   async stop(): Promise<void> {
+    this.memoryAbortController.abort("Session stopped");
     this.backgroundTasks.stopAll();
     await this.interrupt();
     this.unsubscribeSessionEvents?.();
@@ -2588,6 +2904,35 @@ export class PiSessionHost {
         this.sessions
           .get(msg.sessionId)
           ?.updateThinkingConfig(msg.thinkingEnabled, msg.thinkingEffort);
+        return;
+      }
+
+      case "update_memory_config": {
+        this.sessions
+          .get(msg.sessionId)
+          ?.updateMemoryConfig(msg.enabled, msg.autoExtract);
+        return;
+      }
+
+      case "consolidate_memory": {
+        const sess = this.sessions.get(msg.sessionId);
+        if (!sess) {
+          this.bridge.postConsolidateMemoryResult({
+            requestId: msg.requestId,
+            sessionId: msg.sessionId,
+            ok: false,
+            summary: `会话 "${msg.sessionId}" 不活跃。`,
+            ops: [],
+            error: `Session "${msg.sessionId}" is not active`,
+          });
+          return;
+        }
+        const outcome = await sess.consolidateMemory(msg.scopeId, msg.files);
+        this.bridge.postConsolidateMemoryResult({
+          requestId: msg.requestId,
+          sessionId: msg.sessionId,
+          ...outcome,
+        });
         return;
       }
 

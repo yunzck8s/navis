@@ -349,6 +349,7 @@ export type ToolActionCategory =
   | "share"
   | "skill"
   | "schedule"
+  | "memory"
   | "other";
 
 export interface FormattedToolAction {
@@ -624,6 +625,36 @@ export function formatToolAction(
         category: "read",
         resourceKey: pathVal,
       };
+    case "memory_read": {
+      const memFile = typeof obj?.file === "string" ? obj.file : undefined;
+      return {
+        label: "读取记忆",
+        liveLabel: memFile ? `正在读取记忆 · ${memFile}…` : "正在读取记忆…",
+        detail: memFile,
+        category: "memory",
+        resourceKey: memFile,
+      };
+    }
+    case "memory_write": {
+      const memFile = typeof obj?.file === "string" ? obj.file : undefined;
+      return {
+        label: "更新记忆",
+        liveLabel: memFile ? `正在更新记忆 · ${memFile}…` : "正在更新记忆…",
+        detail: memFile,
+        category: "memory",
+        resourceKey: memFile,
+      };
+    }
+    case "memory_delete": {
+      const memFile = typeof obj?.file === "string" ? obj.file : undefined;
+      return {
+        label: "删除记忆",
+        liveLabel: memFile ? `正在删除记忆 · ${memFile}…` : "正在删除记忆…",
+        detail: memFile,
+        category: "memory",
+        resourceKey: memFile,
+      };
+    }
     case "write":
     case "write_file":
       return {

@@ -43,6 +43,7 @@ const VIEW_TITLES: Record<string, string> = {
   k8s: "",
   ssh: "",
   "skills-mcp": "技能与工具",
+  memory: "记忆",
   schedules: "定时任务",
 };
 

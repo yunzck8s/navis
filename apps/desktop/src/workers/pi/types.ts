@@ -105,6 +105,12 @@ export interface PiHostToolBridge {
     processId: string,
     listener: (ev: VmProcEventPayload) => void,
   ): () => void;
+  callMemoryRpc?(
+    sessionId: string,
+    action: "snapshot" | "read" | "write" | "delete",
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
 }
 
 /* -------------------------------------------------------------------------- */

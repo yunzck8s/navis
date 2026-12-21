@@ -351,6 +351,7 @@ export const CoworkSessionSchema = CoworkSessionSummarySchema.extend({
   contextTokens: z.number().int().nonnegative().optional(),
   thinkingEnabled: z.boolean().optional(),
   thinkingEffort: ThinkingEffortLevelSchema.optional(),
+  memoryEnabled: z.boolean().optional(),
   readOnlySession: z.boolean().optional(),
   activeLeafId: z.string().nullable().optional(),
   workspaceDir: z.string(),
@@ -369,6 +370,7 @@ export const CreateSessionRequestSchema = z.object({
   permissionMode: PermissionModeSchema.optional(),
   thinkingEnabled: z.boolean().optional(),
   thinkingEffort: ThinkingEffortLevelSchema.optional(),
+  memoryEnabled: z.boolean().optional(),
   readOnlySession: z.boolean().optional(),
   activeLeafId: z.string().nullable().optional(),
   initialFolderPath: z.string().optional(),
@@ -692,6 +694,20 @@ export const ContextSnapshotSchema = z.object({
       summaryPreview: z.string(),
     }),
   ),
+  loadedMemoryFiles: z
+    .array(
+      z.object({
+        scopeId: z.string(),
+        scopeLabel: z.string(),
+        file: z.string(),
+        bytes: z.number().int().nonnegative(),
+        lines: z.number().int().nonnegative(),
+        truncated: z.boolean(),
+        preview: z.string(),
+      }),
+    )
+    .optional(),
+  memoryTokens: z.number().int().nonnegative().optional(),
 });
 export type ContextSnapshot = z.infer<typeof ContextSnapshotSchema>;
 
@@ -1409,6 +1425,8 @@ export const AppSettingsSchema = z.object({
   displayName: z.string().max(80).default(""),
   workRole: z.string().max(120).default(""),
   globalInstructions: z.string().max(8000).default(""),
+  memoryEnabled: z.boolean().default(true),
+  memoryAutoExtract: z.boolean().default(true),
 
   // Capabilities
   defaultThinkingEnabled: z.boolean().default(true),
@@ -1455,7 +1473,7 @@ export type AppSettingsPatch = z.infer<typeof AppSettingsPatchSchema>;
 export const DEFAULT_APP_SETTINGS: AppSettings = AppSettingsSchema.parse({});
 
 export const OpenConfigFileRequestSchema = z.object({
-  target: z.enum(["mcp", "settings", "logs", "dataDir"]),
+  target: z.enum(["mcp", "settings", "logs", "dataDir", "memory"]),
 });
 export type OpenConfigFileRequest = z.infer<typeof OpenConfigFileRequestSchema>;
 
